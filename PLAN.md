@@ -147,6 +147,17 @@ das tensores carregadas: 2.642 MiB (bate com a tabela). PPL texto novo 5,344 (F2
 0,13); greedy 91,5%. O tempo some em nós dependentes de 2–17 MiB que nunca chegam ao regime e na
 cadeia HC (hc_norm/split/pre/post ≈ 37% do token); argmax de 1 bloco ≈ 75 µs. Confirma o desenho:
 o ganho tem de vir de manter os pesos fluindo através das dependências, não de GEMV isolado melhor.
+F4a-2/3 2026-12-05: embedding na GPU, token t+1 lançado antes do id (wait_flag para a PLE), argmax
+multi-bloco; hc_down em f32 (smem 96 KiB), hc_split+hc_up+hc_pre fundidos no epílogo do hc_up,
+hc_post+hc_norm fundidos, staging f32 vetorizado, J=4 nos experts → **149 t/s, 6,7 ms/token,
+413 GB/s = 46,7% de 884** (bench 300 tokens, quente). PPL texto novo 5,341. Prefetch L2 por ramo
+concorrente do graph (`QR_PF`): sem ganho. Pendentes: fusões do GDN e da cadeia
+router→top-k→experts; GEMVs pequenos levam 6–9 µs contra ~3 µs de piso.
+F4b megakernel (rodadas 1–3, logs em `logs/mk/`): correto, mas 15,1 → 17,7 → **17,2 ms/token**.
+A linha do tempo por SM mostrou que o prefetch funciona (pesos pedidos ~70 µs antes do uso); o
+custo é o x montado pelo último a chegar (~8 ms/token), o desequilíbrio entre SMs (~5,7 ms) e a
+liberação (~2 ms). Mesmo zerando o x a estimativa é ~9 ms, pior que o graph. **Pausado.** Achado
+útil: streaming com 16 warps lendo direto (`ld.global.nc`, sem anel) dá 848–868 GB/s (96–98%).
 
 **F5 — Contexto e prefill.** KV q4_0 + chaves do indexer, top-k 2048 do indexer, prefill com
 tensor cores em chunks (o TDR do Windows mata kernel > 2 s), cache de prompt.

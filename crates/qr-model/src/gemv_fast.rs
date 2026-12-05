@@ -94,12 +94,31 @@ fn cfg(ty: GgmlType) -> (usize, usize) {
 
 /// `int8`: x quantizado em int8 por sub-bloco de 32 (como o Q8_1 do llama.cpp) + dp4a; erro ~1e-3 relativo.
 /// `!int8`: x em f32, igual ao F2 a 1e-5. O F32 (roteador) e sempre f32.
-pub struct Fast { m: Module, pub int8: bool }
+/// `auto` (padrao): f32 em Q8_0 e Q6_K quando cabe na smem (medido 756/826/830 contra 654/757/719 GB/s em int8),
+/// `int8` nos demais; com `auto = false` vale `int8` como esta (usado nos testes e no A/B do bench).
+pub struct Fast { m: Module, pub int8: bool, pub auto: bool }
 
 impl Fast {
-    pub fn new() -> qr_cuda::Result<Self> { Ok(Self { m: Module::load(cubin::GEMV_FAST)?, int8: true }) }
+    pub fn new() -> qr_cuda::Result<Self> { Ok(Self { m: Module::load(cubin::GEMV_FAST)?, int8: true, auto: true }) }
 
-    fn func(&self, ty: GgmlType) -> qr_cuda::Result<Function> {
+    fn smem_of(&self, ty: GgmlType, rows: usize, cols: usize, int8: bool) -> usize {
+        let (uel, ub, _) = unit(ty).unwrap();
+        let u = cols / uel;
+        let (nw, p) = self.wp(ty).unwrap_or_else(|| cfg(ty));
+        let _ = rows;
+        let xwords = if int8 { ((u * (uel + 16)).div_ceil(4) + u * (2 * (uel / 32).max(1) + 1)).div_ceil(4) * 4 }
+                     else { (u * (uel + if ty == GgmlType::F32 { 0 } else { 4 }) + cols / 32).div_ceil(4) * 4 };
+        xwords * 4 + nw * p * 32 * ub
+    }
+
+    fn use_int8(&self, ty: GgmlType, rows: usize, cols: usize) -> bool {
+        if ty == GgmlType::F32 { return false; }
+        if !self.auto { return self.int8; }
+        let f32_ok = self.smem_of(ty, rows, cols, false) <= 48 * 1024;
+        !(matches!(ty, GgmlType::Q8_0 | GgmlType::Q6K) && f32_ok)
+    }
+
+    fn func(&self, ty: GgmlType, int8: bool) -> qr_cuda::Result<Function> {
         let n = match ty {
             GgmlType::F32 => return self.m.function("gemv_fast_f32"),
             GgmlType::Q8_0 => "q8_0",
@@ -109,8 +128,17 @@ impl Fast {
             GgmlType::IQ4XS => "iq4_xs",
             _ => return Err(bad(format!("gemv_fast: {ty:?} sem kernel"))),
         };
-        self.m.function(&format!("gemv_fast{}_{n}", if self.int8 { "8" } else { "" }))
+        self.m.function(&format!("gemv_fast{}_{n}{}", if int8 { "8" } else { "" }, self.wp_suffix(ty)))
     }
+
+    /// Varredura (W,P) so para Q8_0: `QR_WP=w,p` escolhe a variante `_w{w}p{p}` (ver SWEEP em gemv_fast.cu).
+    fn wp(&self, ty: GgmlType) -> Option<(usize, usize)> {
+        if ty != GgmlType::Q8_0 { return None; }
+        let v = std::env::var("QR_WP").ok()?;
+        let (a, b) = v.split_once(',')?;
+        Some((a.parse().ok()?, b.parse().ok()?))
+    }
+    fn wp_suffix(&self, ty: GgmlType) -> String { self.wp(ty).map_or(String::new(), |(w, p)| format!("_w{w}p{p}")) }
 
     /// `y[0..rows] = W x` com `w` repacked (ponteiro de dispositivo).
     pub fn gemv(&self, s: &Stream, ty: GgmlType, w: u64, x: u64, y: u64, rows: usize, cols: usize) -> qr_cuda::Result<()> {
@@ -129,8 +157,8 @@ impl Fast {
         let rpj = if u >= 32 { 1 } else { 32 / u };
         let jobs = rows.div_ceil(rpj);
         let jpw = std::env::var("QR_J").ok().and_then(|v| v.parse().ok()).unwrap_or(16usize); // J=16 medido: melhor ou empatado em todas as formas (4 e 8 perdem 5-40%)
-        let int8 = self.int8 && ty != GgmlType::F32;
-        let (nw, p) = cfg(ty);
+        let int8 = self.use_int8(ty, rows, cols);
+        let (nw, p) = self.wp(ty).unwrap_or_else(|| cfg(ty));
         let (_, ub, _) = unit(ty).unwrap();
         // mesma conta do kernel: x (int8 + (d, d*soma) por sub-bloco, ou f32 com folga) e depois o anel de tiles
         let xwords = if int8 { ((u * (uel + 16)).div_ceil(4) + u * (2 * (uel / 32).max(1) + 1)).div_ceil(4) * 4 }
@@ -142,7 +170,7 @@ impl Fast {
         let (mut xs, mut rows_, mut u_, mut mb) = (x_stride as i64, rows as i32, u as i32, packed_len(ty, rows, cols) as i64);
         let cfg = Launch { grid: (jobs.div_ceil(nw * jpw) as u32, nmat as u32, 1), block: (nw as u32 * 32, 1, 1), smem: smem as u32 };
         // SAFETY: assinatura de gemv_fast_* em gemv_fast.cu: (w, ids, x, x_stride, y, rows, U, J, mat_bytes).
-        unsafe { s.launch(self.func(ty)?, cfg, &mut [arg!(wp), arg!(ids), arg!(x), arg!(xs), arg!(y), arg!(rows_), arg!(u_), arg!(j_), arg!(mb)]) }
+        unsafe { s.launch(self.func(ty, int8)?, cfg, &mut [arg!(wp), arg!(ids), arg!(x), arg!(xs), arg!(y), arg!(rows_), arg!(u_), arg!(j_), arg!(mb)]) }
     }
 }
 
@@ -199,7 +227,7 @@ mod tests {
         let (dw, dx, dy) = (upload(&s, &packed).unwrap(), upload(&s, &x).unwrap(), DevBuf::new(rows * 4).unwrap());
         let want: Vec<f32> = (0..rows).map(|r| qr_quant::dot_row(ty, &bytes[r * rb..(r + 1) * rb], &x).unwrap()).collect();
         for int8 in [false, true] {
-            f.int8 = int8;
+            f.auto = false; f.int8 = int8;
             if let Err(e) = f.gemv(&s, ty, dw.ptr, dx.ptr, dy.ptr, rows, cols) {
                 assert!(!int8, "{e}");
                 eprintln!("{name}: modo f32 nao cabe na smem ({e})");
@@ -237,7 +265,7 @@ mod tests {
         let gu = repack_gate_up(gty, &g, &u, picked.len(), rows, cols).unwrap();
         let _dev = Device::new().unwrap();
         let (mut f, s) = (Fast::new().unwrap(), Stream::new().unwrap());
-        f.int8 = int8;
+        f.auto = false; f.int8 = int8;
         let tol = if int8 { 1e-2 } else { 1e-5 };
         let x = rand_vec(cols, 3);
         let ids: Vec<i32> = vec![3, 0, 7, 1, 2, 6, 5, 4];

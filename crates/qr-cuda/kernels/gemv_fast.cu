@@ -288,11 +288,11 @@ template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.as
 // U lanes por linha. Cada warp puxa seus tiles com cp.async para o proprio trecho do anel, P na frente da conta:
 // a memoria nunca espera a conta, e os registradores so guardam o tile em uso.
 // Matriz do bloco y = ids ? ids[y] : y, em w + m*mat_bytes. x = x + y*x_stride (0 = compartilhado). y[blockIdx.y*rows + r].
-template <int TY, bool I8>
+template <int TY, bool I8, int WO = 0, int PO = 0>
 __device__ __forceinline__ void body(const u8* __restrict__ w, const int* __restrict__ ids, const float* __restrict__ x,
                                      long long x_stride, float* __restrict__ y, int rows, int U, int J, long long mat_bytes) {
     typedef F<TY> Fm;
-    constexpr int W = C<TY>::W, P = C<TY>::P;
+    constexpr int W = WO ? WO : C<TY>::W, P = PO ? PO : C<TY>::P;
     constexpr int TL = Fm::TL, NW = Fm::NCH * 4;
     constexpr int TILE_BYTES = 32 * (Fm::NCH * 16 + TL);
     constexpr bool KQ = TY == 12 || TY == 13;
@@ -402,3 +402,9 @@ GEMV(q4_k, 12, true, 8)
 GEMV(q5_k, 13, true, 8)
 GEMV(q6_k, 14, true, 8)
 GEMV(iq4_xs, 23, true, 8)
+
+// Variantes (W,P) so para varredura de configuracao (QR_WP=w,p no Rust).
+#define GEMVWP(NAME, TY, I8, SUF, WO, PO)                                                                                    extern "C" __global__ void __launch_bounds__(WO * 32) gemv_fast##SUF##_##NAME##_w##WO##p##PO(                                const u8* w, const int* ids, const float* x, long long x_stride, float* y, int rows, int U, int J, long long mat_bytes) {         body<TY, I8, WO, PO>(w, ids, x, x_stride, y, rows, U, J, mat_bytes);                                                 }
+#define SWEEP(NAME, TY, I8, SUF)     GEMVWP(NAME, TY, I8, SUF, 2, 3) GEMVWP(NAME, TY, I8, SUF, 2, 6) GEMVWP(NAME, TY, I8, SUF, 3, 4) GEMVWP(NAME, TY, I8, SUF, 4, 2)     GEMVWP(NAME, TY, I8, SUF, 4, 3) GEMVWP(NAME, TY, I8, SUF, 6, 2) GEMVWP(NAME, TY, I8, SUF, 8, 1) GEMVWP(NAME, TY, I8, SUF, 8, 2)     GEMVWP(NAME, TY, I8, SUF, 4, 1) GEMVWP(NAME, TY, I8, SUF, 2, 2)
+SWEEP(q8_0, 8, false, )
+SWEEP(q8_0, 8, true, 8)

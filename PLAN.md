@@ -165,6 +165,9 @@ A linha do tempo por SM mostrou que o prefetch funciona (pesos pedidos ~70 µs a
 custo é o x montado pelo último a chegar (~8 ms/token), o desequilíbrio entre SMs (~5,7 ms) e a
 liberação (~2 ms). Mesmo zerando o x a estimativa é ~9 ms, pior que o graph. **Pausado.** Achado
 útil: streaming com 16 warps lendo direto (`ld.global.nc`, sem anel) dá 848–868 GB/s (96–98%).
+S4 no modelo real (2026-12-05, `QR_MK=1`, opt-in): correto (PPL 5,3359), mas **7,04 ms contra 6,55 do
+graph** na mesma sessão; 54% do token é sincronia e cola. Graph segue padrão. Detalhes em
+`docs/banda-possibilidades.md` §9–11.
 Rodada 4 (`mk4.cu`, 403 níveis, uma barreira de grade por nível, bytes de cada nível divididos
 igualmente entre os 82×16 warps): **só o streaming com barreiras já leva 5,2–5,9 ms** (portão 4,0),
 parada antes do cômputo. Custo exposto por dependência medido ≈ 3,7 µs (barreira ≈ 0,9 µs; o resto é

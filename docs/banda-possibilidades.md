@@ -366,3 +366,21 @@ Não feito: split-K real com parciais (o piso 3 mostra que não fecha o portão;
 são grossas, 256 elementos nos K-quants, 16–64 unidades para 82 SMs, e o hc_up 8192×256 daria
 2,7 MB de parciais); por isso também não houve comparação fp32 contra a cadeia não fundida — nenhuma
 variante correta mudou a aritmética.
+
+## 11. S4 no modelo real (f4-int, 2026-12-05)
+
+`QR_MK=1` roteia `decode`/`decode_chain` pelo motor desacoplado (`kernels/s4.cu`, `forward/fast/s4.rs`);
+o graph continua padrão. Correto: PPL 5,3359 ± 0,132 (graph 5,3253), top-1 278/300 (QR_SLOW 272/300
+na mesma conferência), testes passam. Velocidade, mesma sessão: **S4 7037 µs / 142,1 t/s / 44,5%**
+contra **graph 6550 µs / 152,7 t/s / 47,8%**. A estimativa era ~5,2 ms.
+
+Onde vai o token no S4 (`QR_MK_PROF=1`): espera de pesos 46,0%, cola (combine+norm do HC, split
+local) 26,9%, cópia do x 11,5%, barreiras 8,2%, evento do router 7,5%. Cerca de 54% do token é
+sincronia e cola, ~10 µs por nível contra ~6 µs no probe. A primeira versão levava 9,9 ms; dividir
+a cola do HC em duas fases de 64 unidades e fazer o split do HC no próprio SM trouxe para 7,04.
+
+Limites: atenção densa (ctx ≤ 2048) e MTP só no graph.
+
+Leitura: confirma a seção 10. Com sincronia por nível e x pela memória global, o modelo real fica
+abaixo do graph; o teto medido desse desenho é ~80–83% mesmo com x de graça. Passar do graph pede
+tirar o x da memória global (produzido no SM que consome) ou dependência por fatia.

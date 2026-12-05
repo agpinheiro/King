@@ -21,6 +21,7 @@ unsafe extern "system" {
     fn cuModuleLoadData(m: *mut Ptr, image: *const c_void) -> Res;
     fn cuModuleUnload(m: Ptr) -> Res;
     fn cuModuleGetFunction(f: *mut Ptr, m: Ptr, name: *const c_char) -> Res;
+    fn cuFuncSetAttribute(f: Ptr, attr: c_int, value: c_int) -> Res;
     fn cuLaunchKernel(f: Ptr, gx: c_uint, gy: c_uint, gz: c_uint, bx: c_uint, by: c_uint, bz: c_uint,
                       smem: c_uint, s: Ptr, params: *mut *mut c_void, extra: *mut *mut c_void) -> Res;
     fn cuLaunchCooperativeKernel(f: Ptr, gx: c_uint, gy: c_uint, gz: c_uint, bx: c_uint, by: c_uint, bz: c_uint,
@@ -46,6 +47,8 @@ unsafe extern "system" {
 }
 
 pub const ATTR_SM_COUNT: i32 = 16;
+/// CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES
+const FUNC_ATTR_MAX_DYN_SMEM: c_int = 8;
 pub const ATTR_MEM_CLOCK_KHZ: i32 = 36;
 pub const ATTR_BUS_WIDTH: i32 = 37;
 /// Allocate pinned memory that the GPU can address directly (cuMemHostAlloc flag).
@@ -130,6 +133,12 @@ impl Drop for Module { fn drop(&mut self) { unsafe { cuModuleUnload(self.0); } }
 
 #[derive(Clone, Copy)]
 pub struct Function(Ptr);
+impl Function {
+    /// Allow up to `bytes` of dynamic shared memory per block (needed above 48 KiB).
+    pub fn set_max_dynamic_smem(&self, bytes: u32) -> Result<()> {
+        unsafe { ck(cuFuncSetAttribute(self.0, FUNC_ATTR_MAX_DYN_SMEM, bytes as c_int)) }
+    }
+}
 
 #[derive(Clone, Copy)]
 pub struct Launch { pub grid: (u32, u32, u32), pub block: (u32, u32, u32), pub smem: u32 }

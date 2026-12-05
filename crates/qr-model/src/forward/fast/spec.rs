@@ -127,10 +127,12 @@ impl<'g> Model<'g> {
         self.hcm.swiglu_gu(s, sp.sgu.ptr, sp.ssw.ptr, N_FF, t).map_err(e)?;
         self.gt(fw, &lw.sh_down, sp.ssw.ptr, N_FF, sp.sh.ptr, t)?;
         self.hcm.dot_t(s, &lw.sh_gate_inp, sp.a.ptr, sp.sgate.ptr, N_EMBD, t).map_err(e)?;
-        self.hcm.moe_out_t(s, sp.ed.ptr, sp.wts.ptr, sp.sh.ptr, sp.sgate.ptr, sp.moe.ptr, sp.ffn.ptr, t).map_err(e)?;
         let next = if il + 1 < N_LAYER { &fw.layers[il + 1].hc[0].norm } else { &fw.head_hc.norm };
-        if il + 1 != self.ple_il { self.hcm.hc_post_norm_t(s, sp.ffn.ptr, sp.r.ptr, sp.inj.ptr, next.ptr, sp.xn.ptr, t).map_err(e)?; }
-        else { self.hcm.hc_post_t(s, sp.ffn.ptr, sp.r.ptr, sp.inj.ptr, sp.r.ptr, t).map_err(e)?; }
+        if il + 1 != self.ple_il { self.hcm.moe_post_norm_t(s, sp.ed.ptr, sp.wts.ptr, sp.sh.ptr, sp.sgate.ptr, 1, sp.r.ptr, sp.inj.ptr, next.ptr, sp.xn.ptr, t).map_err(e)?; }
+        else {
+            self.hcm.moe_out_t(s, sp.ed.ptr, sp.wts.ptr, sp.sh.ptr, sp.sgate.ptr, sp.moe.ptr, sp.ffn.ptr, t).map_err(e)?;
+            self.hcm.hc_post_t(s, sp.ffn.ptr, sp.r.ptr, sp.inj.ptr, sp.r.ptr, t).map_err(e)?;
+        }
         Ok(())
     }
 

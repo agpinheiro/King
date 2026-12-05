@@ -232,13 +232,13 @@ impl<'g> Model<'g> {
         self.hcm.swiglu_gu(s, b.sgu.ptr, b.ssw.ptr, N_FF, 1).map_err(e)?;
         self.fmm(fw, &lw.sh_down, b.ssw.ptr, b.sh.ptr)?;
         self.hcm.dot(s, &lw.sh_gate_inp, &b.a, &b.sgate, N_EMBD).map_err(e)?;
-        self.hcm.moe_out(s, &b.ed, &b.wts, &b.sh, &b.sgate, &b.moe, &b.ffn).map_err(e)?;
         self.pf_join(fw)?;
         // o proximo HC_MIX (camada seguinte ou cabeca) so ganha o norm fundido se nada mexe em R no meio (a PLE mexe)
-        let next = if il + 1 < N_LAYER { Some(&fw.layers[il + 1].hc[0].norm) } else { Some(&fw.head_hc.norm) };
-        match next {
-            Some(g) if il + 1 != self.ple_il => self.hcm.hc_post_norm(s, &b.ffn, &b.r, &b.inj, g, &b.xn).map_err(e),
-            _ => self.hcm.hc_post(s, &b.ffn, &b.r, &b.inj, &b.r).map_err(e),
+        let next = if il + 1 < N_LAYER { &fw.layers[il + 1].hc[0].norm } else { &fw.head_hc.norm };
+        if il + 1 != self.ple_il { self.hcm.moe_post_norm(s, &b.ed, &b.wts, &b.sh, b.sgate.ptr, &b.r, &b.inj, next, &b.xn).map_err(e) }
+        else {
+            self.hcm.moe_out(s, &b.ed, &b.wts, &b.sh, &b.sgate, &b.moe, &b.ffn).map_err(e)?;
+            self.hcm.hc_post(s, &b.ffn, &b.r, &b.inj, &b.r).map_err(e)
         }
     }
 

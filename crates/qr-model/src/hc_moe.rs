@@ -15,7 +15,7 @@ pub const MOE_SUM_CLAMP: f32 = 6.103_515_6e-5;
 
 pub struct HcMoe {
     _m: Module,
-    norm: Function, split: Function, pre: Function, post: Function, post_norm: Function,
+    norm: Function, split: Function, pre: Function, post: Function, post_norm: Function, moe_pn: Function, moe_pn_t: Function,
     route: Function, swiglu: Function, swiglu_gu: Function, dot: Function, out: Function,
     norm_t: Function, split_t: Function, pre_t: Function, post_t: Function, post_norm_t: Function, route_t: Function, dot_t: Function, out_t: Function,
 }
@@ -27,7 +27,7 @@ impl HcMoe {
         let m = Module::load(cubin::HC_MOE)?;
         Ok(Self {
             norm: m.function("hc_norm")?, split: m.function("hc_split")?, pre: m.function("hc_pre")?,
-            post: m.function("hc_post")?, post_norm: m.function("hc_post_norm")?, route: m.function("moe_route")?, swiglu: m.function("swiglu")?,
+            post: m.function("hc_post")?, post_norm: m.function("hc_post_norm")?, moe_pn: m.function("moe_post_norm")?, moe_pn_t: m.function("moe_post_norm_t")?, route: m.function("moe_route")?, swiglu: m.function("swiglu")?,
             swiglu_gu: m.function("swiglu_gu")?,
             dot: m.function("dot_f32")?, out: m.function("moe_out")?,
             norm_t: m.function("hc_norm_t")?, split_t: m.function("hc_split_t")?, pre_t: m.function("hc_pre_t")?, post_t: m.function("hc_post_t")?,
@@ -66,6 +66,12 @@ impl HcMoe {
     pub fn hc_post_norm(&self, s: &Stream, y: &DevBuf, r: &DevBuf, inject: &DevBuf, gamma: &DevBuf, xn: &DevBuf) -> Result<()> {
         let (mut y, mut r, mut i, mut g, mut x, mut eps) = (y.ptr, r.ptr, inject.ptr, gamma.ptr, xn.ptr, RMS_EPS);
         unsafe { s.launch(self.post_norm, cfg(HC as u32, 256), &mut [arg!(y), arg!(r), arg!(i), arg!(g), arg!(x), arg!(eps)]) }
+    }
+
+    /// `moe_out` + `hc_post_norm` num kernel: `ffn` nunca e escrito. `sgate`: ponteiro do logit do gate do shared expert.
+    pub fn moe_post_norm(&self, s: &Stream, down: &DevBuf, wts: &DevBuf, shexp: &DevBuf, sgate: u64, r: &DevBuf, inject: &DevBuf, gamma: &DevBuf, xn: &DevBuf) -> Result<()> {
+        let (mut d, mut w, mut sh, mut sg, mut r, mut i, mut g, mut x, mut eps) = (down.ptr, wts.ptr, shexp.ptr, sgate, r.ptr, inject.ptr, gamma.ptr, xn.ptr, RMS_EPS);
+        unsafe { s.launch(self.moe_pn, cfg(HC as u32, 256), &mut [arg!(d), arg!(w), arg!(sh), arg!(sg), arg!(r), arg!(i), arg!(g), arg!(x), arg!(eps)]) }
     }
 
     /// Softmax(256) -> top-8 -> pesos / max(soma, [`MOE_SUM_CLAMP`]). `ids`: 8 i32, `wts`: 8 f32, ambos em ordem de
@@ -129,6 +135,12 @@ impl HcMoe {
         let (mut y, mut r, mut i, mut g, mut x, mut eps) = (y, r, inject, gamma, xn, RMS_EPS);
         let (mut sy, mut sr, mut si, mut sx) = (N_EMBD as i32, (HC * N_EMBD) as i32, 4i32, (HC * N_EMBD) as i32);
         unsafe { s.launch(self.post_norm_t, Self::cfg_t(HC as u32, t, 256), &mut [arg!(y), arg!(r), arg!(i), arg!(g), arg!(x), arg!(eps), arg!(sy), arg!(sr), arg!(si), arg!(sx)]) }
+    }
+    /// `ssg` = stride (f32) do `sgate` entre colunas.
+    pub fn moe_post_norm_t(&self, s: &Stream, down: u64, wts: u64, shexp: u64, sgate: u64, ssg: usize, r: u64, inject: u64, gamma: u64, xn: u64, t: usize) -> Result<()> {
+        let (mut d, mut w, mut sh, mut sg, mut r, mut i, mut g, mut x, mut eps) = (down, wts, shexp, sgate, r, inject, gamma, xn, RMS_EPS);
+        let (mut ssg, mut sr, mut si, mut sx) = (ssg as i32, (HC * N_EMBD) as i32, 4i32, (HC * N_EMBD) as i32);
+        unsafe { s.launch(self.moe_pn_t, Self::cfg_t(HC as u32, t, 256), &mut [arg!(d), arg!(w), arg!(sh), arg!(sg), arg!(r), arg!(i), arg!(g), arg!(x), arg!(eps), arg!(ssg), arg!(sr), arg!(si), arg!(sx)]) }
     }
     pub fn moe_route_t(&self, s: &Stream, logits: u64, ids: u64, wts: u64, t: usize) -> Result<()> {
         let (mut l, mut i, mut w, mut sl, mut si, mut sw) = (logits, ids, wts, N_EXPERT as i32, N_USED as i32, N_USED as i32);

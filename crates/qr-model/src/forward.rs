@@ -88,7 +88,7 @@ pub struct Model<'g> {
     pub mode: Mode,
     pub s: Stream,
     dev: Device,
-    gemv: Gemv, hcm: HcMoe, gdn_k: GdnKernels, attn: Attn, _fm: Module, argmax: Function, argmax_mb: Function, embed: Function, wait_flag: Function, l2pf: Function, l2pf_last: Function,
+    gemv: Gemv, hcm: HcMoe, gdn_k: GdnKernels, attn: Attn, _fm: Module, argmax: Function, argmax_mb: Function, embed: Function, embed_t: Function, argmax_mb_t: Function, wait_flag: Function, l2pf: Function, l2pf_last: Function,
     te: TokenEmbd<'g>, hash: PleHash, table: PleTable<'g>, ple: PleGpu, ple_il: usize,
     resident: Option<Vec<LayerW>>,
     head_hc: Hc, head_out: Option<Mat>,
@@ -130,7 +130,7 @@ impl<'g> Model<'g> {
         let s = Stream::new().map_err(e)?;
         let fm = Module::load(cubin::FORWARD).map_err(e)?;
         let mut m = Self {
-            g, mode, argmax: fm.function("argmax_f32").map_err(e)?, argmax_mb: fm.function("argmax_mb").map_err(e)?, embed: fm.function("embed_q5k").map_err(e)?, wait_flag: fm.function("wait_flag").map_err(e)?, l2pf: fm.function("l2_prefetch").map_err(e)?, l2pf_last: fm.function("l2_prefetch_last").map_err(e)?, _fm: fm,
+            g, mode, argmax: fm.function("argmax_f32").map_err(e)?, argmax_mb: fm.function("argmax_mb").map_err(e)?, embed: fm.function("embed_q5k").map_err(e)?, embed_t: fm.function("embed_q5k_t").map_err(e)?, argmax_mb_t: fm.function("argmax_mb_t").map_err(e)?, wait_flag: fm.function("wait_flag").map_err(e)?, l2pf: fm.function("l2_prefetch").map_err(e)?, l2pf_last: fm.function("l2_prefetch_last").map_err(e)?, _fm: fm,
             gemv: Gemv::new().map_err(e)?, hcm: HcMoe::new().map_err(e)?, gdn_k: GdnKernels::new().map_err(e)?,
             attn: Attn::new().map_err(e)?,
             te: TokenEmbd::new(g)?, hash: PleHash::new(&hp)?, table: PleTable::new(g)?,

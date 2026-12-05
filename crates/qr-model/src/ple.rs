@@ -122,7 +122,7 @@ impl<'a> PleTable<'a> {
 
 /// Pesos da camada PLE (blk.<il>) na GPU + o estado da conv (9 vetores `nrm` anteriores, por sequencia).
 pub struct PleGpu {
-    _m: Module, mv: Function, inj: Function,
+    _m: Module, mv: Function, inj: Function, mv_t: Function, inj_t: Function,
     key_w: DevBuf, val_w: DevBuf, nk: DevBuf, nq: DevBuf, nc: DevBuf, conv_w: DevBuf, pub(crate) hist: DevBuf,
     pub(crate) emb: DevBuf, key: DevBuf, value: DevBuf,
     /// Saidas de depuracao do ultimo `step`: gate [4], gated [8192], silu(conv) [8192].
@@ -146,7 +146,8 @@ impl PleGpu {
         let m = Module::load(cubin::PLE).map_err(e)?;
         let ch = N_EMBD * HC;
         let this = Self {
-            mv: m.function("ple_matvec_bf16").map_err(e)?, inj: m.function("ple_inject").map_err(e)?, _m: m,
+            mv: m.function("ple_matvec_bf16").map_err(e)?, inj: m.function("ple_inject").map_err(e)?,
+            mv_t: m.function("ple_matvec_bf16_t").map_err(e)?, inj_t: m.function("ple_inject_t").map_err(e)?, _m: m,
             key_w: raw(&nm("ple_key"), Q::BF16, PLE_ROW * N_HEADS, ch)?,
             val_w: raw(&nm("ple_value"), Q::BF16, N_EMBD, N_EMBD)?,
             nk: up32(&nm("ple_norm_key"), ch)?, nq: up32(&nm("ple_norm_query"), ch)?, nc: up32(&nm("ple_norm_conv"), ch)?,
@@ -187,6 +188,27 @@ impl PleGpu {
                  self.hist.ptr, self.gate.ptr, self.gated.ptr, self.conv.ptr, self.eps);
             s.launch(self.inj, Launch { grid: (HC as u32, 1, 1), block: (512, 1, 1), smem: 0 },
                      &mut [arg!(rp), arg!(kp), arg!(vp), arg!(nk), arg!(nq), arg!(nc), arg!(cw), arg!(h), arg!(go), arg!(gd), arg!(co), arg!(eps)])
+                .map_err(e)?;
+        }
+        Ok(())
+    }
+
+    /// `step_dev` para `t` tokens num so passe (F6b): `emb` [t][2048], `r` [t][8192] (cada token com o seu R, em ordem), `key`
+    /// [t][8192] e `value` [t][2048] sao scratch; `snap` [t-1][9][8192] recebe o historico depois de cada token menos o ultimo.
+    pub fn step_t(&self, s: &Stream, r: u64, emb: u64, key: u64, value: u64, t: usize, snap: u64) -> Res<()> {
+        let ch = N_EMBD * HC;
+        unsafe {
+            let (mut w, mut x, mut y, mut n_out, mut n_in) = (self.key_w.ptr, emb, key, ch as i32, (PLE_ROW * N_HEADS) as i32);
+            s.launch(self.mv_t, Launch { grid: ((n_out as u32).div_ceil(8), t as u32, 1), block: (256, 1, 1), smem: 0 },
+                     &mut [arg!(w), arg!(x), arg!(y), arg!(n_in), arg!(n_out)]).map_err(e)?;
+            w = self.val_w.ptr; y = value; n_out = N_EMBD as i32;
+            s.launch(self.mv_t, Launch { grid: ((n_out as u32).div_ceil(8), t as u32, 1), block: (256, 1, 1), smem: 0 },
+                     &mut [arg!(w), arg!(x), arg!(y), arg!(n_in), arg!(n_out)]).map_err(e)?;
+            let (mut rp, mut kp, mut vp, mut nk, mut nq, mut nc, mut cw, mut h, mut go, mut gd, mut co, mut eps, mut nt, mut sn) =
+                (r, key, value, self.nk.ptr, self.nq.ptr, self.nc.ptr, self.conv_w.ptr,
+                 self.hist.ptr, self.gate.ptr, self.gated.ptr, self.conv.ptr, self.eps, t as i32, snap);
+            s.launch(self.inj_t, Launch { grid: (HC as u32, 1, 1), block: (512, 1, 1), smem: 0 },
+                     &mut [arg!(rp), arg!(kp), arg!(vp), arg!(nk), arg!(nq), arg!(nc), arg!(cw), arg!(h), arg!(go), arg!(gd), arg!(co), arg!(eps), arg!(nt), arg!(sn)])
                 .map_err(e)?;
         }
         Ok(())

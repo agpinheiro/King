@@ -40,12 +40,13 @@ impl PrepOut {
     }
 }
 
-pub struct Attn { _m: Module, prep: Function, decode: Function, emu: i32 }
+pub struct Attn { _m: Module, prep: Function, decode: Function, prep_t: Function, decode_t: Function, emu: i32 }
 impl Attn {
     pub fn new() -> Result<Self> {
         let m = Module::load(cubin::ATTN)?;
         let (prep, decode) = (m.function("attn_prep")?, m.function("attn_decode")?);
-        Ok(Self { _m: m, prep, decode, emu: std::env::var("QR_Q8_1").is_ok_and(|v| v == "1") as i32 })
+        let (prep_t, decode_t) = (m.function("attn_prep_t")?, m.function("attn_decode_t")?);
+        Ok(Self { _m: m, prep, decode, prep_t, decode_t, emu: std::env::var("QR_Q8_1").is_ok_and(|v| v == "1") as i32 })
     }
 
     /// q-norm/k-norm + IMROPE de texto (posicao `pos`) + escrita de K (pos. rope) e V na celula `pos`.
@@ -88,6 +89,28 @@ impl Attn {
         unsafe {
             s.launch(self.decode, Launch { grid: (N_HEAD as u32, 1, 1), block: (256, 1, 1), smem: smem as u32 },
                 &mut [arg!(qp), arg!(qf), arg!(kc), arg!(vc), arg!(mc), arg!(nn), arg!(sc), arg!(pg), arg!(gt), arg!(emu), arg!(pd)])
+        }
+    }
+
+    /// `prep` de `t` tokens (F6b): `qkv` [t][9216] (q 8192 | k 512 | v 512), posicoes em `posp[t]`; `out` com q_normed/q_rope
+    /// [t][4096] e k_normed [t][512] em sequencia (ponteiros dados). Os K/V de cada token vao para o cache na sua posicao.
+    pub fn prep_t(&self, s: &Stream, qkv: u64, qw: &DevBuf, kw: &DevBuf, posp: u64, kv: &KvCache, qn: u64, qr: u64, kn: u64, t: usize) -> Result<()> {
+        let (mut x, mut qwp, mut kwp, mut base, mut eps, mut mc) = (qkv, qw.ptr, kw.ptr, ROPE_BASE, RMS_EPS, kv.max_ctx as u32);
+        let (mut kc, mut vc, mut qn, mut qr, mut kn, mut pd) = (kv.k.ptr, kv.v.ptr, qn, qr, kn, posp);
+        unsafe {
+            s.launch(self.prep_t, Launch { grid: ((N_HEAD + 2 * N_KV) as u32, t as u32, 1), block: (256, 1, 1), smem: 0 },
+                &mut [arg!(x), arg!(qwp), arg!(kwp), arg!(base), arg!(eps), arg!(kc), arg!(vc), arg!(mc), arg!(qn), arg!(qr), arg!(kn), arg!(pd)])
+        }
+    }
+
+    /// `decode` de `t` tokens (F6b), cada um sobre as celulas `0..=posp[t]` (o K/V dos anteriores do lote ja esta no cache).
+    pub fn decode_t(&self, s: &Stream, q: u64, qkv: u64, kv: &KvCache, posp: u64, pregate: u64, gated: u64, t: usize) -> Result<()> {
+        let (mut qp, mut qf, mut kc, mut vc) = (q, qkv, kv.k.ptr, kv.v.ptr);
+        let (mut mc, mut sc) = (kv.max_ctx as u32, 1.0 / (HEAD_DIM as f32).sqrt());
+        let (mut pg, mut gt, mut emu, mut pd) = (pregate, gated, self.emu, posp);
+        unsafe {
+            s.launch(self.decode_t, Launch { grid: (N_HEAD as u32, t as u32, 1), block: (256, 1, 1), smem: (MAX_CELLS * 4) as u32 },
+                &mut [arg!(qp), arg!(qf), arg!(kc), arg!(vc), arg!(mc), arg!(sc), arg!(pg), arg!(gt), arg!(emu), arg!(pd)])
         }
     }
 }

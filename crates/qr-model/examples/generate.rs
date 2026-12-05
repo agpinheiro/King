@@ -193,6 +193,25 @@ fn main() -> Result<(), String> {
         for &t in &p { next = m.decode(t)?; }
         let mut seq = vec![next];
         for _ in 0..24 { next = m.decode(next)?; seq.push(next); }
+        if std::env::var("QR_VBENCH").is_ok() {
+            m.reset()?;
+            for &x in &p { m.decode(x)?; }
+            let toks: Vec<u32> = seq.iter().copied().take(4).collect();
+            let only = std::env::var("QR_VBT").ok().and_then(|v| v.parse::<usize>().ok());
+            for t in 1..=4usize {
+                if only.is_some_and(|o| o != t) { continue; }
+                for _ in 0..3 { m.verify(&toks[..t])?; m.commit(t)?; }
+                let t0 = Instant::now();
+                for _ in 0..40 { m.verify(&toks[..t])?; m.commit(t)?; }
+                println!("VBENCH verify T={t}: {:.3} ms", t0.elapsed().as_secs_f64() * 1000.0 / 40.0);
+            }
+            if only.is_some() { return Ok(()); }
+            let t0 = Instant::now();
+            let mut nx = seq[0];
+            for _ in 0..40 { nx = m.decode(nx)?; }
+            println!("VBENCH decode T=1: {:.3} ms", t0.elapsed().as_secs_f64() * 1000.0 / 40.0);
+            return Ok(());
+        }
         if std::env::var("QR_VDIAG").is_ok() {
             for t in 2..=3usize {
                 m.reset()?;

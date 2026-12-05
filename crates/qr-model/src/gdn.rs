@@ -11,11 +11,12 @@ pub const CONV_STATE_LEN: usize = N_CH * 3;
 pub const S_LEN: usize = N_HEADS * HEAD * HEAD;
 
 /// Os tres kernels da camada (o `Module` precisa viver tanto quanto as funcoes).
-pub struct GdnKernels { _m: Module, conv: Function, delta: Function, norm: Function }
+pub struct GdnKernels { _m: Module, conv: Function, delta: Function, norm: Function, conv_t: Function, delta_t: Function, norm_t: Function }
 impl GdnKernels {
     pub fn new() -> qr_cuda::Result<Self> {
         let m = Module::load(cubin::GDN)?;
-        Ok(Self { conv: m.function("gdn_conv")?, delta: m.function("gdn_delta")?, norm: m.function("gdn_norm")?, _m: m })
+        Ok(Self { conv: m.function("gdn_conv")?, delta: m.function("gdn_delta")?, norm: m.function("gdn_norm")?,
+                   conv_t: m.function("gdn_conv_t")?, delta_t: m.function("gdn_delta_t")?, norm_t: m.function("gdn_norm_t")?, _m: m })
     }
 }
 
@@ -76,6 +77,25 @@ pub fn gdn_decode(k: &GdnKernels, st: &Stream, w: &GdnWeights, state: &GdnState,
                   &mut [arg!(c), arg!(bap), arg!(dt), arg!(sa), arg!(s), arg!(o)])?;
         st.launch(k.norm, Launch { grid: (N_HEADS as u32, 1, 1), block: (128, 1, 1), smem: 0 },
                   &mut [arg!(o), arg!(z), arg!(nw), arg!(yp), arg!(eps)])?;
+    }
+    Ok(())
+}
+
+/// `gdn_decode` para `nt` tokens (F6b): qkvz [nt][12288], ba [nt][64], saidas `y` [nt][4096]; `c` [nt][8192] e `o` [nt][4096] sao
+/// scratch. A recorrencia roda dentro dos kernels; `snap_conv`/`snap_s` recebem o estado depois de cada token menos o ultimo.
+pub fn gdn_decode_t(k: &GdnKernels, st: &Stream, w: &GdnWeights, state: &GdnState, c: u64, o: u64, qkvz: u64, ba: u64, y: u64,
+                    nt: usize, snap_conv: u64, snap_s: u64) -> qr_cuda::Result<()> {
+    let (mut qkv, mut z) = (qkvz, qkvz + (N_CH * 4) as u64);
+    let (mut cs, mut cw, mut cp, mut n_, mut sc_) = (state.conv.ptr, w.conv_w.ptr, c, nt as i32, snap_conv);
+    let (mut bap, mut dt, mut sa, mut s, mut op, mut ss) = (ba, w.dt_bias.ptr, w.ssm_a.ptr, state.s.ptr, o, snap_s);
+    let (mut nw, mut yp, mut eps) = (w.norm.ptr, y, w.eps);
+    unsafe {
+        st.launch(k.conv_t, Launch { grid: ((N_CH / 256) as u32, 1, 1), block: (256, 1, 1), smem: 0 },
+                  &mut [arg!(qkv), arg!(cs), arg!(cw), arg!(cp), arg!(n_), arg!(sc_)])?;
+        st.launch(k.delta_t, Launch { grid: (8, N_HEADS as u32, 1), block: (128, 1, 1), smem: 0 },
+                  &mut [arg!(cp), arg!(bap), arg!(dt), arg!(sa), arg!(s), arg!(op), arg!(n_), arg!(ss)])?;
+        st.launch(k.norm_t, Launch { grid: (N_HEADS as u32, nt as u32, 1), block: (128, 1, 1), smem: 0 },
+                  &mut [arg!(op), arg!(z), arg!(nw), arg!(yp), arg!(eps)])?;
     }
     Ok(())
 }

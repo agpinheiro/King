@@ -6,6 +6,7 @@
 //! tokens: por isso o resultado e identico ao greedy normal. O estado recorrente (GDN conv+S, historico da PLE) ganha
 //! um retrato depois de cada token menos o ultimo, para desfazer os tokens rejeitados.
 use super::*;
+use crate::gdn::gdn_decode_t;
 use qr_cuda::{Graph, PinnedBuf};
 use std::mem::ManuallyDrop;
 use std::time::Instant;
@@ -21,6 +22,7 @@ pub(super) struct Spec {
     pregate: DevBuf, gated: DevBuf, logits_r: DevBuf, ids: DevBuf, wts: DevBuf, gu: DevBuf, sw: DevBuf, ed: DevBuf, sgu: DevBuf,
     ssw: DevBuf, sh: DevBuf, sgate: DevBuf, moe: DevBuf, ffn: DevBuf, c: DevBuf, logits: DevBuf,
     toks: DevBuf, pos: DevBuf, out: DevBuf,
+    gc: DevBuf, go: DevBuf, pemb: DevBuf, pkey: DevBuf, pval: DevBuf, qn: DevBuf, qr: DevBuf, kn: DevBuf, apv: DevBuf, api: DevBuf, acnt: DevBuf,
     /// R depois da camada 39 de cada token da verificacao (o `h_nextn` verdadeiro, para o MTP).
     hnv: DevBuf,
     stage: PinnedBuf,
@@ -56,11 +58,14 @@ impl<'g> Model<'g> {
             sw: f32buf(m * N_USED * N_FF)?, ed: f32buf(m * N_USED * N_EMBD)?, sgu: f32buf(m * 2 * N_FF)?, ssw: f32buf(m * N_FF)?, sh: f32buf(m * N_EMBD)?,
             sgate: f32buf(m)?, moe: f32buf(m * N_EMBD)?, ffn: f32buf(m * N_EMBD)?, c: f32buf(m * N_EMBD)?, logits: f32buf(m * 248320)?,
             toks: f32buf(m)?, pos: f32buf(m)?, out: f32buf(m)?, hnv: f32buf(m * R_LEN)?,
+            gc: f32buf(m * 8192)?, go: f32buf(m * 4096)?, pemb: f32buf(m * 2048)?, pkey: f32buf(m * 8192)?, pval: f32buf(m * 2048)?,
+            qn: f32buf(m * 4096)?, qr: f32buf(m * 4096)?, kn: f32buf(m * 512)?, apv: f32buf(m * ARGMAX_G as usize)?, api: f32buf(m * ARGMAX_G as usize)?, acnt: f32buf(m)?,
             stage: PinnedBuf::new(STAGE).map_err(e)?,
             gsnap: (0..N_LAYER).map(|il| if self.gdn[il].is_some() { Ok(Some((f32buf((m - 1) * CONV_STATE_LEN)?, f32buf((m - 1) * S_LEN)?))) } else { Ok(None) }).collect::<Res<_>>()?,
             psnap: f32buf((m - 1) * 9 * R_LEN)?,
             graphs: RefCell::new((0..=m).map(|_| None).collect()), t_last: Cell::new(0), dbg: RefCell::new(None),
         };
+        self.s.memset(&sp.acnt, 0).map_err(e)?;
         self.fast.as_mut().unwrap().spec = Some(sp);
         self.s.sync().map_err(e)
     }
@@ -77,14 +82,13 @@ impl<'g> Model<'g> {
     /// HC_MIX em lote: (hc_norm por token se `!normed`) -> hc_down -> hc_up fundido; `a`/`out` recebe as T entradas do mixer.
     fn vmix(&self, fw: &FastW, sp: &Spec, hc: &FHc, t: usize, normed: bool, out: &DevBuf) -> Res<()> {
         let s = &self.s;
-        if !normed { for i in 0..t { self.hcm.hc_norm_ptr(s, sp.r.ptr + (i * R_LEN * 4) as u64, hc.norm.ptr, sp.xn.ptr + (i * R_LEN * 4) as u64).map_err(e)?; } }
+        if !normed { self.hcm.hc_norm_t(s, sp.r.ptr, hc.norm.ptr, sp.xn.ptr, t).map_err(e)?; }
         fw.fast.gemv_t(s, hc.down.ty, hc.down.buf.ptr, sp.xn.ptr, R_LEN, sp.li.ptr, hc.down.rows, hc.down.cols, t).map_err(e)?;
         if hc.fused && hc.down.rows != 260 { return Err("hc fundido espera down com 260 linhas".into()); }
         if hc.fused { return fw.fast.hc_up_t(s, hc.up.buf.ptr, sp.li.ptr, sp.xn.ptr, out.ptr, sp.inj.ptr, t).map_err(e); }
-        for i in 0..t { self.hcm.hc_split(s, &vw(&sp.li, i, hc.down.rows), &vw(&sp.lo, i, 256), &vw(&sp.inj, i, 4)).map_err(e)?; }
+        self.hcm.hc_split_t(s, sp.li.ptr, hc.down.rows, sp.lo.ptr, sp.inj.ptr, t).map_err(e)?;
         self.gt(fw, &hc.up, sp.lo.ptr, 256, sp.gate.ptr, t)?;
-        for i in 0..t { self.hcm.hc_pre(s, &vw(&sp.xn, i, R_LEN), &vw(&sp.gate, i, hc.up.rows), &vw(out, i, N_EMBD)).map_err(e)?; }
-        Ok(())
+        self.hcm.hc_pre_t(s, sp.xn.ptr, sp.gate.ptr, hc.up.rows, out.ptr, t).map_err(e)
     }
 
     fn gt(&self, fw: &FastW, m: &FMat, x: u64, x_stride: usize, y: u64, t: usize) -> Res<()> {
@@ -99,34 +103,22 @@ impl<'g> Model<'g> {
                 self.gt(fw, qkvz, sp.a.ptr, N_EMBD, sp.qkvz.ptr, t)?;
                 self.gt(fw, ba, sp.a.ptr, N_EMBD, sp.ba.ptr, t)?;
                 let st = self.gdn[il].as_ref().unwrap();
-                for i in 0..t {
-                    gdn_decode(&self.gdn_k, s, w, st, &b.gscr, &vw(&sp.qkvz, i, 12288), &vw(&sp.ba, i, 64), &vw(&sp.gy, i, 4096)).map_err(e)?;
-                    if i + 1 < t {
-                        let (cs, ss) = sp.gsnap[il].as_ref().unwrap();
-                        s.copy_dtod_raw(cs.ptr + (i * CONV_STATE_LEN * 4) as u64, st.conv.ptr, CONV_STATE_LEN * 4).map_err(e)?;
-                        s.copy_dtod_raw(ss.ptr + (i * S_LEN * 4) as u64, st.s.ptr, S_LEN * 4).map_err(e)?;
-                    }
-                }
+                let (cs, ss) = sp.gsnap[il].as_ref().unwrap();
+                gdn_decode_t(&self.gdn_k, s, w, st, sp.gc.ptr, sp.go.ptr, sp.qkvz.ptr, sp.ba.ptr, sp.gy.ptr, t, cs.ptr, ss.ptr).map_err(e)?;
                 self.gt(fw, out, sp.gy.ptr, 4096, sp.y.ptr, t)?;
             }
             FMixer::Attn { qkv, o, qn, kn } => {
                 let kv = self.kv[il].as_ref().unwrap();
                 self.gt(fw, qkv, sp.a.ptr, N_EMBD, sp.qkv.ptr, t)?;
-                for i in 0..t {
-                    let base = sp.qkv.ptr + (i * 9216 * 4) as u64;
-                    let (q, k, v, pp) = (base, base + 8192 * 4, base + 8704 * 4, sp.pos.ptr + (i * 4) as u64);
-                    self.attn.prep_ptrs(s, q, k, v, qn, kn, 0, pp, kv, &b.prep).map_err(e)?;
-                    self.attn.decode_ptrs(s, b.prep.q_rope.ptr, q, kv, 1, pp, vw(&sp.pregate, i, 4096).ptr, vw(&sp.gated, i, 4096).ptr).map_err(e)?;
-                }
+                self.attn.prep_t(s, sp.qkv.ptr, qn, kn, sp.pos.ptr, kv, sp.qn.ptr, sp.qr.ptr, sp.kn.ptr, t).map_err(e)?;
+                self.attn.decode_t(s, sp.qr.ptr, sp.qkv.ptr, kv, sp.pos.ptr, sp.pregate.ptr, sp.gated.ptr, t).map_err(e)?;
                 self.gt(fw, o, sp.gated.ptr, 4096, sp.y.ptr, t)?;
             }
         }
-        for i in 0..t {
-            self.hcm.hc_post_norm(s, &vw(&sp.y, i, N_EMBD), &vw(&sp.r, i, R_LEN), &vw(&sp.inj, i, 4), &lw.hc[1].norm, &vw(&sp.xn, i, R_LEN)).map_err(e)?;
-        }
+        self.hcm.hc_post_norm_t(s, sp.y.ptr, sp.r.ptr, sp.inj.ptr, lw.hc[1].norm.ptr, sp.xn.ptr, t).map_err(e)?;
         self.vmix(fw, sp, &lw.hc[1], t, true, &sp.a)?;
         self.gt(fw, &lw.router, sp.a.ptr, N_EMBD, sp.logits_r.ptr, t)?;
-        for i in 0..t { self.hcm.moe_route(s, &vw(&sp.logits_r, i, N_EXPERT), &vw(&sp.ids, i, N_USED), &vw(&sp.wts, i, N_USED)).map_err(e)?; }
+        self.hcm.moe_route_t(s, sp.logits_r.ptr, sp.ids.ptr, sp.wts.ptr, t).map_err(e)?;
         let (g, d) = (&lw.exp_gu, &lw.exp_down);
         fw.fast.batch_y(s, g.ty, g.buf.ptr, sp.ids.ptr, t * N_USED, sp.a.ptr, N_EMBD, N_USED, sp.gu.ptr, g.rows, g.cols).map_err(e)?;
         self.hcm.swiglu_gu(s, sp.gu.ptr, sp.sw.ptr, N_FF, t * N_USED).map_err(e)?;
@@ -134,17 +126,11 @@ impl<'g> Model<'g> {
         self.gt(fw, &lw.sh_gu, sp.a.ptr, N_EMBD, sp.sgu.ptr, t)?;
         self.hcm.swiglu_gu(s, sp.sgu.ptr, sp.ssw.ptr, N_FF, t).map_err(e)?;
         self.gt(fw, &lw.sh_down, sp.ssw.ptr, N_FF, sp.sh.ptr, t)?;
-        for i in 0..t {
-            self.hcm.dot(s, &lw.sh_gate_inp, &vw(&sp.a, i, N_EMBD), &vw(&sp.sgate, i, 1), N_EMBD).map_err(e)?;
-            self.hcm.moe_out(s, &vw(&sp.ed, i, N_USED * N_EMBD), &vw(&sp.wts, i, N_USED), &vw(&sp.sh, i, N_EMBD), &vw(&sp.sgate, i, 1),
-                             &vw(&sp.moe, i, N_EMBD), &vw(&sp.ffn, i, N_EMBD)).map_err(e)?;
-        }
+        self.hcm.dot_t(s, &lw.sh_gate_inp, sp.a.ptr, sp.sgate.ptr, N_EMBD, t).map_err(e)?;
+        self.hcm.moe_out_t(s, sp.ed.ptr, sp.wts.ptr, sp.sh.ptr, sp.sgate.ptr, sp.moe.ptr, sp.ffn.ptr, t).map_err(e)?;
         let next = if il + 1 < N_LAYER { &fw.layers[il + 1].hc[0].norm } else { &fw.head_hc.norm };
-        for i in 0..t {
-            let (f, r, inj) = (vw(&sp.ffn, i, N_EMBD), vw(&sp.r, i, R_LEN), vw(&sp.inj, i, 4));
-            if il + 1 != self.ple_il { self.hcm.hc_post_norm(s, &f, &r, &inj, next, &vw(&sp.xn, i, R_LEN)).map_err(e)?; }
-            else { self.hcm.hc_post(s, &f, &r, &inj, &r).map_err(e)?; }
-        }
+        if il + 1 != self.ple_il { self.hcm.hc_post_norm_t(s, sp.ffn.ptr, sp.r.ptr, sp.inj.ptr, next.ptr, sp.xn.ptr, t).map_err(e)?; }
+        else { self.hcm.hc_post_t(s, sp.ffn.ptr, sp.r.ptr, sp.inj.ptr, sp.r.ptr, t).map_err(e)?; }
         Ok(())
     }
 
@@ -157,20 +143,14 @@ impl<'g> Model<'g> {
             s.copy_htod(&sp.toks, std::slice::from_raw_parts(p.add(OFF_TOKS).cast::<i32>(), t)).map_err(e)?;
             s.copy_htod(&sp.pos, std::slice::from_raw_parts(p.add(OFF_POS).cast::<u32>(), t)).map_err(e)?;
         }
-        for i in 0..t {
-            let (mut tb, mut tp, mut v, mut r) = (fw.tbl.ptr, sp.toks.ptr + (i * 4) as u64, fw.vocab as i32, sp.r.ptr + (i * R_LEN * 4) as u64);
-            // SAFETY: embed_q5k(const uchar*, const int*, int, float*).
-            unsafe { s.launch(self.embed, Launch { grid: (8, 1, 1), block: (256, 1, 1), smem: 0 }, &mut [arg!(tb), arg!(tp), arg!(v), arg!(r)]).map_err(e)?; }
+        // SAFETY: embed_q5k_t(const uchar*, const int*, int, float*): coluna = gridDim.y.
+        unsafe {
+            let (mut tb, mut tp, mut v, mut r) = (fw.tbl.ptr, sp.toks.ptr, fw.vocab as i32, sp.r.ptr);
+            s.launch(self.embed_t, Launch { grid: (8, t as u32, 1), block: (256, 1, 1), smem: 0 }, &mut [arg!(tb), arg!(tp), arg!(v), arg!(r)]).map_err(e)?;
+            s.copy_htod(&sp.pemb, std::slice::from_raw_parts(sp.stage.as_ptr().cast::<f32>(), t * 2048)).map_err(e)?;
         }
         for il in 0..N_LAYER {
-            if il == self.ple_il {
-                for i in 0..t {
-                    // SAFETY: idem; o `ple_embd` do token i esta em OFF_EMB + i*2048*4.
-                    unsafe { s.copy_htod(&self.ple.emb, std::slice::from_raw_parts(sp.stage.as_ptr().add(i * 2048 * 4).cast::<f32>(), 2048)).map_err(e)?; }
-                    self.ple.step_dev(s, &vw(&sp.r, i, R_LEN))?;
-                    if i + 1 < t { s.copy_dtod_raw(sp.psnap.ptr + (i * 9 * R_LEN * 4) as u64, self.ple.hist.ptr, 9 * R_LEN * 4).map_err(e)?; }
-                }
-            }
+            if il == self.ple_il { self.ple.step_t(s, sp.r.ptr, sp.pemb.ptr, sp.pkey.ptr, sp.pval.ptr, t, sp.psnap.ptr)?; }
             self.flayer_v(fw, sp, il, t)?;
             if sp.dbg.borrow().is_some() {
                 s.sync().map_err(e)?;
@@ -178,14 +158,14 @@ impl<'g> Model<'g> {
                 sp.dbg.borrow_mut().as_mut().unwrap().push(r);
             }
         }
-        for i in 0..t { s.copy_dtod_raw(sp.hnv.ptr + (i * R_LEN * 4) as u64, sp.r.ptr + (i * R_LEN * 4) as u64, R_LEN * 4).map_err(e)?; }
+        s.copy_dtod_raw(sp.hnv.ptr, sp.r.ptr, t * R_LEN * 4).map_err(e)?;
         self.vmix(fw, sp, &fw.head_hc, t, true, &sp.c)?;
         self.gt(fw, &fw.head_out, sp.c.ptr, N_EMBD, sp.logits.ptr, t)?;
         let n = fw.head_out.rows;
-        for i in 0..t {
-            let (mut x, mut nn, mut pv, mut pi, mut cnt, mut o, mut pp) = (sp.logits.ptr + (i * n * 4) as u64, n as i32, fw.pv.ptr, fw.pi.ptr, fw.cnt.ptr, sp.out.ptr + (i * 4) as u64, 0u64);
-            // SAFETY: argmax_mb(const float*, int, float*, int*, unsigned*, int*, unsigned*); posp = null.
-            unsafe { s.launch(self.argmax_mb, Launch { grid: (ARGMAX_G, 1, 1), block: (1024, 1, 1), smem: 0 }, &mut [arg!(x), arg!(nn), arg!(pv), arg!(pi), arg!(cnt), arg!(o), arg!(pp)]).map_err(e)?; }
+        {
+            let (mut x, mut nn, mut pv, mut pi, mut cnt, mut o) = (sp.logits.ptr, n as i32, sp.apv.ptr, sp.api.ptr, sp.acnt.ptr, sp.out.ptr);
+            // SAFETY: argmax_mb_t(const float*, int, float*, int*, unsigned*, int*).
+            unsafe { s.launch(self.argmax_mb_t, Launch { grid: (ARGMAX_G, t as u32, 1), block: (1024, 1, 1), smem: 0 }, &mut [arg!(x), arg!(nn), arg!(pv), arg!(pi), arg!(cnt), arg!(o)]).map_err(e)?; }
         }
         // SAFETY: idem; OFF_OUT alinhado.
         let ids = unsafe { std::slice::from_raw_parts_mut(sp.stage.as_ptr().add(OFF_OUT).cast::<i32>(), t) };

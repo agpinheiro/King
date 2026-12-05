@@ -21,7 +21,7 @@ __device__ float block_sum(float v, float* sm) {
 // Um bloco por cabeca: [0,16) q, [16,18) k, [18,20) v. 256 threads.
 // qfull: [16][512] (por cabeca: q[0:256] | gate[256:512]); kraw/vraw: [2][256].
 // IMROPE de texto (t=h=w=pos): par p em 0..31 gira (x[p], x[p+32]) com theta = pos * base^(-p/32).
-extern "C" __global__ void attn_prep(const float* qfull, const float* kraw, const float* vraw,
+__device__ void attn_prep_b(const float* qfull, const float* kraw, const float* vraw,
                                      const float* qw, const float* kw, unsigned pos, float base, float eps,
                                      __half* kc, __half* vc, unsigned max_ctx,
                                      float* q_normed, float* q_rope, float* k_normed, const unsigned* posp) {
@@ -61,7 +61,7 @@ extern "C" __global__ void attn_prep(const float* qfull, const float* kraw, cons
 
 // Atencao causal densa de 1 token sobre n celulas. Um bloco por cabeca q, 256 threads.
 // smem dinamico: n floats (scores). pregate/gated: [16][256].
-extern "C" __global__ void attn_decode(const float* q, const float* qfull, const __half* kc, const __half* vc,
+__device__ void attn_decode_b(const float* q, const float* qfull, const __half* kc, const __half* vc,
                                        unsigned max_ctx, unsigned n, float scale,
                                        float* pregate, float* gated, int emu, const unsigned* posp) {
     extern __shared__ float sc[];
@@ -101,3 +101,23 @@ extern "C" __global__ void attn_decode(const float* q, const float* qfull, const
     pregate[h * HD + t] = acc;
     gated[h * HD + t] = acc / (1.f + __expf(-g));
 }
+
+extern "C" __global__ void attn_prep(const float* qfull, const float* kraw, const float* vraw,
+                                     const float* qw, const float* kw, unsigned pos, float base, float eps,
+                                     __half* kc, __half* vc, unsigned max_ctx,
+                                     float* q_normed, float* q_rope, float* k_normed, const unsigned* posp) {
+    attn_prep_b(qfull, kraw, vraw, qw, kw, pos, base, eps, kc, vc, max_ctx, q_normed, q_rope, k_normed, posp); }
+extern "C" __global__ void attn_decode(const float* q, const float* qfull, const __half* kc, const __half* vc,
+                                       unsigned max_ctx, unsigned n, float scale,
+                                       float* pregate, float* gated, int emu, const unsigned* posp) {
+    attn_decode_b(q, qfull, kc, vc, max_ctx, n, scale, pregate, gated, emu, posp); }
+// Token t = gridDim.y: qkv com stride 9216 (q 8192 | k 512 | v 512), posicao em posp[t], saidas por token.
+extern "C" __global__ void attn_prep_t(const float* qkv, const float* qw, const float* kw, float base, float eps,
+                                       __half* kc, __half* vc, unsigned max_ctx,
+                                       float* q_normed, float* q_rope, float* k_normed, const unsigned* posp) {
+    const size_t b = blockIdx.y; const float* x = qkv + b * 9216;
+    attn_prep_b(x, x + 8192, x + 8704, qw, kw, 0, base, eps, kc, vc, max_ctx, q_normed + b * 4096, q_rope + b * 4096, k_normed + b * 512, posp + b); }
+extern "C" __global__ void attn_decode_t(const float* q, const float* qkv, const __half* kc, const __half* vc,
+                                         unsigned max_ctx, float scale, float* pregate, float* gated, int emu, const unsigned* posp) {
+    const size_t b = blockIdx.y;
+    attn_decode_b(q + b * 4096, qkv + b * 9216, kc, vc, max_ctx, 0, scale, pregate + b * 4096, gated + b * 4096, emu, posp + b); }

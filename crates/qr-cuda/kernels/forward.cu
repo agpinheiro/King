@@ -56,7 +56,7 @@ __device__ void block_best(float& bv, int& bi) {
 // Grid de G blocos de 1024 threads. Cada bloco grava seu melhor em (pv, pi); o ultimo a terminar (contador) reduz os G
 // parciais, grava out[0] (empate -> menor indice, igual ao argmax_f32), zera o contador (o graph relanca) e soma 1 em
 // *posp (a posicao do proximo token, se posp != null).
-extern "C" __global__ void argmax_mb(const float* x, int n, float* pv, int* pi, unsigned* cnt, int* out, unsigned* posp) {
+__device__ void argmax_mb_b(const float* x, int n, float* pv, int* pi, unsigned* cnt, int* out, unsigned* posp) {
     __shared__ bool last;
     float bv = -INFINITY;
     int bi = 0x7fffffff;
@@ -87,7 +87,7 @@ __device__ __forceinline__ void scale_min_k4(int j, const unsigned char* q, int&
 
 // Linha do token_embd (Q5_K, 2048 = 8 blocos) -> r[4][2048] (o mesmo vetor nas 4 streams). Grid 8 x 256 threads;
 // as contas sao as do dequant_row da CPU (sem FMA, para sair bit a bit igual).
-extern "C" __global__ void embed_q5k(const unsigned char* tbl, const int* tokp, int vocab, float* r) {
+__device__ void embed_q5k_b(const unsigned char* tbl, const int* tokp, int vocab, float* r) {
     int tok = *tokp;
     if (tok < 0 || tok >= vocab) tok = 0;
     const unsigned char* b = tbl + ((size_t)tok * 8 + blockIdx.x) * 176;
@@ -123,3 +123,11 @@ extern "C" __global__ void l2_prefetch_last(const char* p, unsigned long long by
     for (unsigned long long o = ((unsigned long long)blockIdx.x * blockDim.x + threadIdx.x) * 128; o < bytes; o += (unsigned long long)gridDim.x * blockDim.x * 128)
         asm volatile("prefetch.global.L2::evict_last [%0];" :: "l"(p + o));
 }
+
+extern "C" __global__ void argmax_mb(const float* x, int n, float* pv, int* pi, unsigned* cnt, int* out, unsigned* posp) { argmax_mb_b(x, n, pv, pi, cnt, out, posp); }
+extern "C" __global__ void embed_q5k(const unsigned char* tbl, const int* tokp, int vocab, float* r) { embed_q5k_b(tbl, tokp, vocab, r); }
+// Colunas em gridDim.y: x + y*n, parciais pv/pi por coluna (gridDim.x cada), contador cnt[y], out[y]; sem posp.
+extern "C" __global__ void argmax_mb_t(const float* x, int n, float* pv, int* pi, unsigned* cnt, int* out) {
+    const size_t b = blockIdx.y; argmax_mb_b(x + b * n, n, pv + b * gridDim.x, pi + b * gridDim.x, cnt + b, out + b, nullptr); }
+extern "C" __global__ void embed_q5k_t(const unsigned char* tbl, const int* tokp, int vocab, float* r) {
+    embed_q5k_b(tbl, tokp + blockIdx.y, vocab, r + (size_t)blockIdx.y * 8192); }

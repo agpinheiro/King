@@ -11,7 +11,7 @@
 __device__ __forceinline__ float bf16_to_f32(unsigned short b) { return __uint_as_float(((unsigned)b) << 16); }
 
 // y[o] = sum_i w[o*n_in + i] * x[i], w BF16. Um warp por linha, 8 linhas por bloco (256 threads).
-extern "C" __global__ void ple_matvec_bf16(const unsigned short* w, const float* x, float* y, int n_in, int n_out) {
+__device__ void ple_matvec_bf16_b(const unsigned short* w, const float* x, float* y, int n_in, int n_out) {
     int o = blockIdx.x * 8 + (threadIdx.x >> 5);
     int lane = threadIdx.x & 31;
     if (o >= n_out) return;
@@ -35,7 +35,7 @@ __device__ float block_sum(float v, float* sm) {
 
 // Um bloco por stream. R[st*2048+e] += gated + silu(conv); hist [9][8192] desloca 1 coluna e guarda nrm.
 // Saidas de depuracao: gate_out[4], gated_out[8192], conv_out[8192] (silu(conv), sem o residual).
-extern "C" __global__ void ple_inject(float* R, const float* key, const float* value,
+__device__ void ple_inject_b(float* R, const float* key, const float* value,
                                       const float* norm_key, const float* norm_query, const float* norm_conv,
                                       const float* conv_w /* [8192][4] */, float* hist,
                                       float* gate_out, float* gated_out, float* conv_out, float eps) {
@@ -71,5 +71,27 @@ extern "C" __global__ void ple_inject(float* R, const float* key, const float* v
         gated_out[c] = gated;
         conv_out[c] = cv;
         R[c] += gated + cv;
+    }
+}
+
+extern "C" __global__ void ple_matvec_bf16(const unsigned short* w, const float* x, float* y, int n_in, int n_out) { ple_matvec_bf16_b(w, x, y, n_in, n_out); }
+extern "C" __global__ void ple_inject(float* R, const float* key, const float* value, const float* norm_key, const float* norm_query, const float* norm_conv,
+                                      const float* conv_w, float* hist, float* gate_out, float* gated_out, float* conv_out, float eps) {
+    ple_inject_b(R, key, value, norm_key, norm_query, norm_conv, conv_w, hist, gate_out, gated_out, conv_out, eps); }
+// Coluna = gridDim.y (x + y*n_in, y + y*n_out).
+extern "C" __global__ void ple_matvec_bf16_t(const unsigned short* w, const float* x, float* y, int n_in, int n_out) {
+    ple_matvec_bf16_b(w, x + (size_t)blockIdx.y * n_in, y + (size_t)blockIdx.y * n_out, n_in, n_out); }
+// T tokens em ordem dentro do kernel; R [T][8192], key [T][8192], value [T][2048]; snap = hist depois de cada token menos o ultimo.
+extern "C" __global__ void ple_inject_t(float* R, const float* key, const float* value, const float* norm_key, const float* norm_query, const float* norm_conv,
+                                        const float* conv_w, float* hist, float* gate_out, float* gated_out, float* conv_out, float eps, int nt, float* snap) {
+    for (int i = 0; i < nt; i++) {
+        ple_inject_b(R + (size_t)i * CH, key + (size_t)i * CH, value + (size_t)i * N_EMBD, norm_key, norm_query, norm_conv, conv_w, hist, gate_out, gated_out, conv_out, eps);
+        if (i + 1 < nt) {
+            for (int e = threadIdx.x; e < N_EMBD; e += blockDim.x) {
+                const int c = blockIdx.x * N_EMBD + e;
+                for (int j = 0; j < HIST; j++) snap[(size_t)i * HIST * CH + j * CH + c] = hist[j * CH + c];
+            }
+        }
+        __syncthreads();
     }
 }

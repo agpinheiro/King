@@ -22,7 +22,7 @@ __device__ float block_sum(float v, float* sh) {
 }
 
 // xn[s,:] = rms_norm(R[s,:]) * g[s,:]; um bloco por stream. R, g, xn: [4][2048].
-extern "C" __global__ void hc_norm(const float* R, const float* g, float* xn, float eps) {
+__device__ void hc_norm_b(const float* R, const float* g, float* xn, float eps) {
     __shared__ float sh[32];
     const int s = blockIdx.x;
     const float* r = R + s * NE;
@@ -35,14 +35,14 @@ extern "C" __global__ void hc_norm(const float* R, const float* g, float* xn, fl
 
 // li = saida crua do matmul fused [W_down; W_inject] @ xn, 256 + 4 linhas (sem a escala 1/4).
 // lo = silu(li[0:256]/4); inject = li[256:260]/4 (cru, o 2*sigmoid fica no hc_post).
-extern "C" __global__ void hc_split(const float* li, float* lo, float* inject) {
+__device__ void hc_split_b(const float* li, float* lo, float* inject) {
     int i = threadIdx.x;
     if (i < 256) lo[i] = silu(li[i] * 0.25f);
     else if (i < 260) inject[i - 256] = li[i] * 0.25f;
 }
 
 // a[e] = 1/4 * sum_s xn[s,e] * sigmoid(gate[s,e])   (dsv4_hc_pre_gated)
-extern "C" __global__ void hc_pre(const float* xn, const float* gate, float* a) {
+__device__ void hc_pre_b(const float* xn, const float* gate, float* a) {
     int e = blockIdx.x * blockDim.x + threadIdx.x;
     if (e >= NE) return;
     float sum = 0.f;
@@ -51,7 +51,7 @@ extern "C" __global__ void hc_pre(const float* xn, const float* gate, float* a) 
 }
 
 // Rnew[s,e] = R[s,e] + y[e] * 2*sigmoid(inject[s])   (dsv4_hc_post sem comb). Pode ser in-place (Rnew == R).
-extern "C" __global__ void hc_post(const float* y, const float* R, const float* inject, float* Rnew) {
+__device__ void hc_post_b(const float* y, const float* R, const float* inject, float* Rnew) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= HC * NE) return;
     int s = i / NE, e = i % NE;
@@ -60,7 +60,7 @@ extern "C" __global__ void hc_post(const float* y, const float* R, const float* 
 
 // hc_post (in-place) seguido do hc_norm do proximo HC_MIX: um bloco por stream, 256 threads, mesma ordem de soma do
 // hc_norm (bit a bit igual aos dois kernels em sequencia).
-extern "C" __global__ void hc_post_norm(const float* y, float* R, const float* inject, const float* g, float* xn, float eps) {
+__device__ void hc_post_norm_b(const float* y, float* R, const float* inject, const float* g, float* xn, float eps) {
     __shared__ float sh[32];
     const int s = blockIdx.x;
     float* r = R + s * NE;
@@ -85,7 +85,7 @@ extern "C" __global__ void hc_post_norm(const float* y, float* R, const float* i
 // Roteador: softmax sobre 256 logits, top-8, pesos renormalizados.
 //   wts[k] = p[ids[k]] / max(sum_k p[ids[k]], 6.103515625e-5)   (clamp f16-min do build_moe_ffn; o GGUF nao tem
 //   expert_weights_norm_eps). Saida ordenada por p decrescente; empate -> menor indice de expert (igual topk-moe.cu).
-extern "C" __global__ void moe_route(const float* logits, int* ids, float* wts) {
+__device__ void moe_route_b(const float* logits, int* ids, float* wts) {
     __shared__ float p[N_EXPERT];
     __shared__ float sh[32];
     int t = threadIdx.x; // 256 threads
@@ -136,7 +136,7 @@ extern "C" __global__ void swiglu_gu(const float* gu, float* out, unsigned ff, u
 }
 
 // out[0] = dot(w, x) sobre n elementos; um bloco (gate escalar do shared expert).
-extern "C" __global__ void dot_f32(const float* w, const float* x, float* out, unsigned n) {
+__device__ void dot_f32_b(const float* w, const float* x, float* out, unsigned n) {
     __shared__ float sh[32];
     float s = 0.f;
     for (unsigned i = threadIdx.x; i < n; i += blockDim.x) s += w[i] * x[i];
@@ -145,7 +145,7 @@ extern "C" __global__ void dot_f32(const float* w, const float* x, float* out, u
 }
 
 // moe_out[e] = sum_k wts[k] * down[k][e]  (ffn_moe_out);  ffn_out[e] = moe_out[e] + sigmoid(sgate[0]) * shexp[e].
-extern "C" __global__ void moe_out(const float* down, const float* wts, const float* shexp, const float* sgate,
+__device__ void moe_out_b(const float* down, const float* wts, const float* shexp, const float* sgate,
                                    float* moe, float* ffn) {
     int e = blockIdx.x * blockDim.x + threadIdx.x;
     if (e >= NE) return;
@@ -154,3 +154,30 @@ extern "C" __global__ void moe_out(const float* down, const float* wts, const fl
     moe[e] = acc;
     ffn[e] = acc + sigm(sgate[0]) * shexp[e];
 }
+
+// Originais = corpo `_b`; versoes `_t`: gridDim.y = coluna (token) com os ponteiros deslocados por `s*` elementos. Mesma conta.
+extern "C" __global__ void hc_norm(const float* R, const float* g, float* xn, float eps) { hc_norm_b(R, g, xn, eps); }
+extern "C" __global__ void hc_split(const float* li, float* lo, float* inject) { hc_split_b(li, lo, inject); }
+extern "C" __global__ void hc_pre(const float* xn, const float* gate, float* a) { hc_pre_b(xn, gate, a); }
+extern "C" __global__ void hc_post(const float* y, const float* R, const float* inject, float* Rnew) { hc_post_b(y, R, inject, Rnew); }
+extern "C" __global__ void hc_post_norm(const float* y, float* R, const float* inject, const float* g, float* xn, float eps) { hc_post_norm_b(y, R, inject, g, xn, eps); }
+extern "C" __global__ void moe_route(const float* logits, int* ids, float* wts) { moe_route_b(logits, ids, wts); }
+extern "C" __global__ void dot_f32(const float* w, const float* x, float* out, unsigned n) { dot_f32_b(w, x, out, n); }
+extern "C" __global__ void moe_out(const float* down, const float* wts, const float* shexp, const float* sgate, float* moe, float* ffn) { moe_out_b(down, wts, shexp, sgate, moe, ffn); }
+
+extern "C" __global__ void hc_norm_t(const float* R, const float* g, float* xn, float eps, int sr, int sx) {
+    hc_norm_b(R + (size_t)blockIdx.y * sr, g, xn + (size_t)blockIdx.y * sx, eps); }
+extern "C" __global__ void hc_split_t(const float* li, float* lo, float* inject, int sl, int so, int si) {
+    hc_split_b(li + (size_t)blockIdx.y * sl, lo + (size_t)blockIdx.y * so, inject + (size_t)blockIdx.y * si); }
+extern "C" __global__ void hc_pre_t(const float* xn, const float* gate, float* a, int sx, int sg, int sa) {
+    hc_pre_b(xn + (size_t)blockIdx.y * sx, gate + (size_t)blockIdx.y * sg, a + (size_t)blockIdx.y * sa); }
+extern "C" __global__ void hc_post_t(const float* y, const float* R, const float* inject, float* Rnew, int sy, int sr, int si) {
+    const size_t b = blockIdx.y; hc_post_b(y + b * sy, R + b * sr, inject + b * si, Rnew + b * sr); }
+extern "C" __global__ void hc_post_norm_t(const float* y, float* R, const float* inject, const float* g, float* xn, float eps, int sy, int sr, int si, int sx) {
+    const size_t b = blockIdx.y; hc_post_norm_b(y + b * sy, R + b * sr, inject + b * si, g, xn + b * sx, eps); }
+extern "C" __global__ void moe_route_t(const float* logits, int* ids, float* wts, int sl, int si, int sw) {
+    const size_t b = blockIdx.y; moe_route_b(logits + b * sl, ids + b * si, wts + b * sw); }
+extern "C" __global__ void dot_f32_t(const float* w, const float* x, float* out, unsigned n, int sx) {
+    const size_t b = blockIdx.y; dot_f32_b(w, x + b * sx, out + b, n); }
+extern "C" __global__ void moe_out_t(const float* down, const float* wts, const float* shexp, const float* sgate, float* moe, float* ffn) {
+    const size_t b = blockIdx.y; moe_out_b(down + b * N_USED * NE, wts + b * N_USED, shexp + b * NE, sgate + b, moe + b * NE, ffn + b * NE); }

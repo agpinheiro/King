@@ -11,15 +11,16 @@ fn smi() -> (u32, u32) {
     (it.next().unwrap_or(u32::MAX), it.next().unwrap_or(u32::MAX))
 }
 /// Trava da GPU compartilhada (mkdir atomico), segurada ate o Drop; so mede com GPU ociosa.
-struct Lock;
+struct Lock(bool);
 impl Lock {
     fn take() -> Lock {
+        if std::env::var("MK_NOLOCK").is_ok() { return Lock(false); }  // trava ja segurada por tools/gpulock.sh
         let t0 = std::time::Instant::now();
         loop {
             if std::fs::create_dir(LOCK).is_ok() {
                 std::thread::sleep(std::time::Duration::from_millis(1500));
                 let (u, m) = smi();
-                if u <= 3 && m < 3000 { return Lock; }
+                if u <= 3 && m < 3000 { return Lock(true); }
                 eprintln!("GPU ocupada (util {u}% mem {m} MiB), soltando a trava");
                 let _ = std::fs::remove_dir(LOCK);
             }
@@ -28,7 +29,7 @@ impl Lock {
         }
     }
 }
-impl Drop for Lock { fn drop(&mut self) { let _ = std::fs::remove_dir(LOCK); } }
+impl Drop for Lock { fn drop(&mut self) { if self.0 { let _ = std::fs::remove_dir(LOCK); } } }
 
 thread_local! { static GPU: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) }; }
 fn ev(k: &str, d: i32) -> i32 { std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d) }
@@ -96,7 +97,7 @@ fn main() {
     let head = ev("MK_HEAD", 248320) as usize;
     let mk = Mk::build(&s, Params { layers, head_rows: head, pool_rs: 16, k: 4, ..Default::default() }).unwrap();
     let (mut stg, keys) = stages(&mk);
-    if cmd == "skel" {
+    if cmd == "skel" || cmd == "fence" {
         // esqueleto: N niveis uniformes [stream de MB MiB -> y -> barreira -> todos leem 8 KB]
         let (n, mb) = (ev("SK_N", 400) as usize, ev("SK_KB", 2048) as u64 * 1024);
         let base = mk.ws.last().unwrap().dev.ptr;
@@ -106,7 +107,7 @@ fn main() {
             g.bytes = mb; g.pad[0] = ev("SK_XF", 2048) as u64; g }).collect();
     }
     let nst = stg.len();
-    let rb = if cmd == "skel" { stg.iter().map(|g| g.bytes).sum::<u64>() } else { mk.read_bytes };
+    let rb = if cmd == "skel" || cmd == "fence" { stg.iter().map(|g| g.bytes).sum::<u64>() } else { mk.read_bytes };
     let sbytes: u64 = stg.iter().map(|g| g.bytes).sum();
     let free = Device::new().unwrap().mem_info().map(|m| m.0 >> 20).unwrap_or(0);
     println!("# {} estagios, {:.1} MB nos segmentos (Mk.read_bytes {:.1} MB), VRAM livre {} MiB, travado", nst, sbytes as f64 / 1e6, mk.read_bytes as f64 / 1e6, free);
@@ -119,7 +120,7 @@ fn main() {
     for b in [&d_ctr, &d_err, &d_tl, &d_y] { s.memset(b, 0).unwrap(); }
     let m = Module::load(cubin::MK4).unwrap();
     let f = m.function("mk4_run").unwrap();
-    let smem = 8 * 416 + 32 * 208 + 64;
+    let smem = 8 * 416 + 32 * 208 + 64 + 16 * 2 * 4 * 512;  // + lookahead cp.async (LACH=4, 2 buffers)
     f.set_max_dynamic_smem(smem as u32).unwrap();
     s.sync().unwrap();
     let nsm = mk.nsm as u32;
@@ -181,6 +182,26 @@ fn main() {
                 rep(label, ms, err(&s));
             }
             let ms0 = best(1, 0, 0, xr, &mut run); rep("so barreira + x 8 KB (sem pesos)", ms0, err(&s));
+        }
+        "fence" => {
+            // A2: o fence da barreira drena o lookahead? delta = (T - T_ref) / niveis; T_ref = o MESMO pipeline sem barreira
+            let n = nst as f64;
+            for (cl, ctrl) in [("16 warps leem; thread 0 (warp 0) faz o arrive", 0), ("15 warps leem; warp 0 so sincroniza (CTRL)", 256)] {
+                for (xl, xm) in [("com x 8 KB (L2)", 0), ("sem x", 2)] {
+                    println!("## {cl} | {xl}");
+                    let mut refs = std::collections::HashMap::new();
+                    for (label, pipe, mode) in [
+                        ("NOLOOK", 4, 4), ("lookahead regs", 0, 0), ("regs, lookahead DEPOIS do arrive (LATE)", 0, 1024),
+                        ("cp.async 1 nivel", 512, 512), ("cp.async 1 nivel, LATE", 512, 512 | 1024),
+                        ("cp.async 2 niveis", 2048, 2048), ("cp.async 2 niveis, LATE", 2048, 2048 | 1024),
+                        ("SEM fence, regs", 0, 128), ("SEM fence, NOLOOK", 4, 128 | 4), ("SEM fence, cp.async 1", 512, 128 | 512), ("SEM fence, cp.async 2", 2048, 128 | 2048)] {
+                        let r0 = *refs.entry(pipe).or_insert_with(|| { let r = best(64 | 2 | ctrl | pipe, 0, 0, xr, &mut run); r });
+                        let ms = best(mode | ctrl | xm, 0, 0, xr, &mut run);
+                        rep(&format!("  {label}"), ms, err(&s));
+                        println!("      ref (mesmo pipeline, sem barreira) {r0:.3} ms -> delta = {:.2} us/nivel", (ms - r0) * 1e3 / n);
+                    }
+                }
+            }
         }
         "ab" => {
             for (label, mode) in [("sem barreira, sem x, regs lookahead", 64 | 2), ("sem barreira, sem x, NOLOOK", 64 | 2 | 4), ("barreira, sem x, lookahead", 2), ("barreira, sem x, NOLOOK", 2 | 4)] {

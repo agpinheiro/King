@@ -1,0 +1,153 @@
+# 400 estagios, 838.9 MB nos segmentos (Mk.read_bytes 476.6 MB), VRAM livre 22680 MiB, travado
+## 16 warps leem; thread 0 (warp 0) faz o arrive | com x 8 KB (L2)
+      (parede 1.885 ms/token, GPU entre eventos 1.885 ms/token)
+      (parede 2.588 ms/token, GPU entre eventos 2.588 ms/token)
+  NOLOOK                                                2.588 ms   324.1 GB/s  36.7% de 884 
+      ref (mesmo pipeline, sem barreira) 1.885 ms -> delta = 1.76 us/nivel
+      (parede 1.548 ms/token, GPU entre eventos 1.548 ms/token)
+      (parede 2.538 ms/token, GPU entre eventos 2.538 ms/token)
+  lookahead regs                                        2.538 ms   330.5 GB/s  37.4% de 884 
+      ref (mesmo pipeline, sem barreira) 1.548 ms -> delta = 2.48 us/nivel
+      (parede 1.943 ms/token, GPU entre eventos 1.943 ms/token)
+  regs, lookahead DEPOIS do arrive (LATE)               1.943 ms   431.8 GB/s  48.8% de 884 
+      ref (mesmo pipeline, sem barreira) 1.548 ms -> delta = 0.99 us/nivel
+      (parede 1.248 ms/token, GPU entre eventos 1.248 ms/token)
+      (parede 2.174 ms/token, GPU entre eventos 2.174 ms/token)
+  cp.async 1 nivel                                      2.174 ms   385.9 GB/s  43.7% de 884 
+      ref (mesmo pipeline, sem barreira) 1.248 ms -> delta = 2.31 us/nivel
+      (parede 1.755 ms/token, GPU entre eventos 1.755 ms/token)
+  cp.async 1 nivel, LATE                                1.755 ms   477.9 GB/s  54.1% de 884 
+      ref (mesmo pipeline, sem barreira) 1.248 ms -> delta = 1.27 us/nivel
+      (parede 1.384 ms/token, GPU entre eventos 1.384 ms/token)
+      (parede 2.400 ms/token, GPU entre eventos 2.400 ms/token)
+  cp.async 2 niveis                                     2.400 ms   349.6 GB/s  39.5% de 884 
+      ref (mesmo pipeline, sem barreira) 1.384 ms -> delta = 2.54 us/nivel
+      (parede 1.986 ms/token, GPU entre eventos 1.986 ms/token)
+  cp.async 2 niveis, LATE                               1.986 ms   422.4 GB/s  47.8% de 884 
+      ref (mesmo pipeline, sem barreira) 1.384 ms -> delta = 1.51 us/nivel
+      (parede 2.468 ms/token, GPU entre eventos 2.468 ms/token)
+  SEM fence, regs                                       2.468 ms   339.9 GB/s  38.5% de 884 
+      ref (mesmo pipeline, sem barreira) 1.548 ms -> delta = 2.30 us/nivel
+      (parede 2.510 ms/token, GPU entre eventos 2.510 ms/token)
+  SEM fence, NOLOOK                                     2.510 ms   334.2 GB/s  37.8% de 884 
+      ref (mesmo pipeline, sem barreira) 1.885 ms -> delta = 1.56 us/nivel
+      (parede 1.798 ms/token, GPU entre eventos 1.798 ms/token)
+  SEM fence, cp.async 1                                 1.798 ms   466.6 GB/s  52.8% de 884 
+      ref (mesmo pipeline, sem barreira) 1.248 ms -> delta = 1.37 us/nivel
+      (parede 2.027 ms/token, GPU entre eventos 2.027 ms/token)
+  SEM fence, cp.async 2                                 2.027 ms   413.8 GB/s  46.8% de 884 
+      ref (mesmo pipeline, sem barreira) 1.384 ms -> delta = 1.61 us/nivel
+## 16 warps leem; thread 0 (warp 0) faz o arrive | sem x
+      (parede 1.879 ms/token, GPU entre eventos 1.879 ms/token)
+      (parede 2.436 ms/token, GPU entre eventos 2.436 ms/token)
+  NOLOOK                                                2.436 ms   344.4 GB/s  39.0% de 884 
+      ref (mesmo pipeline, sem barreira) 1.879 ms -> delta = 1.39 us/nivel
+      (parede 1.553 ms/token, GPU entre eventos 1.553 ms/token)
+      (parede 2.390 ms/token, GPU entre eventos 2.390 ms/token)
+  lookahead regs                                        2.390 ms   351.0 GB/s  39.7% de 884 
+      ref (mesmo pipeline, sem barreira) 1.553 ms -> delta = 2.09 us/nivel
+      (parede 1.810 ms/token, GPU entre eventos 1.810 ms/token)
+  regs, lookahead DEPOIS do arrive (LATE)               1.810 ms   463.4 GB/s  52.4% de 884 
+      ref (mesmo pipeline, sem barreira) 1.553 ms -> delta = 0.64 us/nivel
+      (parede 1.240 ms/token, GPU entre eventos 1.239 ms/token)
+      (parede 2.051 ms/token, GPU entre eventos 2.051 ms/token)
+  cp.async 1 nivel                                      2.051 ms   409.0 GB/s  46.3% de 884 
+      ref (mesmo pipeline, sem barreira) 1.239 ms -> delta = 2.03 us/nivel
+      (parede 1.610 ms/token, GPU entre eventos 1.609 ms/token)
+  cp.async 1 nivel, LATE                                1.609 ms   521.2 GB/s  59.0% de 884 
+      ref (mesmo pipeline, sem barreira) 1.239 ms -> delta = 0.93 us/nivel
+      (parede 1.373 ms/token, GPU entre eventos 1.373 ms/token)
+      (parede 2.279 ms/token, GPU entre eventos 2.279 ms/token)
+  cp.async 2 niveis                                     2.279 ms   368.1 GB/s  41.6% de 884 
+      ref (mesmo pipeline, sem barreira) 1.373 ms -> delta = 2.26 us/nivel
+      (parede 1.741 ms/token, GPU entre eventos 1.741 ms/token)
+  cp.async 2 niveis, LATE                               1.741 ms   481.8 GB/s  54.5% de 884 
+      ref (mesmo pipeline, sem barreira) 1.373 ms -> delta = 0.92 us/nivel
+      (parede 2.312 ms/token, GPU entre eventos 2.312 ms/token)
+  SEM fence, regs                                       2.312 ms   362.9 GB/s  41.1% de 884 
+      ref (mesmo pipeline, sem barreira) 1.553 ms -> delta = 1.90 us/nivel
+      (parede 2.363 ms/token, GPU entre eventos 2.363 ms/token)
+  SEM fence, NOLOOK                                     2.363 ms   355.0 GB/s  40.2% de 884 
+      ref (mesmo pipeline, sem barreira) 1.879 ms -> delta = 1.21 us/nivel
+      (parede 1.638 ms/token, GPU entre eventos 1.638 ms/token)
+  SEM fence, cp.async 1                                 1.638 ms   512.1 GB/s  57.9% de 884 
+      ref (mesmo pipeline, sem barreira) 1.239 ms -> delta = 1.00 us/nivel
+      (parede 1.871 ms/token, GPU entre eventos 1.871 ms/token)
+  SEM fence, cp.async 2                                 1.871 ms   448.3 GB/s  50.7% de 884 
+      ref (mesmo pipeline, sem barreira) 1.373 ms -> delta = 1.25 us/nivel
+## 15 warps leem; warp 0 so sincroniza (CTRL) | com x 8 KB (L2)
+      (parede 1.812 ms/token, GPU entre eventos 1.811 ms/token)
+      (parede 2.593 ms/token, GPU entre eventos 2.593 ms/token)
+  NOLOOK                                                2.593 ms   323.5 GB/s  36.6% de 884 
+      ref (mesmo pipeline, sem barreira) 1.811 ms -> delta = 1.95 us/nivel
+      (parede 1.568 ms/token, GPU entre eventos 1.568 ms/token)
+      (parede 2.522 ms/token, GPU entre eventos 2.522 ms/token)
+  lookahead regs                                        2.522 ms   332.6 GB/s  37.6% de 884 
+      ref (mesmo pipeline, sem barreira) 1.568 ms -> delta = 2.38 us/nivel
+      (parede 1.832 ms/token, GPU entre eventos 1.832 ms/token)
+  regs, lookahead DEPOIS do arrive (LATE)               1.832 ms   458.0 GB/s  51.8% de 884 
+      ref (mesmo pipeline, sem barreira) 1.568 ms -> delta = 0.66 us/nivel
+      (parede 1.258 ms/token, GPU entre eventos 1.258 ms/token)
+      (parede 1.813 ms/token, GPU entre eventos 1.813 ms/token)
+  cp.async 1 nivel                                      1.813 ms   462.8 GB/s  52.4% de 884 
+      ref (mesmo pipeline, sem barreira) 1.258 ms -> delta = 1.39 us/nivel
+      (parede 1.703 ms/token, GPU entre eventos 1.703 ms/token)
+  cp.async 1 nivel, LATE                                1.703 ms   492.6 GB/s  55.7% de 884 
+      ref (mesmo pipeline, sem barreira) 1.258 ms -> delta = 1.11 us/nivel
+      (parede 1.412 ms/token, GPU entre eventos 1.412 ms/token)
+      (parede 1.996 ms/token, GPU entre eventos 1.996 ms/token)
+  cp.async 2 niveis                                     1.996 ms   420.2 GB/s  47.5% de 884 
+      ref (mesmo pipeline, sem barreira) 1.412 ms -> delta = 1.46 us/nivel
+      (parede 1.962 ms/token, GPU entre eventos 1.962 ms/token)
+  cp.async 2 niveis, LATE                               1.962 ms   427.6 GB/s  48.4% de 884 
+      ref (mesmo pipeline, sem barreira) 1.412 ms -> delta = 1.38 us/nivel
+      (parede 2.445 ms/token, GPU entre eventos 2.445 ms/token)
+  SEM fence, regs                                       2.445 ms   343.1 GB/s  38.8% de 884 
+      ref (mesmo pipeline, sem barreira) 1.568 ms -> delta = 2.19 us/nivel
+      (parede 2.513 ms/token, GPU entre eventos 2.513 ms/token)
+  SEM fence, NOLOOK                                     2.513 ms   333.9 GB/s  37.8% de 884 
+      ref (mesmo pipeline, sem barreira) 1.811 ms -> delta = 1.75 us/nivel
+      (parede 1.718 ms/token, GPU entre eventos 1.718 ms/token)
+  SEM fence, cp.async 1                                 1.718 ms   488.3 GB/s  55.2% de 884 
+      ref (mesmo pipeline, sem barreira) 1.258 ms -> delta = 1.15 us/nivel
+      (parede 1.943 ms/token, GPU entre eventos 1.943 ms/token)
+  SEM fence, cp.async 2                                 1.943 ms   431.6 GB/s  48.8% de 884 
+      ref (mesmo pipeline, sem barreira) 1.412 ms -> delta = 1.33 us/nivel
+## 15 warps leem; warp 0 so sincroniza (CTRL) | sem x
+      (parede 1.822 ms/token, GPU entre eventos 1.822 ms/token)
+      (parede 2.407 ms/token, GPU entre eventos 2.407 ms/token)
+  NOLOOK                                                2.407 ms   348.5 GB/s  39.4% de 884 
+      ref (mesmo pipeline, sem barreira) 1.822 ms -> delta = 1.46 us/nivel
+      (parede 1.504 ms/token, GPU entre eventos 1.504 ms/token)
+      (parede 2.383 ms/token, GPU entre eventos 2.383 ms/token)
+  lookahead regs                                        2.383 ms   352.0 GB/s  39.8% de 884 
+      ref (mesmo pipeline, sem barreira) 1.504 ms -> delta = 2.20 us/nivel
+      (parede 1.643 ms/token, GPU entre eventos 1.643 ms/token)
+  regs, lookahead DEPOIS do arrive (LATE)               1.643 ms   510.7 GB/s  57.8% de 884 
+      ref (mesmo pipeline, sem barreira) 1.504 ms -> delta = 0.35 us/nivel
+      (parede 1.261 ms/token, GPU entre eventos 1.261 ms/token)
+      (parede 1.642 ms/token, GPU entre eventos 1.642 ms/token)
+  cp.async 1 nivel                                      1.642 ms   511.0 GB/s  57.8% de 884 
+      ref (mesmo pipeline, sem barreira) 1.261 ms -> delta = 0.95 us/nivel
+      (parede 1.586 ms/token, GPU entre eventos 1.586 ms/token)
+  cp.async 1 nivel, LATE                                1.586 ms   528.8 GB/s  59.8% de 884 
+      ref (mesmo pipeline, sem barreira) 1.261 ms -> delta = 0.81 us/nivel
+      (parede 1.374 ms/token, GPU entre eventos 1.374 ms/token)
+      (parede 1.860 ms/token, GPU entre eventos 1.860 ms/token)
+  cp.async 2 niveis                                     1.860 ms   451.1 GB/s  51.0% de 884 
+      ref (mesmo pipeline, sem barreira) 1.374 ms -> delta = 1.21 us/nivel
+      (parede 1.707 ms/token, GPU entre eventos 1.707 ms/token)
+  cp.async 2 niveis, LATE                               1.707 ms   491.5 GB/s  55.6% de 884 
+      ref (mesmo pipeline, sem barreira) 1.374 ms -> delta = 0.83 us/nivel
+      (parede 2.303 ms/token, GPU entre eventos 2.303 ms/token)
+  SEM fence, regs                                       2.303 ms   364.3 GB/s  41.2% de 884 
+      ref (mesmo pipeline, sem barreira) 1.504 ms -> delta = 2.00 us/nivel
+      (parede 2.320 ms/token, GPU entre eventos 2.320 ms/token)
+  SEM fence, NOLOOK                                     2.320 ms   361.6 GB/s  40.9% de 884 
+      ref (mesmo pipeline, sem barreira) 1.822 ms -> delta = 1.25 us/nivel
+      (parede 1.571 ms/token, GPU entre eventos 1.571 ms/token)
+  SEM fence, cp.async 1                                 1.571 ms   534.0 GB/s  60.4% de 884 
+      ref (mesmo pipeline, sem barreira) 1.261 ms -> delta = 0.78 us/nivel
+      (parede 1.799 ms/token, GPU entre eventos 1.799 ms/token)
+  SEM fence, cp.async 2                                 1.799 ms   466.4 GB/s  52.8% de 884 
+      ref (mesmo pipeline, sem barreira) 1.374 ms -> delta = 1.06 us/nivel

@@ -1,0 +1,19 @@
+# S6 calibracao; livre 22.79 GiB
+# A) leitura com N SMs ativos (640 MiB, 16 warps por SM)
+   SMs        ms     GB/s    %884  GB/s por SM
+    82     0.788    845.1   95.6%         10.3
+    64     0.788    851.1   96.3%         13.3
+    48     0.795    843.2   95.4%         17.6
+    41     0.794    843.1   95.4%         20.6
+    32     0.798    841.3   95.2%         26.3
+    24     0.805    832.5   94.2%         34.7
+    16     0.806    832.7   94.2%         52.0
+     8     1.478    454.2   51.4%         56.8
+     4     2.915    230.2   26.0%         57.5
+     1    11.447     58.6    6.6%         58.6
+# B) troca entre SMs com a DRAM parada, 2000 rodadas; us por rodada
+so barreira                                                   0.68
+all-reduce RED u32 (82 x 2048) + leitura do dono              2.02
+all-reduce RED f32 (82 x 2048) + leitura do dono              1.89
+escaninho (82 x 2048 stores) + soma do dono (82 x 96)         2.76
+barreira + difusao de 2048 f32 (todos leem 8 KB)              2.55

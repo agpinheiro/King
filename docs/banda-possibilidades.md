@@ -384,3 +384,84 @@ Limites: atenção densa (ctx ≤ 2048) e MTP só no graph.
 Leitura: confirma a seção 10. Com sincronia por nível e x pela memória global, o modelo real fica
 abaixo do graph; o teto medido desse desenho é ~80–83% mesmo com x de graça. Passar do graph pede
 tirar o x da memória global (produzido no SM que consome) ou dependência por fatia.
+
+## 12. Intermediário local (S6, f4-local, 2026-12-05)
+
+Princípio: o dado intermediário fica perto de quem o consome (registradores/smem do mesmo SM; na
+pior hipótese L2). Probe `tools/probe/s6_local.cu` (+ calibração `s6_cal.cu`), formas, formatos e
+bytes reais, pesos sintéticos, dependências reais (top-k de verdade, q/k, rms por cabeça, scores).
+Resultados em `tools/probe/results/s6_cal.txt`, `s6_local.txt`, `s6_variantes.txt`.
+
+**Resultado: 64,6% de 884 (571 GB/s, 4,82 ms/token).** Acima do S4 no probe (58,5–60,8%), abaixo
+do piso dos motores síncronos do S5 (79,5–82,9%) e do portão de 75%. Não integrar.
+
+### Calibração (s6_cal)
+
+- Um SM sozinho lê 57–58 GB/s; **16 SMs já dão 94% do teto**, 24–82 SMs dão 94–96%. Equilíbrio de
+  bytes por SM **não** é obrigatório: basta ≥16–24 SMs lendo a cada instante.
+- Troca com a DRAM parada: barreira 0,68 µs; all-reduce de 2048 valores de 82 SMs por
+  `red.global.add` + leitura 1,9–2,0 µs; scatter em slots + soma do dono 2,76; difusão de 8 KB
+  para todos 2,55. RED é o mais barato; a troca custa ~1–2 µs, não os 28–34 µs/camada do x do S5.
+
+### Mapa de colocação (64 SMs donos, 16 do shared expert, 82 no router e na cabeça)
+
+| bloco | dono (por SM) | local (registradores/smem) | sai do SM |
+|---|---|---|---|
+| HC (2× por camada) | 32 elementos do resíduo × 4 streams; R mora em smem | combine, rms parcial, hc_down por **colunas** (blocos Q8_0 nativos de 32 colunas, W·(rs⊙v)=Σ rs_s W_s v_s), hc_up por **linhas** (1 bloco Q6_K = 1 linha), σ(gate), a[e] | RED de li (1040 + 4 ssq) → todos; a/f (2048 f32) difundido → todos montam as imagens de x em smem |
+| GDN | 64 colunas de uma cabeça v (grupo de 4 SMs por cabeça k) | linhas v e z, estado S das colunas, regra delta, σ(z), 64 colunas do ssm_out (parcial em smem, escala no fim) | q/k da cabeça (grupo, escondida atrás de v/z); ssq da cabeça (par); RED de y |
+| atenção | 64 dims de uma cabeça q (grupo de 4) | linhas do gate, V das dims, ×σ(gate), 64 colunas do attn_output | q (grupo), k/v novas (grade), scores (grupo, bloqueante), RED de y |
+| MoE | 64 colunas ffn de um expert escolhido | linhas gate/up (IQ4_XS), h em int8, 64 colunas do down (Q4_K reempacotado em peças de 64 colunas, +11% nos bytes do down) | logits do router (257 f32, top-k replicado em todo SM); RED de z |
+| shared | 32 colunas ffn (16 SMs) | gate/up/down, bloco Q8_0 nativo | RED de z |
+| cabeça | linhas do output | logits e argmax local | 82 pares (valor, índice) |
+
+Bytes por SM e por camada GDN: HC 61,3 KB ×2, misturador 436 KB (+32 KB escritos), MoE 241 KB
+(shared 229 KB; os 2 SMs restantes só 25 KB de router). Desequilibrado de propósito; ver calibração.
+
+**O que o princípio não consegue manter local** (e o custo medido, µs por camada GDN): li do HC
+(redução de 1044 valores, 2×: esperas 1,35 + 0,77), a/f (difusão de 2048, 2×: 0,90 + 0,84 de
+espera + 0,92 + 1,13 de leitura), y e z (reduções: 2,43 e 3,06), q/k por cabeça e rms (0,87 +
+1,48), logits do router + top-k (7,22, dos quais 3,8 escondidos atrás do staging do HC). Na atenção
+somam-se os scores (2,1). **Trocas por token: ~293 de grade (7 por camada + 3 da cabeça + 10 de kv)
+e 80 de grupo**, cada uma um contador + RED, contra 403 níveis com 2 barreiras, imagem de x e cópia.
+O número de trocas não caiu; o custo de cada uma caiu ~10×. Esperas somam 18,9 µs/camada (17%).
+
+### Onde vai a camada (GDN 108,8 µs, atenção 109,1 µs, ideal 65,8/66,4; cabeça 495 contra 472)
+
+- Etapas que leem pesos: 71 µs para 58,2 MB → **~92% do teto dentro das etapas**. O pareamento
+  produtor/consumidor funciona: v/z 17,6 µs (ideal 17,5 com o staging), expert 14,2 + 5,8.
+- **Janela do HC: 2 × ~9,3 µs de conta em smem + ~3,9 µs de esperas com a DRAM parada.** É uma
+  cadeia serial (combine → hc_down → redução → hc_up → redução → difusão); a latência é de conta
+  (hc_down 4,2 µs, hc_up 4,2 µs em só 4 warps), não de troca.
+- Esperas fora da janela: ~15 µs (E6 3,1; E4 2,4; top-k 7,2; grupo 2,4).
+
+Pisos: experts estáticos 65,2%; sem sincronia 78,9%; só transporte com sincronia 69,4%; só
+transporte sem sincronia 86,8% (streaming puro: 95,6%).
+
+### O que a medição refutou ou confirmou
+
+- Refutado: "equilíbrio de bytes por SM é obrigatório" (16 SMs saturam a DRAM).
+- Refutado: "ops pequenas do HC replicadas por SM". Os pesos do HC são 4 MB por mistura; replicar
+  é inviável. O que se replica é só lo (256), top-k e softmax; o HC vira partição + 2 reduções.
+- Confirmado: pareamento linha→coluna no mesmo SM elimina o transporte do x (0,9–1,1 µs de difusão
+  por mistura contra 28–34 µs/camada) e o reempacote por colunas é barato (+11% só no down).
+- Refutado: "tirando o x da memória global passa do piso síncrono". O que sobra é a latência da
+  cadeia do HC e as esperas, com a DRAM ociosa em ~1/3 da camada.
+- Tentado e pior: HC direto da DRAM (`-DSTAGE=0`, 53,4% com LA) e híbrido (`-DSTAGE=2`, 62,4%);
+  adiantar em registradores a 1ª rodada da etapa seguinte (`-DLA=1/3/4`: 58,4 / 53,3 / 56,3%).
+  A piora do LA aparece até no piso de transporte (86,8 → 72–78%); causa não investigada
+  (suspeita: derramamento de registradores no kernel monolítico).
+
+### Recomendação
+
+Não integrar. 64,6% no probe; o S4 perdeu ~15 pontos do probe ao modelo, então no modelo isto
+ficaria perto do graph (47,8%). O desenho de dados está certo e fica; o que falta é ocupar a DRAM
+durante as janelas do HC e do top-k. Próximo passo, ainda em probe: juntar a posse local do S6 com
+o anel de lookahead do S5 (carregadores separados dos warps de conta, em vez de registradores no
+mesmo warp) e encurtar a conta do HC (hc_up em 16 warps; 1040 endereços de RED disputados por 64
+SMs). Estimativa com as constantes medidas: janelas ocupadas → ~86 µs/camada (~76%); top-k
+escondido → ~80%. Sem plano de integração nesta rodada (portão de 75% não atingido).
+
+Limites do probe: pesos sintéticos; ganhos das norms = 1; conv1d do GDN, RoPE e PLE fora; KV de 64
+posições f32; conferência por determinismo (saída idêntica com atrasos aleatórios antes de cada
+arrive, e divergente sem sincronia) + auto-teste das peças por colunas contra o host (1,6e-6), sem
+referência escalar do forward inteiro.

@@ -1,0 +1,43 @@
+# variantes (ms best / %884 da linha 'dependencias reais'; pisos nos arquivos de logs/):
+# S6 (STAGE=0 LA=1): mot
+variante                                              ms(best)   ms(med)     GB/s     %884
+intermediario local + dependencias reais                 5.837     5.869    471.8    53.4%
+[piso] experts estaticos (incorreto)                     5.771     5.783    477.2    54.0%
+[piso] sem sincronia (incorreto)                         4.935     4.988    558.1    63.1%
+[piso] so transporte, com sincronia                      5.489     5.527    501.7    56.8%
+# S6 (STAGE=2 LA=0): mot
+variante                                              ms(best)   ms(med)     GB/s     %884
+intermediario local + dependencias reais                 4.989     5.025    552.0    62.4%
+[piso] experts estaticos (incorreto)                     4.884     4.910    563.8    63.8%
+[piso] sem sincronia (incorreto)                         4.301     4.318    640.3    72.4%
+[piso] so transporte, com sincronia                      4.427     4.475    622.1    70.4%
+# S6 (STAGE=2 LA=1): mot
+variante                                              ms(best)   ms(med)     GB/s     %884
+intermediario local + dependencias reais                 6.069     6.104    453.7    51.3%
+[piso] experts estaticos (incorreto)                     5.997     6.024    459.2    52.0%
+[piso] sem sincronia (incorreto)                         5.607     5.645    491.1    55.6%
+[piso] so transporte, com sincronia                      5.553     5.826    495.9    56.1%
+# S6 (STAGE=1 LA=1): mot
+variante                                              ms(best)   ms(med)     GB/s     %884
+intermediario local + dependencias reais                 5.332     5.364    516.5    58.4%
+[piso] experts estaticos (incorreto)                     5.229     5.254    526.7    59.6%
+[piso] sem sincronia (incorreto)                         4.466     4.511    616.7    69.8%
+[piso] so transporte, com sincronia                      4.872     4.907    565.2    63.9%
+# S6 (STAGE=1 LA=3): mot
+variante                                              ms(best)   ms(med)     GB/s     %884
+intermediario local + dependencias reais                 5.841     5.881    471.5    53.3%
+[piso] experts estaticos (incorreto)                     5.715     5.769    481.9    54.5%
+[piso] sem sincronia (incorreto)                         4.913     4.951    560.5    63.4%
+[piso] so transporte, com sincronia                      5.416     5.449    508.5    57.5%
+# S6 (STAGE=1 LA=4): mot
+variante                                              ms(best)   ms(med)     GB/s     %884
+intermediario local + dependencias reais                 5.529     5.558    498.1    56.3%
+[piso] experts estaticos (incorreto)                     5.471     5.508    503.3    56.9%
+[piso] sem sincronia (incorreto)                         4.615     4.680    596.7    67.5%
+[piso] so transporte, com sincronia                      5.129     5.210    536.9    60.7%
+# S6 (STAGE=1 LA=0): mot
+variante                                              ms(best)   ms(med)     GB/s     %884
+intermediario local + dependencias reais                 4.824     4.845    570.9    64.6%
+[piso] experts estaticos (incorreto)                     4.775     4.791    576.7    65.2%
+[piso] sem sincronia (incorreto)                         3.948     4.071    697.6    78.9%
+[piso] so transporte, com sincronia                      4.487     4.584    613.7    69.4%

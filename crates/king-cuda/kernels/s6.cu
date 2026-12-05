@@ -56,7 +56,6 @@ struct Cfg {
     const LP* lp; u32* acc; u32* ctr0; int* err; float* R; float* logits; float* scr; float* dbg; u32* tl;
     const float* emb; const u8* pk; const u8* pv; const float* pnk; const float* pnq; const float* pnc; const float* pcw; float* phist;
     u32 pos, max_ctx, epoch, nht; int flags, ple_il; float eps, peps;
-    u32 ts; int zs;   // PROTO: palavras entre as regioes por token do acc; 0 em tempo de execucao
 };
 
 __device__ __forceinline__ u64 gt() { u64 g; asm volatile("mov.u64 %0, %globaltimer;" : "=l"(g)); return g; }
@@ -80,17 +79,15 @@ __device__ __forceinline__ float bf(u32 w) { return __uint_as_float(w << 16); }
 
 // GEMV por linhas sobre nt tiles (layout do gemv_fast); o warp wid faz os grupos wid, wid + 16, ...; out[linha na fatia].
 //  G: tiles na memoria global (senao smem). I8: x em int8 (imagem com as escalas depois das unidades).
-template <int TY, bool I8, bool G, int NC = 1>
-__device__ __forceinline__ void rows(const u8* w, int nt, int U, const void* x, float* out, int wid, int lane, int xs = 0, int os = 0) {
+template <int TY, bool I8, bool G>
+__device__ __forceinline__ void rows(const u8* w, int nt, int U, const void* x, float* out, int wid, int lane) {
     typedef F<TY> Fm;
     constexpr int TL = Fm::TL, NCH = Fm::NCH, NW = NCH * 4, TB = 32 * (NCH * 16 + TL), UEL = Fm::UEL, PAD = Fm::PAD;
     constexpr int NSB = UEL / 32 > 0 ? UEL / 32 : 1, DS = 2 * NSB + 1;
     constexpr int TPB = TY == 0 ? 16 : TY == 8 ? 2 : 1;
     const int lgU = 31 - __clz(U), lgt = U >= 32 ? lgU - 5 : 0, tpj = 1 << lgt, span = U >= 32 ? 32 : U;
     const int ng = nt >> lgt, nk = wid < ng ? ((ng - wid + NWP - 1) / NWP) << lgt : 0;
-    float acc[NC];
-#pragma unroll
-    for (int j = 0; j < NC; j++) acc[j] = 0.f;
+    float acc = 0.f;
     for (int k = 0; k < nk; k += TPB) {
         u32 c[TPB][NW], ta[TPB], tb[TPB];
 #pragma unroll
@@ -114,46 +111,17 @@ __device__ __forceinline__ void rows(const u8* w, int nt, int U, const void* x, 
             const int kk = k + b;
             if (kk >= nk) break;
             const int grp = wid + NWP * (kk >> lgt), it = kk & (tpj - 1), uu = U >= 32 ? it * 32 + lane : lane & (U - 1);
-#pragma unroll
-            for (int j = 0; j < NC; j++) {
-                const char* xj = (const char*)x + j * xs;
-                if (I8) acc[j] += unit_dot8<TY>(c[b], ta[b], tb[b], (const int*)(xj + uu * (UEL + 16)), (const float*)xj + (U * (UEL + 16) + 3) / 4 + uu * DS);
-                else acc[j] += unit_dot<TY>(c[b], ta[b], tb[b], (const float*)xj + uu * (UEL + PAD), (const float*)xj);
-            }
+            if (I8) acc += unit_dot8<TY>(c[b], ta[b], tb[b], (const int*)((const char*)x + uu * (UEL + 16)), (const float*)x + (U * (UEL + 16) + 3) / 4 + uu * DS);
+            else acc += unit_dot<TY>(c[b], ta[b], tb[b], (const float*)x + uu * (UEL + PAD), (const float*)x);
             if (it == tpj - 1) {
+                for (int o = span / 2; o; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
                 const int row = U >= 32 ? grp : (grp << (5 - lgU)) + (lane >> lgU);
-#pragma unroll
-                for (int j = 0; j < NC; j++) {
-                    for (int o = span / 2; o; o >>= 1) acc[j] += __shfl_xor_sync(0xffffffffu, acc[j], o);
-                    if ((lane & (span - 1)) == 0) out[row + j * os] = acc[j];
-                    acc[j] = 0.f;
-                }
+                if ((lane & (span - 1)) == 0) out[row] = acc;
+                acc = 0.f;
             }
         }
     }
 }
-// PROTO: gate e up (IQ4_XS, U = 8, 16 tiles -> 1 tile por warp) de um expert com as duas cargas emitidas antes da conta;
-// mesma aritmetica de rows<23, true, true> por tile.
-__device__ __forceinline__ void gu23(const u8* wg, const u8* wu, const void* x, float* og, float* ou, int wid, int lane) {
-    constexpr int NW = 32, TB = 32 * (8 * 16 + 8), UEL = 256, DS = 2 * 8 + 1, U = 8;
-    u32 c[2][NW], ta[2], tb[2];
-#pragma unroll
-    for (int b = 0; b < 2; b++) {
-        const u8* tp = (b ? wu : wg) + (size_t)wid * TB;
-#pragma unroll
-        for (int i = 0; i < 8; i++) { const uint4 v = __ldcs((const uint4*)(tp + i * 512) + lane); c[b][4 * i] = v.x; c[b][4 * i + 1] = v.y; c[b][4 * i + 2] = v.z; c[b][4 * i + 3] = v.w; }
-        const uint2 v = __ldcs((const uint2*)(tp + 8 * 512) + lane); ta[b] = v.x; tb[b] = v.y;
-    }
-    const int uu = lane & (U - 1), row = (wid << 2) + (lane >> 3);
-#pragma unroll
-    for (int b = 0; b < 2; b++) {
-        float acc = 0.f;
-        acc += unit_dot8<23>(c[b], ta[b], tb[b], (const int*)((const char*)x + uu * (UEL + 16)), (const float*)x + (U * (UEL + 16) + 3) / 4 + uu * DS);
-        for (int o = 4; o; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
-        if ((lane & 7) == 0) (b ? ou : og)[row] = acc;
-    }
-}
-
 // 1/4 de bloco Q6_K (64 elementos: metade n, faixa cc) de uma linha de um tile em smem; mesma conta do unit_dot<14>
 __device__ __forceinline__ float q6q(const u8* tile, int row, int p, const float* xu) {
     const int n = p >> 1, cc = p & 1;
@@ -230,7 +198,7 @@ __device__ __forceinline__ void topk8r(const float* yp, int* ids, float* vals, i
     }
 }
 
-template <int NC> __device__ __forceinline__ void s6_body(Cfg C) {
+extern "C" __global__ void __launch_bounds__(NT, 1) s6_run(Cfg C) {
     extern __shared__ __align__(16) u8 smem[];
     u8* hcb = smem; float* xp = (float*)(smem + HCB); float* x64 = xp + 2048; u8* xi8 = (u8*)(x64 + 2176);
     float* lo = (float*)(xi8 + 2720); float* ms = lo + 272; u32* tls = (u32*)(ms + 1152); u8* xq8 = (u8*)(tls + (NLAY + 1) * NST);
@@ -257,7 +225,7 @@ template <int NC> __device__ __forceinline__ void s6_body(Cfg C) {
         if (part != 2 && L2 < NLAY) { const u8* s = (const u8*)__ldcg(&q->hu[mix]) + (size_t)eb * (4 * T14); for (int o = tid * 16; o < 4 * T14; o += NT * 16) cp16(hcb + HCD + o, s + o); }
     };
     auto pref = [&](const u8* src, int nb) { for (int o = tid * 16; o < nb; o += NT * 16) cp16(hcb + o, src + o); };
-#define ROWS8(G, w_, nt_, out_, wd_) do { if (x8r) rows<8, true, G, NC>(w_, nt_, 32, xq8, out_, wd_, lane, C.zs, C.zs); else rows<8, false, G, NC>(w_, nt_, 32, x64, out_, wd_, lane, C.zs, C.zs); } while (0)
+#define ROWS8(G, w_, nt_, out_, wd_) do { if (x8r) rows<8, true, G>(w_, nt_, 32, xq8, out_, wd_, lane); else rows<8, false, G>(w_, nt_, 32, x64, out_, wd_, lane); } while (0)
 // x de um GEMV por colunas Q8_0 (um elemento por thread, warp = bloco de 32): f32 em xo e, com F_X8C, int8 em hq8 / hds
 #define QX(v) do { const float v_ = (v); xo[tid] = v_; if (x8c) { const float am_ = __uint_as_float(__reduce_max_sync(0xffffffffu, __float_as_uint(fabsf(v_)))), d_ = am_ / 127.f; ((signed char*)hq8)[tid] = (signed char)(int)roundf(d_ ? v_ / d_ : 0.f); if (lane == 0) hds[wid] = d_; } } while (0)
 #define C8P(b_, t_) (x8c ? c8dot8((b_) + (size_t)(2 * (t_)) * TC8, lane, hq8, hds[0]) + c8dot8((b_) + (size_t)(2 * (t_) + 1) * TC8, lane, hq8 + 8, hds[1]) : c8dot<true>((b_) + (size_t)(2 * (t_)) * TC8, lane, xo) + c8dot<true>((b_) + (size_t)(2 * (t_) + 1) * TC8, lane, xo + 32))
@@ -353,7 +321,7 @@ template <int NC> __device__ __forceinline__ void s6_body(Cfg C) {
                     if (tid < 256) lo[head ? (tid >> 6) * 68 + (tid & 63) : tid] = silu(li); else sc[WC + tid - 256] = 2.f * sig(li);
                 }
                 __syncthreads(); if (!mix) ST(23);
-                if (head) { const u8* hu = PTR(const u8*, hu[0]); for (int s = 0; s < 4; s++) rows<8, false, true, NC>(hu + (size_t)((s * 2048 + eb * 32) >> 3) * T8, 4, 4, lo, gate + s * 32, (wid + NWP - 4 * s) & 15, lane, C.zs, C.zs); }
+                if (head) { const u8* hu = PTR(const u8*, hu[0]); for (int s = 0; s < 4; s++) rows<8, false, true>(hu + (size_t)((s * 2048 + eb * 32) >> 3) * T8, 4, 4, lo, gate + s * 32, (wid + NWP - 4 * s) & 15, lane); }
                 else { float v = q6q(hcb + HCD + (tid >> 7) * T14, (tid >> 2) & 31, tid & 3, lo); v += __shfl_xor_sync(0xffffffffu, v, 1); v += __shfl_xor_sync(0xffffffffu, v, 2); if (!(tid & 3)) gate[tid >> 2] = v; }
                 __syncthreads();
                 // linha local do hc_up: e * 4 + s no buffer permutado; s * 32 + e na cabeca
@@ -383,7 +351,7 @@ template <int NC> __device__ __forceinline__ void s6_body(Cfg C) {
 
             if (head) {   // ---------------- cabeca: linhas do output.weight nos 82 SMs; os logits vao para a memoria global
                 const int t0 = (int)((long long)sm * C.nht / NSM), nt_ = (int)((long long)(sm + 1) * C.nht / NSM) - t0;
-                rows<14, false, true, NC>(mw + (size_t)t0 * T14, nt_, 8, x64, C.logits + (size_t)t0 * 4, wid, lane, C.zs, C.zs);
+                rows<14, false, true>(mw + (size_t)t0 * T14, nt_, 8, x64, C.logits + (size_t)t0 * 4, wid, lane);
                 ST(6);
             } else if (mix == 0) {
               if (wk) {
@@ -399,9 +367,9 @@ template <int NC> __device__ __forceinline__ void s6_body(Cfg C) {
                         cs1 = make_float3(__ldcs(csp + chv * 3), __ldcs(csp + chv * 3 + 1), __ldcs(csp + chv * 3 + 2)); gn = __ldcs(PTR(const float*, sn) + hf * 64 + tid); }
                     if (!hf && tid == 1) { dtv = __ldcs(PTR(const float*, dt) + h); sav = __ldcs(PTR(const float*, sa) + h); }
                     cp_wait_all();
-                    rows<13, true, false, NC>(hcb, NLG, 8, xi8, la, wid, lane, C.zs, C.zs);                                                   // q[32c..] da cabeca g: 6 tiles da smem,
-                    rows<13, true, true, NC>(qw + NLG * T13, 8 - NLG, 8, xi8, la + 4 * NLG, (wid + NWP - NLG) & 15, lane, C.zs, C.zs);        //  2 da DRAM,
-                    rows<13, true, true, NC>(mw + (size_t)(512 + g * 32 + c * 8) * T13, 8, 8, xi8, la + 32, (wid + 8) & 15, lane, C.zs, C.zs); //  e k[32c..]
+                    rows<13, true, false>(hcb, NLG, 8, xi8, la, wid, lane);                                                   // q[32c..] da cabeca g: 6 tiles da smem,
+                    rows<13, true, true>(qw + NLG * T13, 8 - NLG, 8, xi8, la + 4 * NLG, (wid + NWP - NLG) & 15, lane);        //  2 da DRAM,
+                    rows<13, true, true>(mw + (size_t)(512 + g * 32 + c * 8) * T13, 8, 8, xi8, la + 32, (wid + 8) & 15, lane); //  e k[32c..]
                     if (!hf) { const u8* ba = PTR(const u8*, mb); ROWS8(true, ba + (size_t)h * T8, 1, la + 64, wid); ROWS8(true, ba + (size_t)(32 + h) * T8, 1, la + 65, (wid + 15) & 15); }   // beta, alpha da cabeca v
                     __syncthreads();
                     if (tid < 64) { const float x = la[tid]; csp[chq * 3] = cs0.y; csp[chq * 3 + 1] = cs0.z; csp[chq * 3 + 2] = x;
@@ -409,8 +377,8 @@ template <int NC> __device__ __forceinline__ void s6_body(Cfg C) {
                     if (!hf && tid < 2) { float v = sig(la[64]); if (tid) { const float a = la[65] + dtv; v = expf((a > 20.f ? a : log1pf(expf(a))) * sav); } GQ[256 + (c >> 1) * 2 + tid] = v; }   // beta, d
                     arrive(A_ + OCG + g * 8, true); ST(6);
                     stage(L, 1, 2);
-                    rows<13, true, true, NC>(mw + (size_t)(1024 + h * 32 + hf * 16) * T13, 16, 8, xi8, la, wid, lane, C.zs, C.zs);        // v das minhas 64 colunas
-                    rows<13, true, true, NC>(mw + (size_t)(2048 + h * 32 + hf * 16) * T13, 16, 8, xi8, la + 64, wid, lane, C.zs, C.zs);   // z
+                    rows<13, true, true>(mw + (size_t)(1024 + h * 32 + hf * 16) * T13, 16, 8, xi8, la, wid, lane);        // v das minhas 64 colunas
+                    rows<13, true, true>(mw + (size_t)(2048 + h * 32 + hf * 16) * T13, 16, 8, xi8, la + 64, wid, lane);   // z
                     ST(7); wait(A_ + OCG + g * 8, 4); ST(8);
                     if (tid < 256) qn[tid] = __ldcg(GQ + tid);
                     if (tid < 2) sc[BE + tid] = __ldcg(GQ + 256 + (c >> 1) * 2 + tid);
@@ -535,7 +503,7 @@ template <int NC> __device__ __forceinline__ void s6_body(Cfg C) {
               arrive(A_ + OC + 16 * E4, wk); ST(11);
             } else {   // ---------------- MoE: router (82 SMs) -> shared expert (16 SMs) -> top-k -> 64 colunas de um expert
                 float* LG = (float*)(A_ + OLG); u64* Z = (u64*)(A_ + OZ);
-                cp_wait_all(); rows<0, false, false, NC>(hcb, nr * 16, 512, xp, la, wid, lane, C.zs, C.zs);
+                cp_wait_all(); rows<0, false, false>(hcb, nr * 16, 512, xp, la, wid, lane);
                 __syncthreads();
                 if (tid < nr) LG[r0 + tid] = la[tid];
                 arrive(A_ + OC + 16 * E5, true); ST(18);
@@ -545,44 +513,24 @@ template <int NC> __device__ __forceinline__ void s6_body(Cfg C) {
                 ST(19);
                 wait(A_ + OC + 16 * E5, NSM);
                 if (wk) {
-                    // PROTO: coluna j>=1 com ids/wts/hq8/hds proprios no fim de ms; experts distintos ((id + 37j) & 255)
-                    auto IDS = [&](int j) { return j ? (int*)(ms + 1016 + (j - 1) * 16) : ids; };
-                    auto WTS = [&](int j) { return j ? ms + 1024 + (j - 1) * 16 : wts; };
-                    auto HQ = [&](int j) { return j ? (int*)(ms + 968 + (j - 1) * 24) : hq8; };
-                    auto HD = [&](int j) { return j ? ms + 984 + (j - 1) * 24 : hds; };
-                    if (wid < NC) { float* w_ = WTS(wid); topk8r(LG + wid * C.ts, IDS(wid), w_, lane); if (lane < 8) { const float e = __expf(w_[lane] - w_[0]); float z = e; for (int o = 4; o; o >>= 1) z += __shfl_xor_sync(0xffu, z, o); w_[lane] = e / z; } }
+                    if (wid == 0) { topk8r(LG, ids, wts, lane); if (lane < 8) { const float e = __expf(wts[lane] - wts[0]); float z = e; for (int o = 4; o; o >>= 1) z += __shfl_xor_sync(0xffu, z, o); wts[lane] = e / z; } }
                     __syncthreads();
                     ST(20);
-                    const int p = eb & 7;
-#pragma unroll
-                    for (int j = 0; j < NC; j++) {
-                        const int ex = (IDS(j)[eb >> 3] + 37 * j) & 255;
-                        const u8* ew = PTR(const u8*, egu) + (size_t)ex * (256 * T23);
-                        if (C.flags & 8) gu23(ew + (size_t)(16 * p) * T23, ew + (size_t)(128 + 16 * p) * T23, xi8 + j * C.zs, la + j * 128, la + j * 128 + 64, wid, lane);
-                        else {
-                        rows<23, true, true>(ew + (size_t)(16 * p) * T23, 16, 8, xi8 + j * C.zs, la + j * 128, wid, lane);                // gate das minhas 64 dims ffn
-                        rows<23, true, true>(ew + (size_t)(128 + 16 * p) * T23, 16, 8, xi8 + j * C.zs, la + j * 128 + 64, wid, lane);     // up
-                        }
-                    }
+                    const int ex = ids[eb >> 3], p = eb & 7;
+                    const u8* ew = PTR(const u8*, egu) + (size_t)ex * (256 * T23);
+                    rows<23, true, true>(ew + (size_t)(16 * p) * T23, 16, 8, xi8, la, wid, lane);                // gate das minhas 64 dims ffn
+                    rows<23, true, true>(ew + (size_t)(128 + 16 * p) * T23, 16, 8, xi8, la + 64, wid, lane);     // up
                     __syncthreads();
                     if (tid < 64) {   // h local, ja com o peso do router; int8 por sub-bloco de 32 (um warp)
-#pragma unroll
-                      for (int j = 0; j < NC; j++) {
-                        const float hv = silu(la[j * 128 + tid]) * la[j * 128 + 64 + tid] * WTS(j)[eb >> 3];
+                        const float hv = silu(la[tid]) * la[64 + tid] * wts[eb >> 3];
                         const float am = __uint_as_float(__reduce_max_sync(0xffffffffu, __float_as_uint(fabsf(hv)))), d = am / 127.f, id = d ? 1.f / d : 0.f;
                         const int q = (int)roundf(hv * id), qs = __reduce_add_sync(0xffffffffu, q);
-                        ((signed char*)HQ(j))[tid] = (signed char)q;
-                        if (lane == 0) { HD(j)[wid * 2] = d; HD(j)[wid * 2 + 1] = d * (float)qs; }
-                      }
+                        ((signed char*)hq8)[tid] = (signed char)q;
+                        if (lane == 0) { hds[wid * 2] = d; hds[wid * 2 + 1] = d * (float)qs; }
                     }
                     __syncthreads(); ST(21);
-#pragma unroll
-                    for (int j = 0; j < NC; j++) {
-                        const int ex = (IDS(j)[eb >> 3] + 37 * j) & 255;
-                        const u8* dw = PTR(const u8*, edn) + (size_t)ex * (128 * T12);
-                        u64* Zj = Z + (size_t)j * (C.ts / 2);
-                        for (int t = wid; t < 64; t += NWP) { const int tile = 2 * t + (lane >> 4), row = lane & 15; red_s64(Zj + tile * 16 + row, fx(c4dot_r(dw + (size_t)tile * T12, row * 2 + (p >> 2), p & 3, HQ(j), HD(j)))); }
-                    }
+                    const u8* dw = PTR(const u8*, edn) + (size_t)ex * (128 * T12);
+                    for (int t = wid; t < 64; t += NWP) { const int tile = 2 * t + (lane >> 4), row = lane & 15; red_s64(Z + tile * 16 + row, fx(c4dot_r(dw + (size_t)tile * T12, row * 2 + (p >> 2), p & 3, hq8, hds))); }
                 } else if (sh) {
                     const float sg = sig(__ldcg(LG + 256)); const u8* sd = PTR(const u8*, sdn) + (size_t)j * (64 * TC8);
                     for (int t = wid; t < 64; t += NWP) red_s64(Z + t * 32 + lane, fx(sg * (x8c ? c8dot8(sd + (size_t)t * TC8, lane, hq8, hds[0]) : c8dot<true>(sd + (size_t)t * TC8, lane, xo))));
@@ -595,6 +543,3 @@ template <int NC> __device__ __forceinline__ void s6_body(Cfg C) {
     __syncthreads();
     if (tl) for (int i = tid; i < (NLAY + 1) * NST; i += NT) C.tl[(size_t)sm * (NLAY + 1) * NST + i] = tls[i];
 }
-extern "C" __global__ void __launch_bounds__(NT, 1) s6_run(Cfg C) { s6_body<1>(C); }
-extern "C" __global__ void __launch_bounds__(NT, 1) s6_run2(Cfg C) { s6_body<2>(C); }
-extern "C" __global__ void __launch_bounds__(NT, 1) s6_run3(Cfg C) { s6_body<3>(C); }

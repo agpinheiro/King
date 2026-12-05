@@ -1,1 +1,275 @@
-//! (F3) GEMV no teto de banda: reservado para o agente da F3.
+//! (F3) GEMV no teto de banda (kernel em `kernels/gemv_fast.cu`) sobre pesos re-arrumados na carga.
+//!
+//! `repack` troca so a ordem dos bytes quantizados (mesmos bits do GGUF): a matriz vira "unidades" de uma lane
+//! (1 bloco; 2 blocos no Q8_0; 4 f32), 32 unidades formam um tile, e cada pedaco de 16 B da unidade vira um plano
+//! lane-major â€” toda leitura do warp e de 512 B contiguos. Ativacao em f32 na smem: mesma matematica do F2.
+use qr_cuda::{Function, Launch, Module, Stream, arg, cubin};
+use qr_quant::GgmlType;
+
+fn bad(msg: String) -> qr_cuda::Error {
+    qr_cuda::Error { code: -1, msg }
+}
+
+/// (elementos por unidade, bytes por unidade, bytes de cauda). Pedacos de 16 B primeiro, cauda (2/4/8 B) depois.
+fn unit(ty: GgmlType) -> Option<(usize, usize, usize)> {
+    Some(match ty {
+        GgmlType::F32 => (4, 16, 0),
+        GgmlType::Q8_0 => (64, 68, 4),
+        GgmlType::Q4K => (256, 144, 0),
+        GgmlType::Q5K => (256, 176, 0),
+        GgmlType::Q6K => (256, 210, 2),
+        GgmlType::IQ4XS => (256, 136, 8),
+        _ => return None,
+    })
+}
+
+pub fn supported(ty: GgmlType) -> bool { unit(ty).is_some() }
+
+/// Bytes de uma matriz `rows x cols` repacked (unidades arredondadas para tiles de 32, com zeros).
+pub fn packed_len(ty: GgmlType, rows: usize, cols: usize) -> usize {
+    let (uel, ub, _) = unit(ty).expect("tipo sem kernel rapido");
+    (rows * (cols / uel)).div_ceil(32) * 32 * ub
+}
+
+/// Bytes do GGUF (`rows` linhas de `cols`) -> layout de tiles. Mesmos bits, ordem diferente.
+pub fn repack(ty: GgmlType, src: &[u8], rows: usize, cols: usize) -> Result<Vec<u8>, String> {
+    let (uel, ub, tail) = unit(ty).ok_or(format!("{ty:?}: sem kernel rapido"))?;
+    if cols % uel != 0 { return Err(format!("{ty:?}: cols {cols} nao e multiplo de {uel}")); }
+    if src.len() != rows * ty.row_bytes(cols) { return Err(format!("{ty:?}: {} bytes, esperava {}", src.len(), rows * ty.row_bytes(cols))); }
+    let u_row = cols / uel;
+    if u_row < 32 && 32 % u_row != 0 { return Err(format!("{ty:?}: {u_row} unidades por linha nao divide 32")); }
+    let nch = (ub - tail) / 16;
+    let tile = 32 * ub;
+    let mut out = vec![0u8; packed_len(ty, rows, cols)];
+    let mut u = vec![0u8; ub];
+    for i in 0..rows * u_row {
+        let s = &src[i * ub..(i + 1) * ub]; // 1 unidade = ub bytes consecutivos (2 blocos Q8_0 = 68, 1 bloco nos demais)
+        match ty {
+            GgmlType::Q8_0 => { // [d0 q0 d1 q1] -> [q0 q1 d0 d1]
+                u[..32].copy_from_slice(&s[2..34]); u[32..64].copy_from_slice(&s[36..68]);
+                u[64..66].copy_from_slice(&s[0..2]); u[66..68].copy_from_slice(&s[34..36]);
+            }
+            GgmlType::IQ4XS => { u[..128].copy_from_slice(&s[8..]); u[128..].copy_from_slice(&s[..8]); } // cabecalho vira cauda
+            _ => u.copy_from_slice(s),
+        }
+        let (t, lane) = (i / 32, i % 32);
+        let base = t * tile;
+        for k in 0..nch { out[base + k * 512 + lane * 16..][..16].copy_from_slice(&u[16 * k..16 * k + 16]); }
+        if tail > 0 { out[base + nch * 512 + lane * tail..][..tail].copy_from_slice(&u[16 * nch..]); }
+    }
+    Ok(out)
+}
+
+/// Experts gate+up de um tensor: por especialista, as `rows` linhas do gate seguidas das do up, repacked como UMA
+/// matriz de `2*rows` (um lancamento calcula os dois; saida `[gate | up]` por especialista).
+pub fn repack_gate_up(ty: GgmlType, gate: &[u8], up: &[u8], n_expert: usize, rows: usize, cols: usize) -> Result<Vec<u8>, String> {
+    let eb = rows * ty.row_bytes(cols);
+    if gate.len() != n_expert * eb || up.len() != n_expert * eb { return Err("gate/up com tamanhos diferentes".into()); }
+    let mut out = Vec::new();
+    for e in 0..n_expert {
+        let cat = [&gate[e * eb..(e + 1) * eb], &up[e * eb..(e + 1) * eb]].concat();
+        out.extend(repack(ty, &cat, 2 * rows, cols)?);
+    }
+    Ok(out)
+}
+
+/// Varias matrizes consecutivas (`n` especialistas / camadas), cada uma repacked.
+pub fn repack_many(ty: GgmlType, src: &[u8], n: usize, rows: usize, cols: usize) -> Result<Vec<u8>, String> {
+    let eb = rows * ty.row_bytes(cols);
+    if src.len() != n * eb { return Err(format!("{} bytes, esperava {}", src.len(), n * eb)); }
+    let mut out = Vec::new();
+    for e in 0..n { out.extend(repack(ty, &src[e * eb..(e + 1) * eb], rows, cols)?); }
+    Ok(out)
+}
+
+/// (warps por bloco, tiles em voo por warp) - espelha `C<TY>` em gemv_fast.cu.
+fn cfg(ty: GgmlType) -> (usize, usize) {
+    match ty {
+        GgmlType::F32 => (4, 6),
+        GgmlType::Q8_0 => (4, 3),
+        GgmlType::Q4K | GgmlType::IQ4XS => (4, 2),
+        _ => (4, 1),
+    }
+}
+
+/// `int8`: x quantizado em int8 por sub-bloco de 32 (como o Q8_1 do llama.cpp) + dp4a; erro ~1e-3 relativo.
+/// `!int8`: x em f32, igual ao F2 a 1e-5. O F32 (roteador) e sempre f32.
+pub struct Fast { m: Module, pub int8: bool }
+
+impl Fast {
+    pub fn new() -> qr_cuda::Result<Self> { Ok(Self { m: Module::load(cubin::GEMV_FAST)?, int8: true }) }
+
+    fn func(&self, ty: GgmlType) -> qr_cuda::Result<Function> {
+        let n = match ty {
+            GgmlType::F32 => return self.m.function("gemv_fast_f32"),
+            GgmlType::Q8_0 => "q8_0",
+            GgmlType::Q4K => "q4_k",
+            GgmlType::Q5K => "q5_k",
+            GgmlType::Q6K => "q6_k",
+            GgmlType::IQ4XS => "iq4_xs",
+            _ => return Err(bad(format!("gemv_fast: {ty:?} sem kernel"))),
+        };
+        self.m.function(&format!("gemv_fast{}_{n}", if self.int8 { "8" } else { "" }))
+    }
+
+    /// `y[0..rows] = W x` com `w` repacked (ponteiro de dispositivo).
+    pub fn gemv(&self, s: &Stream, ty: GgmlType, w: u64, x: u64, y: u64, rows: usize, cols: usize) -> qr_cuda::Result<()> {
+        self.batch(s, ty, w, 0, 1, x, 0, y, rows, cols)
+    }
+
+    /// `nmat` matrizes `rows x cols` num so lancamento. A matriz j e `ids[j]` (ou j se `ids == 0`), contada em
+    /// matrizes repacked consecutivas a partir de `w`. `x_stride` = elementos entre os x de cada matriz (0 = o mesmo).
+    /// Saida `y[j*rows + r]`.
+    pub fn batch(&self, s: &Stream, ty: GgmlType, w: u64, ids: u64, nmat: usize, x: u64, x_stride: usize, y: u64,
+                 rows: usize, cols: usize) -> qr_cuda::Result<()> {
+        let (uel, _, _) = unit(ty).ok_or_else(|| bad(format!("gemv_fast: {ty:?} sem kernel")))?;
+        if cols % uel != 0 { return Err(bad(format!("gemv_fast {ty:?}: cols {cols} nao e multiplo de {uel}"))); }
+        let u = cols / uel;
+        if u < 32 && 32 % u != 0 { return Err(bad(format!("gemv_fast {ty:?}: {u} unidades por linha nao divide 32"))); }
+        let rpj = if u >= 32 { 1 } else { 32 / u };
+        let jobs = rows.div_ceil(rpj);
+        let jpw = std::env::var("QR_J").ok().and_then(|v| v.parse().ok()).unwrap_or(16usize); // J=16 medido: melhor ou empatado em todas as formas (4 e 8 perdem 5-40%)
+        let int8 = self.int8 && ty != GgmlType::F32;
+        let (nw, p) = cfg(ty);
+        let (_, ub, _) = unit(ty).unwrap();
+        // mesma conta do kernel: x (int8 + (d, d*soma) por sub-bloco, ou f32 com folga) e depois o anel de tiles
+        let xwords = if int8 { ((u * (uel + 16)).div_ceil(4) + u * (2 * (uel / 32).max(1) + 1)).div_ceil(4) * 4 }
+                     else { (u * (uel + if ty == GgmlType::F32 { 0 } else { 4 }) + cols / 32).div_ceil(4) * 4 };
+        let smem = xwords * 4 + nw * p * 32 * ub;
+        if smem > 48 * 1024 { return Err(bad(format!("gemv_fast {ty:?}: smem {smem} B passa de 48 KiB"))); }
+        let (mut wp, mut ids, mut x, mut y) = (w, ids, x, y);
+        let mut j_ = jpw as i32;
+        let (mut xs, mut rows_, mut u_, mut mb) = (x_stride as i64, rows as i32, u as i32, packed_len(ty, rows, cols) as i64);
+        let cfg = Launch { grid: (jobs.div_ceil(nw * jpw) as u32, nmat as u32, 1), block: (nw as u32 * 32, 1, 1), smem: smem as u32 };
+        // SAFETY: assinatura de gemv_fast_* em gemv_fast.cu: (w, ids, x, x_stride, y, rows, U, J, mat_bytes).
+        unsafe { s.launch(self.func(ty)?, cfg, &mut [arg!(wp), arg!(ids), arg!(x), arg!(xs), arg!(y), arg!(rows_), arg!(u_), arg!(j_), arg!(mb)]) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{MODEL, compare, download, upload};
+    use crate::gemv::ty_from_gguf;
+    use qr_cuda::{DevBuf, Device};
+    use qr_gguf::Gguf;
+
+    fn rand_vec(n: usize, seed: u32) -> Vec<f32> {
+        let mut s = seed.wrapping_mul(2654435761).wrapping_add(1);
+        (0..n).map(|_| { s ^= s << 13; s ^= s >> 17; s ^= s << 5; (s as f32 / u32::MAX as f32) * 2.0 - 1.0 }).collect()
+    }
+
+    fn open() -> Option<Gguf> {
+        if !std::path::Path::new(MODEL).exists() { eprintln!("SKIP: sem modelo"); return None; }
+        Some(Gguf::open(MODEL).expect("gguf"))
+    }
+
+    fn rel(got: &[f32], want: &[f32]) -> f32 {
+        let scale = want.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-30);
+        got.iter().zip(want).fold(0f32, |m, (a, b)| m.max((a - b).abs())) / scale
+    }
+
+    #[test]
+    fn repack_is_a_permutation_without_growth() {
+        for (ty, rows, cols) in [(GgmlType::Q5K, 16, 512), (GgmlType::Q8_0, 16, 128), (GgmlType::Q6K, 32, 256), (GgmlType::IQ4XS, 16, 512)] {
+            let src: Vec<u8> = (0..rows * ty.row_bytes(cols)).map(|i| (i * 7 + i / 251) as u8).collect();
+            let out = repack(ty, &src, rows, cols).unwrap();
+            assert_eq!(out.len(), packed_len(ty, rows, cols));
+            assert_eq!(out.len(), src.len(), "{ty:?}: sem padding nesses tamanhos");
+            let (mut a, mut b) = (src.clone(), out.clone());
+            a.sort_unstable(); b.sort_unstable();
+            assert_eq!(a, b, "{ty:?}");
+        }
+        assert!(repack(GgmlType::Q4K, &[0; 10], 1, 256).is_err());
+        assert!(repack(GgmlType::F16, &[0; 8], 1, 4).is_err());
+    }
+
+    /// Roda `rows` linhas de `name` (a partir de `row0`) e compara com `dot_row` em f64 e com o F2.
+    fn real(name: &str, row0: usize, rows: usize) {
+        let Some(gg) = open() else { return };
+        let t = gg.tensor(name).unwrap_or_else(|| panic!("{name} ausente"));
+        let ty = ty_from_gguf(t.info.ty).unwrap();
+        let cols = t.info.shape[0] as usize;
+        let rb = ty.row_bytes(cols);
+        let bytes = &t.data[row0 * rb..(row0 + rows) * rb];
+        let x = rand_vec(cols, 7);
+        let _dev = Device::new().unwrap();
+        let (mut f, s) = (Fast::new().unwrap(), Stream::new().unwrap());
+        let packed = repack(ty, bytes, rows, cols).unwrap();
+        let (dw, dx, dy) = (upload(&s, &packed).unwrap(), upload(&s, &x).unwrap(), DevBuf::new(rows * 4).unwrap());
+        let want: Vec<f32> = (0..rows).map(|r| qr_quant::dot_row(ty, &bytes[r * rb..(r + 1) * rb], &x).unwrap()).collect();
+        for int8 in [false, true] {
+            f.int8 = int8;
+            if let Err(e) = f.gemv(&s, ty, dw.ptr, dx.ptr, dy.ptr, rows, cols) {
+                assert!(!int8, "{e}");
+                eprintln!("{name}: modo f32 nao cabe na smem ({e})");
+                continue;
+            }
+            let got = download(&s, &dy, rows).unwrap();
+            let (mx, cos) = compare(&got, &want);
+            let e = rel(&got, &want);
+            eprintln!("{name:34} {ty:?} {rows}x{cols} int8={int8}: max-abs {mx:.3e} rel(max|ref|) {e:.2e} cos {cos:.9}");
+            let tol = if int8 && ty != GgmlType::F32 { 1e-2 } else { 1e-5 };
+            assert!(e <= tol, "{name}: rel {e}");
+        }
+    }
+
+    #[test] fn fast_q5k() { real("blk.0.attn_qkv_gate.weight", 0, 1024); }
+    #[test] fn fast_q8_0_4096() { real("blk.0.ssm_out.weight", 0, 512); }
+    #[test] fn fast_q8_0_2048() { real("blk.3.attn_q.weight", 0, 512); }
+    #[test] fn fast_q6k() { real("output.weight", 100_000, 1024); }
+    #[test] fn fast_f32() { real("blk.0.ffn_gate_inp.weight", 0, 256); }
+    #[test] fn fast_q8_0_hc_down() { real("blk.0.hc_attn_down_inject.weight", 0, 260); }
+    #[test] fn fast_q6k_hc_up() { real("blk.0.hc_attn_up.weight", 0, 1000); }
+
+    /// Experts: gate+up concatenados num lancamento (IQ4_XS, x compartilhado) e down (Q4_K, x por expert).
+    #[test] fn fast_experts_f32x() { experts(false); }
+    #[test] fn fast_experts_int8() { experts(true); }
+    fn experts(int8: bool) {
+        let Some(gg) = open() else { return };
+        let picked = [5usize, 100, 17, 255, 0, 33, 64, 200];
+        let (gt, ut, dt) = (gg.tensor("blk.0.ffn_gate_exps.weight").unwrap(), gg.tensor("blk.0.ffn_up_exps.weight").unwrap(), gg.tensor("blk.0.ffn_down_exps.weight").unwrap());
+        let (gty, dty) = (ty_from_gguf(gt.info.ty).unwrap(), ty_from_gguf(dt.info.ty).unwrap());
+        let (cols, rows) = (gt.info.shape[0] as usize, gt.info.shape[1] as usize); // 2048, 512
+        let eb = rows * gty.row_bytes(cols);
+        let take = |t: &[u8], eb: usize| picked.iter().flat_map(|&e| t[e * eb..(e + 1) * eb].to_vec()).collect::<Vec<u8>>();
+        let (g, u) = (take(gt.data, eb), take(ut.data, eb));
+        let gu = repack_gate_up(gty, &g, &u, picked.len(), rows, cols).unwrap();
+        let _dev = Device::new().unwrap();
+        let (mut f, s) = (Fast::new().unwrap(), Stream::new().unwrap());
+        f.int8 = int8;
+        let tol = if int8 { 1e-2 } else { 1e-5 };
+        let x = rand_vec(cols, 3);
+        let ids: Vec<i32> = vec![3, 0, 7, 1, 2, 6, 5, 4];
+        let k = ids.len();
+        let (dw, dx, di, dy) = (upload(&s, &gu).unwrap(), upload(&s, &x).unwrap(), upload(&s, &ids).unwrap(), DevBuf::new(k * 2 * rows * 4).unwrap());
+        f.batch(&s, gty, dw.ptr, di.ptr, k, dx.ptr, 0, dy.ptr, 2 * rows, cols).unwrap();
+        let got = download(&s, &dy, k * 2 * rows).unwrap();
+        let rb = gty.row_bytes(cols);
+        let mut want = Vec::new();
+        for &id in &ids {
+            let e = id as usize;
+            for src in [&g, &u] { for r in 0..rows { want.push(qr_quant::dot_row(gty, &src[e * eb + r * rb..][..rb], &x).unwrap()); } }
+        }
+        let e1 = rel(&got, &want);
+        eprintln!("experts gate+up {gty:?} k={k} int8={int8}: rel {e1:.2e}");
+        assert!(e1 <= tol);
+        // down
+        let (dcols, drows) = (dt.info.shape[0] as usize, dt.info.shape[1] as usize); // 512, 2048
+        let deb = drows * dty.row_bytes(dcols);
+        let d = take(dt.data, deb);
+        let dp = repack_many(dty, &d, picked.len(), drows, dcols).unwrap();
+        let h = rand_vec(dcols * k, 9);
+        let (dw, dh, dy) = (upload(&s, &dp).unwrap(), upload(&s, &h).unwrap(), DevBuf::new(k * drows * 4).unwrap());
+        f.batch(&s, dty, dw.ptr, di.ptr, k, dh.ptr, dcols, dy.ptr, drows, dcols).unwrap();
+        let got = download(&s, &dy, k * drows).unwrap();
+        let drb = dty.row_bytes(dcols);
+        let mut want = Vec::new();
+        for (j, &id) in ids.iter().enumerate() {
+            for r in 0..drows { want.push(qr_quant::dot_row(dty, &d[id as usize * deb + r * drb..][..drb], &h[j * dcols..(j + 1) * dcols]).unwrap()); }
+        }
+        let e2 = rel(&got, &want);
+        eprintln!("experts down {dty:?} k={k} int8={int8}: rel {e2:.2e}");
+        assert!(e2 <= tol);
+    }
+}

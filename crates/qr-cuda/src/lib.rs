@@ -43,6 +43,12 @@ unsafe extern "system" {
     fn cuEventElapsedTime(ms: *mut f32, a: Ptr, b: Ptr) -> Res;
     fn cuGetErrorString(e: Res, s: *mut *const c_char) -> Res;
     fn cuMemGetInfo_v2(free: *mut usize, total: *mut usize) -> Res;
+    fn cuStreamBeginCapture_v2(s: Ptr, mode: c_int) -> Res;
+    fn cuStreamEndCapture(s: Ptr, g: *mut Ptr) -> Res;
+    fn cuGraphInstantiateWithFlags(e: *mut Ptr, g: Ptr, flags: u64) -> Res;
+    fn cuGraphLaunch(e: Ptr, s: Ptr) -> Res;
+    fn cuGraphExecDestroy(e: Ptr) -> Res;
+    fn cuGraphDestroy(g: Ptr) -> Res;
 }
 
 pub const ATTR_SM_COUNT: i32 = 16;
@@ -170,7 +176,29 @@ impl Stream {
         unsafe { ck(cuMemcpyDtoHAsync_v2(dst.as_mut_ptr().cast(), src.ptr, n, self.0)) }
     }
     pub fn memset(&self, dst: &DevBuf, v: u8) -> Result<()> { unsafe { ck(cuMemsetD8Async(dst.ptr, v, dst.bytes, self.0)) } }
+
+    /// Starts recording everything enqueued on this stream into a graph instead of running it
+    /// (CU_STREAM_CAPTURE_MODE_THREAD_LOCAL). Host memory used by copies must be pinned and keep its address.
+    pub fn begin_capture(&self) -> Result<()> { unsafe { ck(cuStreamBeginCapture_v2(self.0, 1)) } }
+    /// Ends the capture and instantiates the graph. Call it also after a failed capture to leave the stream usable.
+    pub fn end_capture(&self) -> Result<Graph> {
+        let (mut g, mut e) = (ptr::null_mut(), ptr::null_mut());
+        unsafe {
+            ck(cuStreamEndCapture(self.0, &mut g))?;
+            let r = ck(cuGraphInstantiateWithFlags(&mut e, g, 0));
+            cuGraphDestroy(g);
+            r?;
+        }
+        Ok(Graph(e))
+    }
 }
+
+/// An instantiated CUDA graph (one launch replays the whole captured sequence).
+pub struct Graph(Ptr);
+impl Graph {
+    pub fn launch(&self, s: &Stream) -> Result<()> { unsafe { ck(cuGraphLaunch(self.0, s.0)) } }
+}
+impl Drop for Graph { fn drop(&mut self) { unsafe { cuGraphExecDestroy(self.0); } } }
 impl Drop for Stream { fn drop(&mut self) { unsafe { cuStreamDestroy_v2(self.0); } } }
 
 pub struct Event(Ptr);
@@ -252,6 +280,32 @@ mod tests {
         s.sync().unwrap();
         assert!(c.iter().enumerate().all(|(i, &v)| v == 3.0 * i as f32));
         let _ = (&mut pa, &mut pb, &mut n_, &mut dc);
+    }
+
+    /// Captura `c = a + b` com copia DtoH para memoria pinned; muda a entrada e relanca: o graph le o dado novo.
+    #[test]
+    fn graph_replays_with_new_data() {
+        let _dev = Device::new().unwrap();
+        let f = Module::load(cubin::VEC_ADD).unwrap().function("vec_add").unwrap();
+        let n = 256u32;
+        let (da, db, dc) = (DevBuf::new(1024).unwrap(), DevBuf::new(1024).unwrap(), DevBuf::new(1024).unwrap());
+        let s = Stream::new().unwrap();
+        let host = PinnedBuf::new(1024).unwrap();
+        let (hin, hout) = unsafe { (std::slice::from_raw_parts_mut(host.as_ptr().cast::<f32>(), 128), std::slice::from_raw_parts_mut(host.as_ptr().cast::<f32>().add(128), 128)) };
+        s.begin_capture().unwrap();
+        s.copy_htod(&da, &hin[..]).unwrap();
+        s.copy_htod(&db, &hin[..]).unwrap();
+        let (mut pa, mut pb, mut pc, mut n_) = (da.ptr, db.ptr, dc.ptr, 128u32);
+        unsafe { s.launch(f, Launch { grid: (1, 1, 1), block: (n, 1, 1), smem: 0 }, &mut [arg!(pa), arg!(pb), arg!(pc), arg!(n_)]).unwrap(); }
+        s.copy_dtoh(hout, &dc).unwrap();
+        let g = s.end_capture().unwrap();
+        for k in 1..4 {
+            hin.iter_mut().enumerate().for_each(|(i, v)| *v = (i * k) as f32);
+            g.launch(&s).unwrap();
+            s.sync().unwrap();
+            assert!(hout.iter().enumerate().all(|(i, &v)| v == 2.0 * (i * k) as f32), "replay {k}");
+        }
+        let _ = (&mut pa, &mut pb, &mut pc, &mut n_);
     }
 
     #[test]

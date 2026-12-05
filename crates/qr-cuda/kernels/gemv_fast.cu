@@ -331,23 +331,53 @@ __device__ __forceinline__ void body(const u8* __restrict__ w, const int* __rest
     // int8: quantiza cada sub-bloco de 32 (d = amax/127) e guarda d e d*soma(q) (xsum).
     const float* xg = x + (long long)blockIdx.y * x_stride;
     float* xsum = I8 ? xs + (U * (Fm::UEL + XPAD) + 3) / 4 : xs + U * (Fm::UEL + Fm::PAD);
-    for (int sb = warp; sb < cols / 32; sb += W) {
-        int e = sb * 32 + lane;
-        float v = xg[e];
+    // SBU sub-blocos em voo por warp, com as cadeias de shuffle (amax, soma) intercaladas: uma volta por sub-bloco
+    // esperava ~300 ns de L2 mais ~350 ciclos de reducao, e o prologo de um x de 8192 elementos passava de 20 us.
+    constexpr int SBU = 8;
+    const int nsb = cols / 32;
+    for (int sb0 = warp; sb0 < nsb; sb0 += SBU * W) {
+        float vv[SBU];
+#pragma unroll
+        for (int j = 0; j < SBU; j++) { int sb = sb0 + j * W; vv[j] = sb < nsb ? xg[sb * 32 + lane] : 0.f; }
         if (I8) {
-            float am = fabsf(v);
-            for (int o = 16; o; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
-            float d = am / 127.f, id = d ? 1.f / d : 0.f;
-            int q = (int)roundf(v * id);
-            int qs = q;
-            for (int o = 16; o; o >>= 1) qs += __shfl_xor_sync(0xffffffffu, qs, o);
-            ((signed char*)xs)[(e / Fm::UEL) * (Fm::UEL + XPAD) + e % Fm::UEL] = (signed char)q;
-            if (lane == 0) { int u = sb / NSB, ib = sb % NSB; xsum[u * DS + 2 * ib] = d; xsum[u * DS + 2 * ib + 1] = d * (float)qs; }
+            float am[SBU]; int q[SBU], qs[SBU];
+#pragma unroll
+            for (int j = 0; j < SBU; j++) am[j] = fabsf(vv[j]);
+#pragma unroll
+            for (int o = 16; o; o >>= 1)
+#pragma unroll
+                for (int j = 0; j < SBU; j++) am[j] = fmaxf(am[j], __shfl_xor_sync(0xffffffffu, am[j], o));
+#pragma unroll
+            for (int j = 0; j < SBU; j++) { float d = am[j] / 127.f; q[j] = (int)roundf(vv[j] * (d ? 1.f / d : 0.f)); qs[j] = q[j]; am[j] = d; }
+#pragma unroll
+            for (int o = 16; o; o >>= 1)
+#pragma unroll
+                for (int j = 0; j < SBU; j++) qs[j] += __shfl_xor_sync(0xffffffffu, qs[j], o);
+#pragma unroll
+            for (int j = 0; j < SBU; j++) {
+                const int sb = sb0 + j * W, e = sb * 32 + lane;
+                if (sb < nsb) {
+                    ((signed char*)xs)[(e / Fm::UEL) * (Fm::UEL + XPAD) + e % Fm::UEL] = (signed char)q[j];
+                    if (lane == 0) { int u = sb / NSB, ib = sb % NSB; xsum[u * DS + 2 * ib] = am[j]; xsum[u * DS + 2 * ib + 1] = am[j] * (float)qs[j]; }
+                }
+            }
         } else {
-            xs[(e / Fm::UEL) * (Fm::UEL + Fm::PAD) + e % Fm::UEL] = v;
+            float sm[SBU];
+#pragma unroll
+            for (int j = 0; j < SBU; j++) sm[j] = vv[j];
             if (KQ) {
-                for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-                if (lane == 0) xsum[sb] = v;
+#pragma unroll
+                for (int o = 16; o; o >>= 1)
+#pragma unroll
+                    for (int j = 0; j < SBU; j++) sm[j] += __shfl_xor_sync(0xffffffffu, sm[j], o);
+            }
+#pragma unroll
+            for (int j = 0; j < SBU; j++) {
+                const int sb = sb0 + j * W, e = sb * 32 + lane;
+                if (sb < nsb) {
+                    xs[(e / Fm::UEL) * (Fm::UEL + Fm::PAD) + e % Fm::UEL] = vv[j];
+                    if (KQ && lane == 0) xsum[sb] = sm[j];
+                }
             }
         }
     }

@@ -122,7 +122,7 @@ impl<'a> PleTable<'a> {
 pub struct PleGpu {
     _m: Module, mv: Function, inj: Function,
     key_w: DevBuf, val_w: DevBuf, nk: DevBuf, nq: DevBuf, nc: DevBuf, conv_w: DevBuf, hist: DevBuf,
-    emb: DevBuf, key: DevBuf, value: DevBuf,
+    pub(crate) emb: DevBuf, key: DevBuf, value: DevBuf,
     /// Saidas de depuracao do ultimo `step`: gate [4], gated [8192], silu(conv) [8192].
     pub gate: DevBuf, pub gated: DevBuf, pub conv: DevBuf,
     eps: f32,
@@ -166,6 +166,11 @@ impl PleGpu {
     /// `emb` = `ple_embd` do token (`PleTable::gather`).
     pub fn step(&self, s: &Stream, emb: &[f32], r: &DevBuf) -> Res<()> {
         s.copy_htod(&self.emb, emb).map_err(e)?;
+        self.step_dev(s, r)
+    }
+
+    /// Como `step`, com `self.emb` ja preenchido no dispositivo (caminho do CUDA graph).
+    pub fn step_dev(&self, s: &Stream, r: &DevBuf) -> Res<()> {
         let ch = N_EMBD * HC;
         unsafe {
             let (mut w, mut x, mut y, mut n_out) = (self.key_w.ptr, self.emb.ptr, self.key.ptr, ch as i32);

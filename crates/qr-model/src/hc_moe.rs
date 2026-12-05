@@ -16,7 +16,7 @@ pub const MOE_SUM_CLAMP: f32 = 6.103_515_6e-5;
 pub struct HcMoe {
     _m: Module,
     norm: Function, split: Function, pre: Function, post: Function,
-    route: Function, swiglu: Function, dot: Function, out: Function,
+    route: Function, swiglu: Function, swiglu_gu: Function, dot: Function, out: Function,
 }
 
 fn cfg(grid: u32, block: u32) -> Launch { Launch { grid: (grid, 1, 1), block: (block, 1, 1), smem: 0 } }
@@ -27,6 +27,7 @@ impl HcMoe {
         Ok(Self {
             norm: m.function("hc_norm")?, split: m.function("hc_split")?, pre: m.function("hc_pre")?,
             post: m.function("hc_post")?, route: m.function("moe_route")?, swiglu: m.function("swiglu")?,
+            swiglu_gu: m.function("swiglu_gu")?,
             dot: m.function("dot_f32")?, out: m.function("moe_out")?, _m: m,
         })
     }
@@ -67,6 +68,12 @@ impl HcMoe {
     pub fn swiglu(&self, s: &Stream, gate: &DevBuf, up: &DevBuf, out: &DevBuf, n: usize) -> Result<()> {
         let (mut g, mut u, mut o, mut n_) = (gate.ptr, up.ptr, out.ptr, n as u32);
         unsafe { s.launch(self.swiglu, cfg((n as u32).div_ceil(256), 256), &mut [arg!(g), arg!(u), arg!(o), arg!(n_)]) }
+    }
+
+    /// `gu`: `rows` linhas `[gate(ff) | up(ff)]`; `out[j*ff + i] = silu(gate) * up` (`rows * ff` elementos).
+    pub fn swiglu_gu(&self, s: &Stream, gu: u64, out: u64, ff: usize, rows: usize) -> Result<()> {
+        let (mut g, mut o, mut f, mut n) = (gu, out, ff as u32, (ff * rows) as u32);
+        unsafe { s.launch(self.swiglu_gu, cfg(n.div_ceil(256), 256), &mut [arg!(g), arg!(o), arg!(f), arg!(n)]) }
     }
 
     /// `out[0] = dot(w, x)` (gate escalar do shared expert: `w = ffn_gate_inp_shexp`, `x = f`).

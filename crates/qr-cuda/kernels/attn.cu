@@ -24,8 +24,9 @@ __device__ float block_sum(float v, float* sm) {
 extern "C" __global__ void attn_prep(const float* qfull, const float* kraw, const float* vraw,
                                      const float* qw, const float* kw, unsigned pos, float base, float eps,
                                      __half* kc, __half* vc, unsigned max_ctx,
-                                     float* q_normed, float* q_rope, float* k_normed) {
+                                     float* q_normed, float* q_rope, float* k_normed, const unsigned* posp) {
     __shared__ float sm[8], y[HD];
+    if (posp) pos = *posp;                     // posicao vinda de um escalar de dispositivo (CUDA graph)
     int b = blockIdx.x, t = threadIdx.x;
     if (b >= NH + NKV) {                       // V: so grava no cache
         int h = b - NH - NKV;
@@ -62,8 +63,9 @@ extern "C" __global__ void attn_prep(const float* qfull, const float* kraw, cons
 // smem dinamico: n floats (scores). pregate/gated: [16][256].
 extern "C" __global__ void attn_decode(const float* q, const float* qfull, const __half* kc, const __half* vc,
                                        unsigned max_ctx, unsigned n, float scale,
-                                       float* pregate, float* gated, int emu) {
+                                       float* pregate, float* gated, int emu, const unsigned* posp) {
     extern __shared__ float sc[];
+    if (posp) n = *posp + 1;                   // idem; smem dinamica tem que cobrir o maximo (12288 celulas)
     __shared__ float sm[8], qs[HD];
     int h = blockIdx.x, t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const __half* K = kc + (size_t)(h / (NH / NKV)) * max_ctx * HD;

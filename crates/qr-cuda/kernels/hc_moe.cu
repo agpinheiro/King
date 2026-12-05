@@ -75,17 +75,27 @@ extern "C" __global__ void moe_route(const float* logits, int* ids, float* wts) 
     for (int i = 1; i < N_EXPERT / 32; i++) m = fmaxf(m, sh[i]);
     float ex = expf(v - m);
     float sum = block_sum(ex, sh);
-    p[t] = ex / sum;
+    float pv = ex / sum;
+    // top-8 por 8 rodadas de argmax no warp 0 (cada lane guarda 8 candidatos: indices t = lane + 32*i).
+    // Maior p; empate -> menor indice (igual ao laco serial anterior e ao topk-moe.cu).
+    p[t] = pv;
     __syncthreads();
-    if (t == 0) {
-        float picked[N_USED], tot = 0.f;
+    if (t < 32) {
+        float v[8], picked[N_USED], tot = 0.f;
+        for (int i = 0; i < 8; i++) v[i] = p[t + 32 * i];
         for (int k = 0; k < N_USED; k++) {
-            int best = 0; float bv = -1.f;
-            for (int i = 0; i < N_EXPERT; i++) if (p[i] > bv) { bv = p[i]; best = i; } // '>' => menor indice nos empates
-            ids[k] = best; picked[k] = bv; tot += bv; p[best] = -2.f;
+            float bv = v[0]; int bi = t;
+            for (int i = 1; i < 8; i++) if (v[i] > bv) { bv = v[i]; bi = t + 32 * i; }
+            for (int o = 16; o; o >>= 1) {
+                float ov = __shfl_xor_sync(0xffffffffu, bv, o); int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+                if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+            }
+            if ((bi & 31) == t) v[bi >> 5] = -2.f;
+            picked[k] = bv; tot += bv;
+            if (t == 0) ids[k] = bi;
         }
         tot = fmaxf(tot, 6.103515625e-5f);
-        for (int k = 0; k < N_USED; k++) wts[k] = picked[k] / tot;
+        if (t == 0) for (int k = 0; k < N_USED; k++) wts[k] = picked[k] / tot;
     }
 }
 
@@ -93,6 +103,12 @@ extern "C" __global__ void moe_route(const float* logits, int* ids, float* wts) 
 extern "C" __global__ void swiglu(const float* gate, const float* up, float* out, unsigned n) {
     unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = silu(gate[i]) * up[i];
+}
+
+// gu = [gate(ff) | up(ff)] por linha (experts: 8 linhas; shared: 1): out[j*ff + i] = silu(gu[j*2ff + i]) * gu[j*2ff + ff + i]
+extern "C" __global__ void swiglu_gu(const float* gu, float* out, unsigned ff, unsigned n) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) { unsigned j = i / ff, r = i - j * ff; out[i] = silu(gu[j * 2 * ff + r]) * gu[j * 2 * ff + ff + r]; }
 }
 
 // out[0] = dot(w, x) sobre n elementos; um bloco (gate escalar do shared expert).

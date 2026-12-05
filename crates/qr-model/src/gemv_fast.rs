@@ -60,27 +60,40 @@ pub fn repack(ty: GgmlType, src: &[u8], rows: usize, cols: usize) -> Result<Vec<
     Ok(out)
 }
 
+/// `n` matrizes repacked por `f(i)`, concatenadas em ordem; as threads pegam faixas contiguas.
+fn par_concat(n: usize, f: impl Fn(usize) -> Result<Vec<u8>, String> + Sync) -> Result<Vec<u8>, String> {
+    let nt = std::thread::available_parallelism().map_or(4, |t| t.get()).min(n).max(1);
+    let per = n.div_ceil(nt);
+    let parts: Vec<Result<Vec<u8>, String>> = std::thread::scope(|sc| {
+        let hs: Vec<_> = (0..nt).map(|t| { let f = &f; sc.spawn(move || {
+            let mut out = Vec::new();
+            for i in t * per..((t + 1) * per).min(n) { out.extend(f(i)?); }
+            Ok(out)
+        }) }).collect();
+        hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("thread de repack morreu".into()))).collect()
+    });
+    let mut out = Vec::new();
+    for p in parts { out.extend(p?); }
+    Ok(out)
+}
+
 /// Experts gate+up de um tensor: por especialista, as `rows` linhas do gate seguidas das do up, repacked como UMA
 /// matriz de `2*rows` (um lancamento calcula os dois; saida `[gate | up]` por especialista).
 pub fn repack_gate_up(ty: GgmlType, gate: &[u8], up: &[u8], n_expert: usize, rows: usize, cols: usize) -> Result<Vec<u8>, String> {
     let eb = rows * ty.row_bytes(cols);
     if gate.len() != n_expert * eb || up.len() != n_expert * eb { return Err("gate/up com tamanhos diferentes".into()); }
-    let mut out = Vec::new();
-    for e in 0..n_expert {
-        let cat = [&gate[e * eb..(e + 1) * eb], &up[e * eb..(e + 1) * eb]].concat();
-        out.extend(repack(ty, &cat, 2 * rows, cols)?);
-    }
-    Ok(out)
+    par_concat(n_expert, |e| repack(ty, &[&gate[e * eb..(e + 1) * eb], &up[e * eb..(e + 1) * eb]].concat(), 2 * rows, cols))
 }
 
 /// Varias matrizes consecutivas (`n` especialistas / camadas), cada uma repacked.
 pub fn repack_many(ty: GgmlType, src: &[u8], n: usize, rows: usize, cols: usize) -> Result<Vec<u8>, String> {
     let eb = rows * ty.row_bytes(cols);
     if src.len() != n * eb { return Err(format!("{} bytes, esperava {}", src.len(), n * eb)); }
-    let mut out = Vec::new();
-    for e in 0..n { out.extend(repack(ty, &src[e * eb..(e + 1) * eb], rows, cols)?); }
-    Ok(out)
+    par_concat(n, |e| repack(ty, &src[e * eb..(e + 1) * eb], rows, cols))
 }
+
+/// Blocos que um lancamento deve ter, no minimo, antes de J voltar a 16 (2 por SM da 3090).
+const TARGET_BLOCKS: usize = 164;
 
 /// (warps por bloco, tiles em voo por warp) - espelha `C<TY>` em gemv_fast.cu.
 fn cfg(ty: GgmlType) -> (usize, usize) {
@@ -156,9 +169,13 @@ impl Fast {
         if u < 32 && 32 % u != 0 { return Err(bad(format!("gemv_fast {ty:?}: {u} unidades por linha nao divide 32"))); }
         let rpj = if u >= 32 { 1 } else { 32 / u };
         let jobs = rows.div_ceil(rpj);
-        let jpw = std::env::var("QR_J").ok().and_then(|v| v.parse().ok()).unwrap_or(16usize); // J=16 medido: melhor ou empatado em todas as formas (4 e 8 perdem 5-40%)
         let int8 = self.use_int8(ty, rows, cols);
         let (nw, p) = self.wp(ty).unwrap_or_else(|| cfg(ty));
+        // J=16 e o melhor com muitas matrizes por lancamento (medido na F3: 4 e 8 perdem 5-40%), mas um unico GEMV de
+        // poucas linhas (hc_down 260, roteador 256, hc_up 8192/32) vira 4-30 blocos e deixa 50-80 SMs parados (47 us
+        // para 2 MiB). Entao J cai ate o grid ter ~`TARGET_BLOCKS` blocos. `QR_J` fixa J, `QR_TB` muda o alvo.
+        let target = std::env::var("QR_TB").ok().and_then(|v| v.parse().ok()).unwrap_or(TARGET_BLOCKS);
+        let jpw = std::env::var("QR_J").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| (jobs * nmat).div_ceil(nw * target).clamp(1, 16));
         let (_, ub, _) = unit(ty).unwrap();
         // mesma conta do kernel: x (int8 + (d, d*soma) por sub-bloco, ou f32 com folga) e depois o anel de tiles
         let xwords = if int8 { ((u * (uel + 16)).div_ceil(4) + u * (2 * (uel / 32).max(1) + 1)).div_ceil(4) * 4 }

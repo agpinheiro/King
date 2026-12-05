@@ -11,8 +11,8 @@ pub const N_HEAD: usize = 16;
 pub const N_KV: usize = 2;
 pub const ROPE_BASE: f32 = 1e7;
 pub const RMS_EPS: f32 = 1e-6;
-/// Maximo de celulas por chamada de `decode` (scores em smem dinamica, 48 KiB).
-pub const MAX_CELLS: usize = 12288;
+/// Maximo de celulas por chamada de `decode` (scores em smem dinamica; 48 KiB menos ~1 KiB de smem estatica).
+pub const MAX_CELLS: usize = 12000;
 
 /// Tipo do KV cache. Hoje so f16 (como o golden); q4_0 entra aqui depois.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -54,13 +54,19 @@ impl Attn {
     pub fn prep(&self, s: &Stream, qfull: &DevBuf, k: &DevBuf, v: &DevBuf, qw: &DevBuf, kw: &DevBuf,
                 pos: usize, kv: &KvCache, out: &PrepOut) -> Result<()> {
         assert!(pos < kv.max_ctx, "pos {pos} fora do cache");
-        let (mut qf, mut kp, mut vp, mut qwp, mut kwp) = (qfull.ptr, k.ptr, v.ptr, qw.ptr, kw.ptr);
+        self.prep_ptrs(s, qfull.ptr, k.ptr, v.ptr, qw, kw, pos, 0, kv, out)
+    }
+
+    /// Como `prep`, com `qfull`/`k`/`v` por ponteiro e a posicao opcionalmente lida de `pos_dev` (u32 no dispositivo; 0 = usa `pos`).
+    pub fn prep_ptrs(&self, s: &Stream, qfull: u64, k: u64, v: u64, qw: &DevBuf, kw: &DevBuf,
+                     pos: usize, pos_dev: u64, kv: &KvCache, out: &PrepOut) -> Result<()> {
+        let (mut qf, mut kp, mut vp, mut qwp, mut kwp) = (qfull, k, v, qw.ptr, kw.ptr);
         let (mut p, mut base, mut eps, mut mc) = (pos as u32, ROPE_BASE, RMS_EPS, kv.max_ctx as u32);
-        let (mut kc, mut vc, mut qn, mut qr, mut kn) = (kv.k.ptr, kv.v.ptr, out.q_normed.ptr, out.q_rope.ptr, out.k_normed.ptr);
+        let (mut kc, mut vc, mut qn, mut qr, mut kn, mut pd) = (kv.k.ptr, kv.v.ptr, out.q_normed.ptr, out.q_rope.ptr, out.k_normed.ptr, pos_dev);
         unsafe {
             s.launch(self.prep, Launch { grid: ((N_HEAD + 2 * N_KV) as u32, 1, 1), block: (256, 1, 1), smem: 0 },
                 &mut [arg!(qf), arg!(kp), arg!(vp), arg!(qwp), arg!(kwp), arg!(p), arg!(base), arg!(eps),
-                      arg!(kc), arg!(vc), arg!(mc), arg!(qn), arg!(qr), arg!(kn)])
+                      arg!(kc), arg!(vc), arg!(mc), arg!(qn), arg!(qr), arg!(kn), arg!(pd)])
         }
     }
 
@@ -69,12 +75,19 @@ impl Attn {
     pub fn decode(&self, s: &Stream, q: &DevBuf, qfull: &DevBuf, kv: &KvCache, n: usize,
                   pregate: &DevBuf, gated: &DevBuf) -> Result<()> {
         assert!(n >= 1 && n <= kv.max_ctx && n <= MAX_CELLS);
-        let (mut qp, mut qf, mut kc, mut vc) = (q.ptr, qfull.ptr, kv.k.ptr, kv.v.ptr);
+        self.decode_ptrs(s, q.ptr, qfull.ptr, kv, n, 0, pregate.ptr, gated.ptr)
+    }
+
+    /// Como `decode`, por ponteiros. Com `pos_dev` != 0 o kernel usa `n = *pos_dev + 1` e a smem e a do maximo (`MAX_CELLS`).
+    pub fn decode_ptrs(&self, s: &Stream, q: u64, qfull: u64, kv: &KvCache, n: usize, pos_dev: u64,
+                       pregate: u64, gated: u64) -> Result<()> {
+        let (mut qp, mut qf, mut kc, mut vc) = (q, qfull, kv.k.ptr, kv.v.ptr);
         let (mut mc, mut nn, mut sc) = (kv.max_ctx as u32, n as u32, 1.0 / (HEAD_DIM as f32).sqrt());
-        let (mut pg, mut gt, mut emu) = (pregate.ptr, gated.ptr, self.emu);
+        let (mut pg, mut gt, mut emu, mut pd) = (pregate, gated, self.emu, pos_dev);
+        let smem = if pos_dev != 0 { MAX_CELLS * 4 } else { n * 4 };
         unsafe {
-            s.launch(self.decode, Launch { grid: (N_HEAD as u32, 1, 1), block: (256, 1, 1), smem: (n * 4) as u32 },
-                &mut [arg!(qp), arg!(qf), arg!(kc), arg!(vc), arg!(mc), arg!(nn), arg!(sc), arg!(pg), arg!(gt), arg!(emu)])
+            s.launch(self.decode, Launch { grid: (N_HEAD as u32, 1, 1), block: (256, 1, 1), smem: smem as u32 },
+                &mut [arg!(qp), arg!(qf), arg!(kc), arg!(vc), arg!(mc), arg!(nn), arg!(sc), arg!(pg), arg!(gt), arg!(emu), arg!(pd)])
         }
     }
 }

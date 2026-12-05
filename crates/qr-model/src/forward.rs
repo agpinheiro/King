@@ -14,6 +14,9 @@ use qr_cuda::{arg, cubin, DevBuf, Device, Function, Launch, Module, Stream};
 use qr_gguf::{Gguf, Qwen4Hparams};
 use std::cell::Cell;
 
+mod fast;
+pub use fast::token_bytes;
+
 pub type Res<T> = Result<T, String>;
 fn e<E: std::fmt::Display>(x: E) -> String { x.to_string() }
 
@@ -50,7 +53,13 @@ struct Bufs {
     logits_r: DevBuf, ids: DevBuf, wts: DevBuf, eg: DevBuf, eu: DevBuf, sw: DevBuf, ed: DevBuf,
     sg: DevBuf, su: DevBuf, ssw: DevBuf, sh: DevBuf, sgate: DevBuf, moe: DevBuf, ffn: DevBuf,
     c: DevBuf, logits: DevBuf, tok: DevBuf,
+    /// Caminho rapido: q;k;v empilhados, gate;up por expert / shared, posicao do token (u32).
+    qkv: DevBuf, gu: DevBuf, sgu: DevBuf, pos: DevBuf,
 }
+
+/// Tempo de parede do host por fase, somado sobre `tokens` chamadas do caminho rapido (segundos).
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Timing { pub prep: f64, pub launch: f64, pub wait: f64, pub tokens: u64 }
 
 fn f32buf(n: usize) -> Res<DevBuf> { DevBuf::new(n * 4).map_err(e) }
 
@@ -66,6 +75,7 @@ impl Bufs {
             eg: f32buf(N_USED * N_FF)?, eu: f32buf(N_USED * N_FF)?, sw: f32buf(N_USED * N_FF)?, ed: f32buf(N_USED * N_EMBD)?,
             sg: f32buf(N_FF)?, su: f32buf(N_FF)?, ssw: f32buf(N_FF)?, sh: f32buf(N_EMBD)?, sgate: f32buf(1)?,
             moe: f32buf(N_EMBD)?, ffn: f32buf(N_EMBD)?, c: f32buf(N_EMBD)?, logits: f32buf(248320)?, tok: f32buf(1)?,
+            qkv: f32buf(9216)?, gu: f32buf(N_USED * 2 * N_FF)?, sgu: f32buf(2 * N_FF)?, pos: f32buf(1)?,
         })
     }
 }
@@ -87,6 +97,9 @@ pub struct Model<'g> {
     b: Bufs,
     /// Menor memoria livre da GPU vista durante o forward (amostrada com os pesos da camada vivos).
     pub min_free: Cell<usize>,
+    /// Caminho rapido (Resident, salvo `QR_SLOW=1`): pesos repacked + graph. Substitui `resident`.
+    fast: Option<fast::FastW>,
+    pub timing: Cell<Timing>,
     /// Diagnostico (so Streaming): experts escolhidos na ultima camada.
     pub topk: std::rc::Rc<Cell<[i32; N_USED]>>,
     pub router: std::rc::Rc<Cell<[f32; N_EXPERT]>>,
@@ -102,6 +115,11 @@ pub fn resident_bytes(g: &Gguf) -> u64 {
 
 impl<'g> Model<'g> {
     pub fn new(g: &'g Gguf, mode: Mode, max_ctx: usize) -> Res<Self> {
+        Self::with_path(g, mode, max_ctx, !std::env::var("QR_SLOW").is_ok_and(|v| v == "1"))
+    }
+
+    /// `fast` so vale em Resident: pesos repacked + `Fast` + graph (F4a) em vez do GEMV da F2.
+    pub fn with_path(g: &'g Gguf, mode: Mode, max_ctx: usize, fast: bool) -> Res<Self> {
         let hp = g.hparams().map_err(e)?;
         if hp.n_layer() as usize != N_LAYER || hp.ple_layers != [1] { return Err("hparams inesperados".into()); }
         let dev = Device::new().map_err(e)?;
@@ -116,13 +134,15 @@ impl<'g> Model<'g> {
             resident: None,
             head_hc: Self::load_hc_head(g, &s)?, head_out: None,
             gdn: (0..N_LAYER).map(|_| None).collect(), kv: (0..N_LAYER).map(|_| None).collect(),
-            tokens: vec![], b: Bufs::new()?, hp, dev, s, min_free: Cell::new(usize::MAX), topk: Default::default(), router: std::rc::Rc::new(Cell::new([0.0; N_EXPERT])),
+            tokens: vec![], b: Bufs::new()?, hp, dev, s, min_free: Cell::new(usize::MAX), fast: None, timing: Default::default(), topk: Default::default(), router: std::rc::Rc::new(Cell::new([0.0; N_EXPERT])),
         };
         for il in 0..N_LAYER {
             if m.hp.recurrent_layers[il] { m.gdn[il] = Some(GdnState::new(&m.s).map_err(e)?); }
             else { m.kv[il] = Some(KvCache::new(max_ctx, KvType::F16).map_err(e)?); }
         }
-        if mode == Mode::Resident {
+        if mode == Mode::Resident && fast {
+            m.fast = Some(m.load_fast()?);
+        } else if mode == Mode::Resident {
             m.head_out = Some(m.mat("output.weight", true)?);
             m.resident = Some((0..N_LAYER).map(|il| m.load_layer(il, true)).collect::<Res<_>>()?);
         }
@@ -366,10 +386,16 @@ impl<'g> Model<'g> {
     }
 
     /// Um passo: consome `tok` na posicao `tokens.len()` e devolve o argmax dos logits (id do proximo token).
-    pub fn decode(&mut self, tok: u32) -> Res<u32> { self.decode_hook(tok, &mut |_, _, _| Ok(())) }
+    pub fn decode(&mut self, tok: u32) -> Res<u32> {
+        if self.fast.is_some() { return self.decode_fast(tok, None); }
+        self.decode_hook(tok, &mut |_, _, _| Ok(()))
+    }
+
+    pub fn is_fast(&self) -> bool { self.fast.is_some() }
 
     /// Como `decode`, chamando `hook(il, stream, R)` depois de cada camada (R = `[4][2048]` f32 ja escrito).
     pub fn decode_hook(&mut self, tok: u32, hook: &mut dyn FnMut(usize, &Stream, &DevBuf) -> Res<()>) -> Res<u32> {
+        if self.fast.is_some() { return self.decode_fast(tok, Some(hook)); }
         let pos = self.tokens.len();
         if pos >= crate::attn::MAX_CELLS { return Err(format!("posicao {pos}: o kernel de atencao da F2 so cobre {} celulas", crate::attn::MAX_CELLS)); }
         let emb = self.ple_embd(tok)?;
@@ -610,7 +636,7 @@ mod tests {
         let np = prompt.len();
         let rd = |n: &str| crate::npy::read(&format!("{dir}/step_prompt/{n}.npy")).unwrap().data;
         let gg = Gguf::open(MODEL).unwrap();
-        let mut m = Model::new(&gg, Mode::Resident, np + 8).unwrap();
+        let mut m = Model::with_path(&gg, Mode::Resident, np + 8, false).unwrap();
         let gold: Vec<Vec<f32>> = (0..N_LAYER).map(|il| rd(&format!("l_last-{il}"))).collect();
         let mut cos = vec![vec![f64::NAN; N_LAYER]; np];
         for (p, &tok) in prompt.iter().enumerate() {
@@ -648,7 +674,7 @@ mod tests {
         let prompt = ids(&meta, "prompt_ids");
         let ps = [5usize, 30, 80, 140];
         let gg = Gguf::open(MODEL).unwrap();
-        let mut m = Model::new(&gg, Mode::Resident, prompt.len() + 8).unwrap();
+        let mut m = Model::with_path(&gg, Mode::Resident, prompt.len() + 8, false).unwrap();
         let mut cos = vec![vec![f64::NAN; N_LAYER]; ps.len()];
         let mut mx = vec![vec![0f32; N_LAYER]; ps.len()];
         for (p, &tok) in prompt.iter().enumerate() {
@@ -704,7 +730,7 @@ mod tests {
         let prompt = ids(&meta, "prompt_ids");
         let fix: usize = std::env::var("QR_FIX_AT").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
         let gg = Gguf::open(MODEL).unwrap();
-        let mut m = Model::new(&gg, Mode::Resident, 64).unwrap();
+        let mut m = Model::with_path(&gg, Mode::Resident, 64, false).unwrap();
         for (p, &tok) in prompt[..8].iter().enumerate() {
             let mut row = vec![];
             let (qkvz_p, cc_p, gy_p, y_p, lr_p, moe_p, ffn_p) = (m.b.qkvz.ptr, m.b.gscr.c.ptr, m.b.gy.ptr, m.b.y.ptr, m.b.logits_r.ptr, m.b.moe.ptr, m.b.ffn.ptr);

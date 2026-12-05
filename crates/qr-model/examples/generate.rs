@@ -2,10 +2,12 @@
 //!
 //! generate --prompt FILE [-n 128] [--ctx 4096] [--check golden/greedy1000/greedy.json] [--model GGUF]
 //!   sem --check: tokeniza o arquivo (tokens especiais literais), roda o prompt token a token, gera N tokens.
+//!   --bench N [--prompt FILE]: prompt curto (padrao embutido) e N tokens greedy cronometrados; t/s, us/token, host us e
+//!                GB/s efetivos (bytes do GGUF, ver `token_bytes`) contra o teto de 884.
 //!   com --check: teacher-forcing do prompt + tokens do golden; imprime a concordancia top-1 por posicao e a
 //!                primeira divergencia (= onde o greedy livre divergiria, pois antes dela as entradas sao iguais).
 use qr_gguf::{Gguf, Value};
-use qr_model::forward::{resident_bytes, Mode, Model};
+use qr_model::forward::{resident_bytes, token_bytes, Mode, Model};
 use qr_tok::{StreamDecoder, Tokenizer};
 use std::io::Write;
 use std::time::Instant;
@@ -34,6 +36,7 @@ fn main() -> Result<(), String> {
     let mut model = qr_model::MODEL.to_string();
     let (mut ppl, mut chunks) = (None::<String>, 4usize);
     let mut dump_lp = None::<String>;
+    let mut bench = None::<usize>;
     while let Some(k) = a.next() {
         let mut v = || a.next().ok_or(format!("{k} precisa de valor"));
         match k.as_str() {
@@ -42,6 +45,7 @@ fn main() -> Result<(), String> {
             "--ctx" => ctx = v()?.parse().map_err(|_| "--ctx")?,
             "--check" => check = Some(v()?),
             "--ppl" => ppl = Some(v()?),
+            "--bench" => bench = Some(v()?.parse().map_err(|_| "--bench")?),
             "--dump-lp" => dump_lp = Some(v()?),
             "--chunks" => chunks = v()?.parse().map_err(|_| "--chunks")?,
             "--model" => model = v()?,
@@ -124,6 +128,35 @@ fn main() -> Result<(), String> {
             Some(d) => println!("primeira divergencia do greedy livre: token gerado #{d}"),
             None => println!("sem divergencia: o greedy livre seria identico em {} tokens", gen_.len()),
         }
+        return Ok(());
+    }
+
+    if let Some(nb) = bench {
+        let text = match &prompt { Some(p) => std::fs::read_to_string(p).map_err(|e| format!("{p}: {e}"))?, None => "Write a short story about a lighthouse keeper who finds a message in a bottle.".into() };
+        let p = tok.encode(&text, true);
+        if p.is_empty() || p.len() + nb > ctx { return Err(format!("prompt {} + bench {nb} nao cabe em ctx {ctx}", p.len())); }
+        let mut next = 0;
+        for &t in &p { next = m.decode(t)?; } // aquece (o 1o token captura o graph)
+        let (tm0, t0) = (m.timing.get(), Instant::now());
+        let mut per = Vec::with_capacity(nb);
+        for _ in 0..nb {
+            let t = Instant::now();
+            next = m.decode(next)?;
+            per.push(t.elapsed().as_secs_f64() * 1e6);
+        }
+        let wall = t0.elapsed().as_secs_f64();
+        let tm = m.timing.get();
+        let us = |a: f64, b: f64| (a - b) / nb as f64 * 1e6;
+        per.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let mean = wall / nb as f64 * 1e6;
+        println!("caminho: {}  tokens {nb}  prompt {}", if m.is_fast() { "rapido (gemv_fast, graph sem QR_NO_GRAPH=1)" } else { "F2 (QR_SLOW=1)" }, p.len());
+        println!("{:.1} t/s  | {mean:.0} us/token (mediana {:.0}, p95 {:.0}, min {:.0})", nb as f64 / wall, per[nb / 2], per[nb * 95 / 100], per[0]);
+        println!("host por token: prep (embedding+PLE+area) {:.1} us, lancamento {:.1} us, espera (sync) {:.1} us", us(tm.prep, tm0.prep), us(tm.launch, tm0.launch), us(tm.wait, tm0.wait));
+        let rows = token_bytes(&g, p.len() + nb / 2)?;
+        let total: u64 = rows.iter().map(|r| r.1).sum();
+        for (n, b) in &rows { println!("  {n:52} {:8.2} MiB", *b as f64 / 1048576.0); }
+        let gbs = total as f64 / (mean * 1e-6) / 1e9;
+        println!("bytes por token {:.1} MiB = {:.3} GB; GB/s efetivos {gbs:.1} = {:.1}% de 884 (meta 840)", total as f64 / 1048576.0, total as f64 / 1e9, gbs / 884.0 * 100.0);
         return Ok(());
     }
 

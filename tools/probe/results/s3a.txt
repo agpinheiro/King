@@ -1,0 +1,21 @@
+# S3: leitura de dado recem-escrito por outro SM, depois de uma barreira; us, media sobre SMs e rodadas
+escrita      regiao  bg   fonte  load  |  leitura barreira  escrita erros
+A 4B/setor   quente  nao  outro  ldcg  |     0.16     0.82     0.02     0
+B 128B/warp  quente  nao  outro  ldcg  |     0.15     0.77     0.02     0
+C 512B/warp  quente  nao  outro  ldcg  |     0.15     0.80     0.02     0
+A 4B/setor   fria    nao  outro  ldcg  |     0.40     0.81     0.02     0
+B 128B/warp  fria    nao  outro  ldcg  |     0.15     0.79     0.02     0
+C 512B/warp  fria    nao  outro  ldcg  |     0.15     0.80     0.02     0
+A 4B/setor   quente  sim  outro  ldcg  |     3.00    23.77     0.02     0
+B 128B/warp  quente  sim  outro  ldcg  |     2.82    18.92     0.02     0
+C 512B/warp  quente  sim  outro  ldcg  |     3.00    19.10     0.02     0
+A 4B/setor   fria    sim  outro  ldcg  |     3.36    21.22     0.02     0
+B 128B/warp  fria    sim  outro  ldcg  |     1.53    20.31     0.02     0
+C 512B/warp  fria    sim  outro  ldcg  |     1.85    22.66     0.02     0
+A 4B/setor   quente  sim  propria ldcg  |     2.66    22.05     0.02     0
+A 4B/setor   fria    sim  propria ldcg  |     3.41    21.17     0.02     0
+B 128B/warp  fria    sim  propria ldcg  |     1.69    20.10     0.02     0
+A 4B/setor   fria    sim  outro  ld    |     3.38    22.35     0.02     0
+A 4B/setor   fria    sim  outro  ldcs  |     2.55    23.00     0.02     0
+B 128B/warp  quente  sim  outro  ld    |     2.43    26.44     0.02     0
+B 128B/warp  quente  sim  outro  ldcs  |     2.70    19.31     0.02     0

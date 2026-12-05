@@ -135,11 +135,15 @@ fn main() -> Result<(), String> {
         let (mut rs, mut out_ref): (Vec<Vec<Vec<f32>>>, Vec<u32>) = (Vec::new(), Vec::new());
         if let Ok(rf) = std::env::var("QR_RREF") {
             let b = std::fs::read(&rf).map_err(|e| format!("{rf}: {e}"))?;
-            let rec = 4 + 40 * 8192 * 4;
-            if b.len() != p.len() * rec { return Err(format!("{rf}: {} bytes, esperado {} tokens x {rec}", b.len(), p.len())); }
-            for c in b.chunks_exact(rec) {
-                out_ref.push(u32::from_le_bytes(c[..4].try_into().unwrap()));
-                rs.push(c[4..].chunks_exact(8192 * 4).map(|l| l.chunks_exact(4).map(|x| f32::from_le_bytes(x.try_into().unwrap())).collect()).collect());
+            // por posicao: argmax e, se keep(i) (mesmos QR_MKD_FROM/EVERY do dump), R das 40 camadas
+            let (rec, mut off) = (40 * 8192 * 4, 0usize);
+            if b.len() != p.len() * 4 + (0..p.len()).filter(|&i| keep(i)).count() * rec { return Err(format!("{rf}: {} bytes nao batem com {} tokens e QR_MKD_*", b.len(), p.len())); }
+            for i in 0..p.len() {
+                out_ref.push(u32::from_le_bytes(b[off..off + 4].try_into().unwrap()));
+                off += 4;
+                if !keep(i) { rs.push(Vec::new()); continue; }
+                rs.push(b[off..off + rec].chunks_exact(8192 * 4).map(|l| l.chunks_exact(4).map(|x| f32::from_le_bytes(x.try_into().unwrap())).collect()).collect());
+                off += rec;
             }
         } else {
             let dump = std::env::var("QR_RDUMP").ok();

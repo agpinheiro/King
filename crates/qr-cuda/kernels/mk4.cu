@@ -14,7 +14,7 @@ typedef unsigned int u32;
 #define LOADAHEAD 6
 #define NREG 16
 #define TIMEOUT_CYC 700000000ll  // ~0.4 s: deadlock vira erro, nao TDR
-enum { M_NOSTREAM = 1, M_NOX = 2, M_NOLOOK = 4, M_TL = 8, M_LDG = 16, M_NOEVL = 32 };
+enum { M_NOSTREAM = 1, M_NOX = 2, M_NOLOOK = 4, M_TL = 8, M_LDG = 16, M_NOEVL = 32, M_NOBAR = 64 };
 enum { SF_TOPK = 1 };
 
 struct Seg { u64 ptr; u32 tiles, tb, pool_eb, pool_rs; int j; u32 wr; };  // 32 B; pool_eb != 0: ptr += ids[j] % pool_rs * pool_eb
@@ -36,19 +36,26 @@ __device__ __forceinline__ void pf_l2(const void* p, bool last) {
 __device__ __forceinline__ u64 gt() { u64 g; asm volatile("mov.u64 %0, %globaltimer;" : "=l"(g)); return g; }
 
 // fatia do warp g (de nw) no estagio D -> w. `full`: resolve os ponteiros dos experts com ids.
+// Aritmetica de 32 bits (estagio < 4 GB): divisao de 64 bits custava ~1 us por chamada. Os limites vem de uma funcao
+// monotona de g com f(0)=0, f(nw)=bytes; a mesma para o fim de g e o inicio de g+1, entao as fatias particionam o estagio.
+__device__ __forceinline__ u32 cutb(u32 bytes, int g, int nw) {
+    if (g <= 0) return 0;
+    if (g >= nw) return bytes;
+    return min(bytes, (u32)((float)bytes * ((float)g * (1.f / (float)nw))));
+}
 __device__ __forceinline__ void plan(const Stage& D, int g, int nw, WS* w, const int* ids, bool full) {
     const int lane = threadIdx.x & 31;
-    const u64 lo = D.bytes * (u64)g / (u64)nw, hi = D.bytes * (u64)(g + 1) / (u64)nw;
+    const u32 B = (u32)D.bytes, lo = cutb(B, g, nw), hi = cutb(B, g + 1, nw);
     if (lane < NSEG) {
         u64 b = 0; u32 o0 = 0, o1 = 0;
         if (lane < D.nseg) {
-            u64 c0 = 0;
-            for (int m = 0; m < lane; m++) c0 += (u64)D.seg[m].tiles * D.seg[m].tb;
+            u32 c0 = 0;
+            for (int m = 0; m < lane; m++) c0 += D.seg[m].tiles * D.seg[m].tb;
             const Seg& S = D.seg[lane];
-            const u64 tb = S.tb, tl = S.tiles;
-            u64 t0 = lo > c0 ? (lo - c0 + tb - 1) / tb : 0, t1 = hi > c0 ? (hi - c0 + tb - 1) / tb : 0;
-            t0 = t0 < tl ? t0 : tl; t1 = t1 < tl ? t1 : tl;
-            o0 = (u32)(t0 * tb); o1 = (u32)(t1 * tb);
+            const u32 tb = S.tb, tl = S.tiles;
+            u32 t0 = lo > c0 ? (lo - c0 + tb - 1) / tb : 0, t1 = hi > c0 ? (hi - c0 + tb - 1) / tb : 0;
+            t0 = min(t0, tl); t1 = min(t1, tl);
+            o0 = t0 * tb; o1 = t1 * tb;
             if (S.pool_eb == 0) b = S.ptr; else if (full) b = S.ptr + (u64)(ids[S.j] % S.pool_rs) * S.pool_eb;
         }
         w->base[lane] = b; w->o0[lane] = o0; w->o1[lane] = o1;
@@ -87,7 +94,7 @@ extern "C" __global__ void __launch_bounds__(512, 1) mk4_run(Cfg4 C) {
     WS* wsc = (WS*)(smem + RING * sizeof(Stage)) + (threadIdx.x >> 5);
     WS* wsp = wsc + 16;
     int* ids = (int*)(smem + RING * sizeof(Stage) + 32 * sizeof(WS));
-    const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31, nblk = gridDim.x, nw = nblk * 16, g = blockIdx.x * 16 + wid;
+    const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31, nblk = gridDim.x, nw = nblk * 16, g = wid * gridDim.x + blockIdx.x;  // fatias vizinhas em SMs diferentes: estagios pequenos usam todas as SMs
     const int nst = C.nst, mode = C.mode;
     const u32 base_t = (C.epoch - 1) * (u32)nst * nblk;
     for (int i = tid; i < LOADAHEAD * 26; i += 512) if (i / 26 < nst) ((uint4*)ring)[i] = ((const uint4*)(C.st + i / 26))[i % 26];
@@ -179,7 +186,7 @@ extern "C" __global__ void __launch_bounds__(512, 1) mk4_run(Cfg4 C) {
         }
         if (wid == 0 && lane < 26 && s + LOADAHEAD < nst) ((uint4*)&ring[(s + LOADAHEAD) % RING])[lane] = dv;
         __syncthreads();
-        if (tid == 0) {
+        if (tid == 0 && !(mode & M_NOBAR)) {
             if (mode & M_TL) C.tl[((long long)blockIdx.x * nst + s) * 2] = gt();
             red_rel(C.ctr);
             const u32 target = base_t + (u32)(s + 1) * nblk;

@@ -95,8 +95,18 @@ fn main() {
     let layers = ev("MK_LAYERS", 40) as usize;
     let head = ev("MK_HEAD", 248320) as usize;
     let mk = Mk::build(&s, Params { layers, head_rows: head, pool_rs: 16, k: 4, ..Default::default() }).unwrap();
-    let (stg, keys) = stages(&mk);
+    let (mut stg, keys) = stages(&mk);
+    if cmd == "skel" {
+        // esqueleto: N niveis uniformes [stream de MB MiB -> y -> barreira -> todos leem 8 KB]
+        let (n, mb) = (ev("SK_N", 400) as usize, ev("SK_KB", 2048) as u64 * 1024);
+        let base = mk.ws.last().unwrap().dev.ptr;
+        let span = mk.ws.last().unwrap().dev.bytes as u64;
+        stg = (0..n).map(|i| { let mut g = Stage::default(); g.nseg = 1;
+            g.seg[0] = Seg { ptr: base + (i as u64 * mb) % (span - mb), tiles: (mb / 2048) as u32, tb: 2048, ..Default::default() };
+            g.bytes = mb; g.pad[0] = ev("SK_XF", 2048) as u64; g }).collect();
+    }
     let nst = stg.len();
+    let rb = if cmd == "skel" { stg.iter().map(|g| g.bytes).sum::<u64>() } else { mk.read_bytes };
     let sbytes: u64 = stg.iter().map(|g| g.bytes).sum();
     let free = Device::new().unwrap().mem_info().map(|m| m.0 >> 20).unwrap_or(0);
     println!("# {} estagios, {:.1} MB nos segmentos (Mk.read_bytes {:.1} MB), VRAM livre {} MiB, travado", nst, sbytes as f64 / 1e6, mk.read_bytes as f64 / 1e6, free);
@@ -113,13 +123,14 @@ fn main() {
     f.set_max_dynamic_smem(smem as u32).unwrap();
     s.sync().unwrap();
     let nsm = mk.nsm as u32;
-    let mut epoch = 0u32;
+    let epoch_c = std::cell::Cell::new(0u32);
     let mut run = |mode: i32, pfr: i32, pfb: i32, xr: i32, n: usize| -> f64 {
         let (e0, e1) = (qr_cuda::Event::new().unwrap(), qr_cuda::Event::new().unwrap());
         s.record(&e0).unwrap();
         let t0 = std::time::Instant::now();
         for _ in 0..n {
-            epoch += 1;
+            epoch_c.set(epoch_c.get() + 1);
+            let epoch = epoch_c.get();
             let mut c = Cfg4 { st: d_st.ptr, nst: nst as i32, mode, epoch, pfr, pfb, xr, pad: 0, ctr: d_ctr.ptr, err: d_err.ptr, tl: d_tl.ptr, y: d_y.ptr };
             // SAFETY: Cfg4 espelha a struct de mk4.cu (repr(C), passada por valor).
             unsafe { s.launch_cooperative(f, Launch { grid: (nsm, 1, 1), block: (512, 1, 1), smem: smem as u32 }, &mut [arg!(c)]).unwrap(); }
@@ -133,6 +144,7 @@ fn main() {
     };
     let err = |s: &Stream| { let mut e = [0i32; 4]; s.copy_dtoh(&mut e, &d_err).unwrap(); s.sync().unwrap(); e };
     let best = |mode: i32, pfr: i32, pfb: i32, xr: i32, run: &mut dyn FnMut(i32, i32, i32, i32, usize) -> f64| -> f64 {
+        s.memset(&d_ctr, 0).unwrap(); s.memset(&d_err, 0).unwrap(); s.sync().unwrap(); epoch_c.set(0);
         run(mode, pfr, pfb, xr, 3);
         let mut b = (f64::MAX, f64::MAX);
         for _ in 0..3 { let w = run(mode, pfr, pfb, xr, 30); let g = GPU.with(|g| g.get()); b = (b.0.min(w), b.1.min(g)); }
@@ -140,7 +152,7 @@ fn main() {
         b.1
     };
     let rep = |label: &str, ms: f64, e: [i32; 4]| {
-        let gbs = mk.read_bytes as f64 / (ms * 1e-3) / 1e9;
+        let gbs = rb as f64 / (ms * 1e-3) / 1e9;
         println!("{label:<52} {ms:8.3} ms {gbs:7.1} GB/s {:5.1}% de 884 {}", gbs / 884.0 * 100.0, if e[0] != 0 { format!("ERR {e:?}") } else { String::new() });
     };
     let (pfr, pfb, xr) = (ev("MK_PFR", 2), ev("MK_PFB", 3 << 20), ev("MK_XR", 1));
@@ -159,6 +171,19 @@ fn main() {
                 ("(2c) + prefetch L2 s+2.. (pfr/pfb do env)", 0, pfr, pfb),
                 ("(2d) idem com ld.global.nc (LDG)", 16, pfr, pfb),
             ] {
+                let ms = best(mode, pfr, pfb, xr, &mut run);
+                rep(label, ms, err(&s));
+            }
+        }
+        "skel" => {
+            for (label, mode) in [("sem barreira, sem x (so streaming)", 64 | 2), ("barreira + x 8 KB, NOLOOK", 4), ("barreira + x 8 KB, lookahead regs", 0), ("barreira + sem x, lookahead", 2)] {
+                let ms = best(mode, 0, 0, xr, &mut run);
+                rep(label, ms, err(&s));
+            }
+            let ms0 = best(1, 0, 0, xr, &mut run); rep("so barreira + x 8 KB (sem pesos)", ms0, err(&s));
+        }
+        "ab" => {
+            for (label, mode) in [("sem barreira, sem x, regs lookahead", 64 | 2), ("sem barreira, sem x, NOLOOK", 64 | 2 | 4), ("barreira, sem x, lookahead", 2), ("barreira, sem x, NOLOOK", 2 | 4)] {
                 let ms = best(mode, pfr, pfb, xr, &mut run);
                 rep(label, ms, err(&s));
             }

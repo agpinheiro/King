@@ -177,7 +177,7 @@ era o PLE no host (16 page faults por token no shard mmapado), resolvido com `Pr
 8k 6,23/14,65, 11k 6,01/17,72, 16k 6,22, 31k 7,3–7,5 (o graph para em 12000 células). Inclinação ~52 µs/1k
 posições contra ~22 do limite de bytes; custo fixo do `s6_run_long` ~+330 µs. ctx 1024 inalterado
 (5042 contra 5041 µs). PPL ctx 4096: 4,4585 f32 e 4,4626 X8R (graph 4,4818). mkdiff 8192: top-1 7784/8192,
-cos médio ≥0,989. Sem referência acima de 12000. Pendente para virar padrão: MTP sobre o King Engine. Detalhes em
+cos médio ≥0,989. Sem referência acima de 12000. Pendente para virar padrão: KV q4_0 e indexer QSA (o MTP não compensa, ver abaixo). Detalhes em
 `docs/banda-possibilidades.md` §12–14 e `tools/probe/results/s6_int.txt`.
 **MTP sobre o King Engine (branch `ke-mtp`, 2026-12-05): parado no portão do verify, não integrado.** Protótipo
 (commits `eba1319` e `58ca92f`, revertidos na ponta da branch; `QR_S6_NC=2/3`): linhas, cabeça e top-k com T colunas

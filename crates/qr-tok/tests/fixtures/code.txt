@@ -1,0 +1,13 @@
+def f(x):
+	if x > 0:
+		return x**2  # square
+    else:
+        return -1
+
+class A:
+    def __init__(self):
+        self.v = [i for i in range(10)]
+
+
+
+fn main() { println!("{}", 1 + 2); }

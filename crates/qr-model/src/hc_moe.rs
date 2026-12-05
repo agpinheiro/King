@@ -15,7 +15,7 @@ pub const MOE_SUM_CLAMP: f32 = 6.103_515_6e-5;
 
 pub struct HcMoe {
     _m: Module,
-    norm: Function, split: Function, pre: Function, post: Function,
+    norm: Function, split: Function, pre: Function, post: Function, post_norm: Function,
     route: Function, swiglu: Function, swiglu_gu: Function, dot: Function, out: Function,
 }
 
@@ -26,7 +26,7 @@ impl HcMoe {
         let m = Module::load(cubin::HC_MOE)?;
         Ok(Self {
             norm: m.function("hc_norm")?, split: m.function("hc_split")?, pre: m.function("hc_pre")?,
-            post: m.function("hc_post")?, route: m.function("moe_route")?, swiglu: m.function("swiglu")?,
+            post: m.function("hc_post")?, post_norm: m.function("hc_post_norm")?, route: m.function("moe_route")?, swiglu: m.function("swiglu")?,
             swiglu_gu: m.function("swiglu_gu")?,
             dot: m.function("dot_f32")?, out: m.function("moe_out")?, _m: m,
         })
@@ -55,6 +55,12 @@ impl HcMoe {
     pub fn hc_post(&self, s: &Stream, y: &DevBuf, r: &DevBuf, inject: &DevBuf, rnew: &DevBuf) -> Result<()> {
         let (mut y, mut r, mut i, mut o) = (y.ptr, r.ptr, inject.ptr, rnew.ptr);
         unsafe { s.launch(self.post, cfg((HC * N_EMBD) as u32 / 256, 256), &mut [arg!(y), arg!(r), arg!(i), arg!(o)]) }
+    }
+
+    /// `hc_post` in-place em `r` e, em seguida, `xn = rms_norm(r) * gamma` (o `hc_norm` do proximo HC_MIX), num so kernel.
+    pub fn hc_post_norm(&self, s: &Stream, y: &DevBuf, r: &DevBuf, inject: &DevBuf, gamma: &DevBuf, xn: &DevBuf) -> Result<()> {
+        let (mut y, mut r, mut i, mut g, mut x, mut eps) = (y.ptr, r.ptr, inject.ptr, gamma.ptr, xn.ptr, RMS_EPS);
+        unsafe { s.launch(self.post_norm, cfg(HC as u32, 256), &mut [arg!(y), arg!(r), arg!(i), arg!(g), arg!(x), arg!(eps)]) }
     }
 
     /// Softmax(256) -> top-8 -> pesos / max(soma, [`MOE_SUM_CLAMP`]). `ids`: 8 i32, `wts`: 8 f32, ambos em ordem de

@@ -112,3 +112,14 @@ extern "C" __global__ void wait_flag(volatile unsigned* f) {
     *f = 0;
     __threadfence_system();
 }
+
+// Puxa `bytes` de `p` para a L2 (1 linha de 128 B por thread e passada), sem esperar os dados: serve para esconder a
+// latencia de DRAM de um GEMV pequeno que vem logo depois (roda num ramo paralelo do graph).
+extern "C" __global__ void l2_prefetch(const char* p, unsigned long long bytes) {
+    for (unsigned long long o = ((unsigned long long)blockIdx.x * blockDim.x + threadIdx.x) * 128; o < bytes; o += (unsigned long long)gridDim.x * blockDim.x * 128)
+        asm volatile("prefetch.global.L2 [%0];" :: "l"(p + o));
+}
+extern "C" __global__ void l2_prefetch_last(const char* p, unsigned long long bytes) {
+    for (unsigned long long o = ((unsigned long long)blockIdx.x * blockDim.x + threadIdx.x) * 128; o < bytes; o += (unsigned long long)gridDim.x * blockDim.x * 128)
+        asm volatile("prefetch.global.L2::evict_last [%0];" :: "l"(p + o));
+}

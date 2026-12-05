@@ -18,9 +18,16 @@ template <> struct C<23> { enum { W = 4, P = 2 }; };
 // U lanes por linha. Cada warp puxa seus tiles com cp.async para o proprio trecho do anel, P na frente da conta:
 // a memoria nunca espera a conta, e os registradores so guardam o tile em uso.
 // Matriz do bloco y = ids ? ids[y] : y, em w + m*mat_bytes. x = x + y*x_stride (0 = compartilhado). y[blockIdx.y*rows + r].
-template <int TY, bool I8, int WO = 0, int PO = 0>
+__device__ __forceinline__ float hsigm(float x) { return 1.0f / (1.0f + expf(-x)); }
+
+// HU (so Q6_K f32, 1 unidade por linha, 8192 linhas = HC_UP): fusao de hc_split, hc_up e hc_pre.
+//   x = li (260 f32 crus do hc_down): usa silu(li[i]/4) para i < 256 e escreve inject = li[256..260]/4;
+//   as linhas estao permutadas (linha e*4+s = linha original s*2048+e), entao os 4 streams de um `e` caem em 4 lanes
+//   vizinhas e a epilogue faz a[e] = 1/4 * sum_s hxn[s,e] * sigmoid(gate) sem escrever o gate.
+template <int TY, bool I8, int WO = 0, int PO = 0, bool HU = false>
 __device__ __forceinline__ void body(const u8* __restrict__ w, const int* __restrict__ ids, const float* __restrict__ x,
-                                     long long x_stride, float* __restrict__ y, int rows, int U, int J, long long mat_bytes) {
+                                     long long x_stride, float* __restrict__ y, int rows, int U, int J, long long mat_bytes,
+                                     const float* __restrict__ hxn = nullptr, float* __restrict__ ha = nullptr, float* __restrict__ hinj = nullptr) {
     typedef F<TY> Fm;
     constexpr int W = WO ? WO : C<TY>::W, P = PO ? PO : C<TY>::P;
     constexpr int TL = Fm::TL, NW = Fm::NCH * 4;
@@ -68,7 +75,12 @@ __device__ __forceinline__ void body(const u8* __restrict__ w, const int* __rest
     for (int sb0 = warp; sb0 < nsb; sb0 += SBU * W) {
         float vv[SBU];
 #pragma unroll
-        for (int j = 0; j < SBU; j++) { int sb = sb0 + j * W; vv[j] = sb < nsb ? xg[sb * 32 + lane] : 0.f; }
+        for (int j = 0; j < SBU; j++) {
+            int sb = sb0 + j * W;
+            float t = sb < nsb ? xg[sb * 32 + lane] : 0.f;
+            if (HU) { t = t * 0.25f; t = t * hsigm(t); }
+            vv[j] = t;
+        }
         if (I8) {
             float am[SBU]; int q[SBU], qs[SBU];
 #pragma unroll
@@ -111,6 +123,7 @@ __device__ __forceinline__ void body(const u8* __restrict__ w, const int* __rest
             }
         }
     }
+    if (HU && blockIdx.x == 0 && threadIdx.x < 4) hinj[threadIdx.x] = xg[256 + threadIdx.x] * 0.25f;
     __syncthreads();
     if (S <= 0) return;
 
@@ -140,7 +153,17 @@ __device__ __forceinline__ void body(const u8* __restrict__ w, const int* __rest
             for (int o = span / 2; o; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
             int job = job0 + s / tpj;
             int row = job * rpj + (U >= 32 ? 0 : lane / U);
-            if (lane % span == 0 && row < rows) y[(long long)blockIdx.y * rows + row] = acc;
+            if (HU) {
+                const int base = lane & ~3;
+                const float xv = row < rows ? hxn[(row & 3) * 2048 + (row >> 2)] : 0.f;
+                float sum = 0.f;
+#pragma unroll
+                for (int q = 0; q < 4; q++) {
+                    const float g = __shfl_sync(0xffffffffu, acc, base + q), xq = __shfl_sync(0xffffffffu, xv, base + q);
+                    sum += xq * hsigm(g);
+                }
+                if ((lane & 3) == 0 && row < rows) ha[row >> 2] = 0.25f * sum;
+            } else if (lane % span == 0 && row < rows) y[(long long)blockIdx.y * rows + row] = acc;
             acc = 0.f;
         }
     }
@@ -162,6 +185,12 @@ GEMV(q4_k, 12, true, 8)
 GEMV(q5_k, 13, true, 8)
 GEMV(q6_k, 14, true, 8)
 GEMV(iq4_xs, 23, true, 8)
+
+extern "C" __global__ void __launch_bounds__(C<14>::W * 32) gemv_fast_q6_k_hcup(
+    const u8* w, const int* ids, const float* x, long long x_stride, float* y, int rows, int U, int J, long long mat_bytes,
+    const float* hxn, float* ha, float* hinj) {
+    body<14, false, 0, 0, true>(w, ids, x, x_stride, y, rows, U, J, mat_bytes, hxn, ha, hinj);
+}
 
 // Variantes (W,P) so para varredura de configuracao (QR_WP=w,p no Rust).
 #define GEMVWP(NAME, TY, I8, SUF, WO, PO)                                                                                    extern "C" __global__ void __launch_bounds__(WO * 32) gemv_fast##SUF##_##NAME##_w##WO##p##PO(                                const u8* w, const int* ids, const float* x, long long x_stride, float* y, int rows, int U, int J, long long mat_bytes) {         body<TY, I8, WO, PO>(w, ids, x, x_stride, y, rows, U, J, mat_bytes);                                                 }

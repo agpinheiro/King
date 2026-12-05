@@ -58,6 +58,28 @@ extern "C" __global__ void hc_post(const float* y, const float* R, const float* 
     Rnew[i] = R[i] + y[e] * (2.0f * sigm(inject[s]));
 }
 
+// hc_post (in-place) seguido do hc_norm do proximo HC_MIX: um bloco por stream, 256 threads, mesma ordem de soma do
+// hc_norm (bit a bit igual aos dois kernels em sequencia).
+extern "C" __global__ void hc_post_norm(const float* y, float* R, const float* inject, const float* g, float* xn, float eps) {
+    __shared__ float sh[32];
+    const int s = blockIdx.x;
+    float* r = R + s * NE;
+    float v[NE / 256];
+    float ss = 0.f;
+    #pragma unroll
+    for (int j = 0; j < NE / 256; j++) {
+        const int i = threadIdx.x + j * 256;
+        v[j] = r[i] + y[i] * (2.0f * sigm(inject[s]));
+        r[i] = v[j];
+    }
+    #pragma unroll
+    for (int j = 0; j < NE / 256; j++) ss += v[j] * v[j];
+    ss = block_sum(ss, sh);
+    const float k = rsqrtf(ss / NE + eps);
+    #pragma unroll
+    for (int j = 0; j < NE / 256; j++) { const int i = threadIdx.x + j * 256; xn[s * NE + i] = v[j] * k * g[s * NE + i]; }
+}
+
 // Roteador: softmax sobre 256 logits, top-8, pesos renormalizados.
 //   wts[k] = p[ids[k]] / max(sum_k p[ids[k]], 6.103515625e-5)   (clamp f16-min do build_moe_ffn; o GGUF nao tem
 //   expert_weights_norm_eps). Saida ordenada por p decrescente; empate -> menor indice de expert (igual topk-moe.cu).

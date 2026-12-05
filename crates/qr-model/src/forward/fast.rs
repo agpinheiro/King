@@ -4,14 +4,15 @@
 //! tem copias HtoD dela e uma copia DtoH do id escolhido, entao o host so escreve a area, lanca o graph e sincroniza.
 use super::*;
 use crate::gemv_fast::{self as ff, Fast};
-use qr_cuda::{Graph, PinnedBuf};
+use qr_cuda::{Event, Graph, PinnedBuf};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::time::Instant;
 
 /// Matriz repacked: `rows x cols` (ou `n` experts de `rows x cols` consecutivos).
 struct FMat { buf: DevBuf, ty: GgmlType, rows: usize, cols: usize }
-struct FHc { norm: DevBuf, down: FMat, up: FMat }
+/// `fused`: `up` e o hc_up Q6_K permutado do kernel `hc_up` (fundido com hc_split e hc_pre).
+struct FHc { norm: DevBuf, down: FMat, up: FMat, fused: bool }
 enum FMixer {
     Gdn { qkvz: FMat, ba: FMat, out: FMat, w: GdnWeights },
     /// `qkv` = attn_q ; attn_k ; attn_v empilhados (mesmo tipo e x): saida `[q|gate 8192][k 512][v 512]`.
@@ -46,6 +47,8 @@ pub(super) struct FastW {
     graphs: RefCell<Option<(Graph, Graph)>>,
     /// O A do proximo token ja foi lancado (o host nao sabia o id ainda); `last_id` = o id que ele usa.
     pending: Cell<bool>, last_id: Cell<u32>, seen: Cell<Option<Instant>>,
+    /// Ramo paralelo que puxa para a L2 os pesos pequenos que vem a seguir (ver `Model::pf`). `pf_mask` = QR_PF.
+    fork: Stream, ev: Event, evj: Event, pf_mask: u32, pf_last: bool, pf_used: Cell<bool>,
 }
 impl FastW {
     pub(super) fn pending(&self) -> bool { self.pending.get() }
@@ -91,11 +94,20 @@ impl<'g> Model<'g> {
     }
 
     fn fhc(&self, il: usize, side: &str) -> Res<FHc> {
-        Ok(FHc {
-            norm: self.f32t(&format!("blk.{il}.hc_{side}_norm.weight"), R_LEN)?,
-            down: self.fmat(&[&format!("blk.{il}.hc_{side}_down_inject.weight")])?,
-            up: self.fmat(&[&format!("blk.{il}.hc_{side}_up.weight")])?,
-        })
+        let (norm, down) = (self.f32t(&format!("blk.{il}.hc_{side}_norm.weight"), R_LEN)?, self.fmat(&[&format!("blk.{il}.hc_{side}_down_inject.weight")])?);
+        let (up, fused) = self.fhc_up(&format!("blk.{il}.hc_{side}_up.weight"))?;
+        Ok(FHc { norm, down, up, fused })
+    }
+
+    /// hc_up: Q6_K 8192x256 -> permuta as linhas (e*4+s <- s*2048+e) para o kernel fundido; senao, `fmat` normal.
+    fn fhc_up(&self, name: &str) -> Res<(FMat, bool)> {
+        let t = self.g.tensor(name).ok_or(format!("{name} ausente"))?;
+        if std::env::var("QR_NOFUSE").is_ok_and(|v| v == "1") || t.info.ty != qr_gguf::GgmlType::Q6K || t.info.shape != [256, 8192] { return Ok((self.fmat(&[name])?, false)); }
+        let rb = GgmlType::Q6K.row_bytes(256);
+        let mut perm = vec![0u8; t.data.len()];
+        for s in 0..4 { for ee in 0..2048 { perm[(ee * 4 + s) * rb..][..rb].copy_from_slice(&t.data[(s * 2048 + ee) * rb..][..rb]); } }
+        let packed = ff::repack(GgmlType::Q6K, &perm, 8192, 256).map_err(|m| format!("{name}: {m}"))?;
+        Ok((FMat { buf: upload(&self.s, &packed).map_err(e)?, ty: GgmlType::Q6K, rows: 8192, cols: 256 }, true))
     }
 
     fn load_flayer(&self, il: usize) -> Res<FLayer> {
@@ -120,7 +132,8 @@ impl<'g> Model<'g> {
 
     pub(super) fn load_fast(&self) -> Res<FastW> {
         let layers = (0..N_LAYER).map(|il| self.load_flayer(il)).collect::<Res<Vec<_>>>()?;
-        let head_hc = FHc { norm: self.f32t("output_hc_norm.weight", R_LEN)?, down: self.fmat(&["output_hc_down.weight"])?, up: self.fmat(&["output_hc_up.weight"])? };
+        let (head_up, head_fused) = self.fhc_up("output_hc_up.weight")?;
+        let head_hc = FHc { norm: self.f32t("output_hc_norm.weight", R_LEN)?, down: self.fmat(&["output_hc_down.weight"])?, up: head_up, fused: head_fused };
         let head_out = self.fmat(&["output.weight"])?;
         if head_out.cols != N_EMBD || head_out.rows != self.b.logits.bytes / 4 { return Err(format!("output.weight {}x{}", head_out.rows, head_out.cols)); }
         let (raw, vocab) = self.te.raw().ok_or("token_embd nao e Q5_K")?;
@@ -132,32 +145,62 @@ impl<'g> Model<'g> {
             tbl: upload(&self.s, raw).map_err(e)?, vocab, pv: DevBuf::new(ARGMAX_G as usize * 4).map_err(e)?,
             pi: DevBuf::new(ARGMAX_G as usize * 4).map_err(e)?, cnt,
             graphs: RefCell::new(None), pending: Cell::new(false), last_id: Cell::new(0), seen: Cell::new(None),
+            fork: Stream::new().map_err(e)?, ev: Event::new().map_err(e)?, evj: Event::new().map_err(e)?,
+            pf_mask: std::env::var("QR_PF").ok().and_then(|v| v.parse().ok()).unwrap_or(0), pf_last: std::env::var("QR_PFLAST").is_ok_and(|v| v == "1"),
+            pf_used: Cell::new(false),
         })
     }
 
     // ------------------------------------------------------------ forward (so enfileira; nada le o dispositivo)
 
+    /// Prefetch de `mats` para a L2 num ramo paralelo, a partir do ponto atual do stream principal (so se o bit `site`
+    /// de QR_PF esta ligado). O ramo e juntado de volta em `pf_join`.
+    fn pf(&self, fw: &FastW, site: u32, mats: &[&FMat]) -> Res<()> {
+        if fw.pf_mask >> site & 1 == 0 { return Ok(()); }
+        self.s.record(&fw.ev).map_err(e)?;
+        fw.fork.wait(&fw.ev).map_err(e)?;
+        for m in mats {
+            let (mut p, mut n) = (m.buf.ptr, m.buf.bytes as u64);
+            let blocks = (n / 128).div_ceil(256).clamp(1, 64) as u32;
+            let f = if fw.pf_last { self.l2pf_last } else { self.l2pf };
+            // SAFETY: l2_prefetch(const char*, unsigned long long).
+            unsafe { fw.fork.launch(f, Launch { grid: (blocks, 1, 1), block: (256, 1, 1), smem: 0 }, &mut [arg!(p), arg!(n)]).map_err(e)?; }
+        }
+        fw.pf_used.set(true);
+        Ok(())
+    }
+
+    fn pf_join(&self, fw: &FastW) -> Res<()> {
+        if fw.pf_used.replace(false) { fw.fork.record(&fw.evj).map_err(e)?; self.s.wait(&fw.evj).map_err(e)?; }
+        Ok(())
+    }
+
     fn fmm(&self, fw: &FastW, m: &FMat, x: u64, y: u64) -> Res<()> {
         fw.fast.gemv(&self.s, m.ty, m.buf.ptr, x, y, m.rows, m.cols).map_err(e)
     }
 
-    fn fhc_mix(&self, fw: &FastW, hc: &FHc, head: bool) -> Res<()> {
+    /// `normed`: o `hc_post` anterior ja deixou `xn = hc_norm(R)` (hc_post_norm).
+    fn fhc_mix(&self, fw: &FastW, hc: &FHc, head: bool, normed: bool, pf_mid: &[&FMat]) -> Res<()> {
         let (s, b) = (&self.s, &self.b);
-        self.hcm.hc_norm(s, &b.r, &hc.norm, &b.xn).map_err(e)?;
+        if !normed { self.hcm.hc_norm(s, &b.r, &hc.norm, &b.xn).map_err(e)?; }
         self.fmm(fw, &hc.down, b.xn.ptr, b.li.ptr)?;
+        if !pf_mid.is_empty() { self.pf(fw, 1, pf_mid)?; }
+        let out = if head { &b.c } else { &b.a };
+        if hc.fused { return fw.fast.hc_up(s, hc.up.buf.ptr, b.li.ptr, b.xn.ptr, out.ptr, b.inj.ptr).map_err(e); }
         self.hcm.hc_split(s, &b.li, &b.lo, &b.inj).map_err(e)?;
         self.fmm(fw, &hc.up, b.lo.ptr, b.gate.ptr)?;
-        self.hcm.hc_pre(s, &b.xn, &b.gate, if head { &b.c } else { &b.a }).map_err(e)
+        self.hcm.hc_pre(s, &b.xn, &b.gate, out).map_err(e)
     }
 
     fn flayer(&self, fw: &FastW, il: usize) -> Res<()> {
         let (s, b, lw) = (&self.s, &self.b, &fw.layers[il]);
-        self.fhc_mix(fw, &lw.hc[0], false)?;
+        self.fhc_mix(fw, &lw.hc[0], false, il != 0 && il != self.ple_il, &[])?;
         match &lw.mixer {
             FMixer::Gdn { qkvz, ba, out, w } => {
                 self.fmm(fw, qkvz, b.a.ptr, b.qkvz.ptr)?;
                 self.fmm(fw, ba, b.a.ptr, b.ba.ptr)?;
                 gdn_decode(&self.gdn_k, s, w, self.gdn[il].as_ref().unwrap(), &b.gscr, &b.qkvz, &b.ba, &b.gy).map_err(e)?;
+                self.pf(fw, 0, &[&lw.hc[1].down, &lw.hc[1].up])?;
                 self.fmm(fw, out, b.gy.ptr, b.y.ptr)?;
             }
             FMixer::Attn { qkv, o, qn, kn } => {
@@ -166,30 +209,40 @@ impl<'g> Model<'g> {
                 let (q, k, v) = (b.qkv.ptr, b.qkv.ptr + 8192 * 4, b.qkv.ptr + 8704 * 4);
                 self.attn.prep_ptrs(s, q, k, v, qn, kn, 0, b.pos.ptr, kv, &b.prep).map_err(e)?;
                 self.attn.decode_ptrs(s, b.prep.q_rope.ptr, q, kv, 1, b.pos.ptr, b.pregate.ptr, b.gated.ptr).map_err(e)?;
+                self.pf(fw, 0, &[&lw.hc[1].down, &lw.hc[1].up])?;
                 self.fmm(fw, o, b.gated.ptr, b.y.ptr)?;
             }
         }
-        self.hcm.hc_post(s, &b.y, &b.r, &b.inj, &b.r).map_err(e)?;
+        self.hcm.hc_post_norm(s, &b.y, &b.r, &b.inj, &lw.hc[1].norm, &b.xn).map_err(e)?;
 
-        self.fhc_mix(fw, &lw.hc[1], false)?;
+        self.fhc_mix(fw, &lw.hc[1], false, true, &[&lw.router])?;
         self.fmm(fw, &lw.router, b.a.ptr, b.logits_r.ptr)?;
         self.hcm.moe_route(s, &b.logits_r, &b.ids, &b.wts).map_err(e)?;
         let (g, d) = (&lw.exp_gu, &lw.exp_down);
+        self.pf(fw, 3, &[&lw.sh_gu, &lw.sh_down])?;
         fw.fast.batch(s, g.ty, g.buf.ptr, b.ids.ptr, N_USED, b.a.ptr, 0, b.gu.ptr, g.rows, g.cols).map_err(e)?;
         self.hcm.swiglu_gu(s, b.gu.ptr, b.sw.ptr, N_FF, N_USED).map_err(e)?;
         fw.fast.batch(s, d.ty, d.buf.ptr, b.ids.ptr, N_USED, b.sw.ptr, N_FF, b.ed.ptr, d.rows, d.cols).map_err(e)?;
+        let nxt = if il + 1 < N_LAYER { &fw.layers[il + 1].hc[0] } else { &fw.head_hc };
+        self.pf(fw, 2, &[&nxt.down, &nxt.up])?;
         self.fmm(fw, &lw.sh_gu, b.a.ptr, b.sgu.ptr)?;
         self.hcm.swiglu_gu(s, b.sgu.ptr, b.ssw.ptr, N_FF, 1).map_err(e)?;
         self.fmm(fw, &lw.sh_down, b.ssw.ptr, b.sh.ptr)?;
         self.hcm.dot(s, &lw.sh_gate_inp, &b.a, &b.sgate, N_EMBD).map_err(e)?;
         self.hcm.moe_out(s, &b.ed, &b.wts, &b.sh, &b.sgate, &b.moe, &b.ffn).map_err(e)?;
-        self.hcm.hc_post(s, &b.ffn, &b.r, &b.inj, &b.r).map_err(e)
+        self.pf_join(fw)?;
+        // o proximo HC_MIX (camada seguinte ou cabeca) so ganha o norm fundido se nada mexe em R no meio (a PLE mexe)
+        let next = if il + 1 < N_LAYER { Some(&fw.layers[il + 1].hc[0].norm) } else { Some(&fw.head_hc.norm) };
+        match next {
+            Some(g) if il + 1 != self.ple_il => self.hcm.hc_post_norm(s, &b.ffn, &b.r, &b.inj, g, &b.xn).map_err(e),
+            _ => self.hcm.hc_post(s, &b.ffn, &b.r, &b.inj, &b.r).map_err(e),
+        }
     }
 
     /// HC final -> output.weight -> argmax (multi-bloco; tambem soma 1 em `pos`) -> id na area pinned.
     fn fhead(&self, fw: &FastW) -> Res<()> {
         let (s, b) = (&self.s, &self.b);
-        self.fhc_mix(fw, &fw.head_hc, true)?;
+        self.fhc_mix(fw, &fw.head_hc, true, self.ple_il != N_LAYER, &[])?;
         self.fmm(fw, &fw.head_out, b.c.ptr, b.logits.ptr)?;
         let (mut x, mut n, mut pv, mut pi, mut cnt, mut o, mut pp) = (b.logits.ptr, (b.logits.bytes / 4) as i32, fw.pv.ptr, fw.pi.ptr, fw.cnt.ptr, b.tok.ptr, b.pos.ptr);
         // SAFETY: argmax_mb(const float*, int, float*, int*, unsigned*, int*, unsigned*).

@@ -40,6 +40,7 @@ unsafe extern "system" {
     fn cuEventCreate(e: *mut Ptr, flags: c_uint) -> Res;
     fn cuEventDestroy_v2(e: Ptr) -> Res;
     fn cuEventRecord(e: Ptr, s: Ptr) -> Res;
+    fn cuStreamWaitEvent(s: Ptr, e: Ptr, flags: c_uint) -> Res;
     fn cuEventSynchronize(e: Ptr) -> Res;
     fn cuEventElapsedTime(ms: *mut f32, a: Ptr, b: Ptr) -> Res;
     fn cuGetErrorString(e: Res, s: *mut *const c_char) -> Res;
@@ -172,6 +173,8 @@ impl Stream {
         let (g, b) = (cfg.grid, cfg.block);
         unsafe { ck(cuLaunchCooperativeKernel(f.0, g.0, g.1, g.2, b.0, b.1, b.2, cfg.smem, self.0, args.as_mut_ptr())) }
     }
+    /// Trabalho enfileirado depois daqui so comeca depois do ultimo `record(e)` (em captura: vira uma aresta do graph).
+    pub fn wait(&self, e: &Event) -> Result<()> { unsafe { ck(cuStreamWaitEvent(self.0, e.0, 0)) } }
     pub fn record(&self, e: &Event) -> Result<()> { unsafe { ck(cuEventRecord(e.0, self.0)) } }
     pub fn copy_htod<T: Copy>(&self, dst: &DevBuf, src: &[T]) -> Result<()> {
         let n = std::mem::size_of_val(src);

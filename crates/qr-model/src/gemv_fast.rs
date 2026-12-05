@@ -95,6 +95,9 @@ pub fn repack_many(ty: GgmlType, src: &[u8], n: usize, rows: usize, cols: usize)
 /// Blocos que um lancamento deve ter, no minimo, antes de J voltar a 16 (2 por SM da 3090).
 const TARGET_BLOCKS: usize = 164;
 
+/// Limite de smem dinamica por bloco: ~96 KiB (precisa do atributo; 1 bloco por SM), ou 48 KiB com QR_BIGSMEM=0.
+fn smem_limit() -> usize { if std::env::var("QR_BIGSMEM").is_ok_and(|v| v == "0") { 48 * 1024 } else { 96 * 1024 } }
+
 /// (warps por bloco, tiles em voo por warp) - espelha `C<TY>` em gemv_fast.cu.
 fn cfg(ty: GgmlType) -> (usize, usize) {
     match ty {
@@ -127,7 +130,7 @@ impl Fast {
     fn use_int8(&self, ty: GgmlType, rows: usize, cols: usize) -> bool {
         if ty == GgmlType::F32 { return false; }
         if !self.auto { return self.int8; }
-        let f32_ok = self.smem_of(ty, rows, cols, false) <= 48 * 1024;
+        let f32_ok = self.smem_of(ty, rows, cols, false) <= smem_limit();
         !(matches!(ty, GgmlType::Q8_0 | GgmlType::Q6K) && f32_ok)
     }
 
@@ -158,6 +161,20 @@ impl Fast {
         self.batch(s, ty, w, 0, 1, x, 0, y, rows, cols)
     }
 
+    /// HC_UP fundido (hc_split + hc_up + hc_pre): `w` = Q6_K 8192x256 com as linhas permutadas (linha e*4+s = s*2048+e),
+    /// `li` = 260 f32 crus do hc_down, `xn` = [4][2048]; escreve `a[2048]` e `inject[4]`.
+    pub fn hc_up(&self, s: &Stream, w: u64, li: u64, xn: u64, a: u64, inject: u64) -> qr_cuda::Result<()> {
+        let (ty, rows, cols) = (GgmlType::Q6K, 8192usize, 256usize);
+        let target = std::env::var("QR_TB").ok().and_then(|v| v.parse().ok()).unwrap_or(TARGET_BLOCKS);
+        let jpw = std::env::var("QR_J").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| (rows / 32).div_ceil(4 * target).clamp(1, 16));
+        let smem = self.smem_of(ty, rows, cols, false);
+        let (mut wp, mut ids, mut x, mut xs, mut y, mut rows_, mut u_, mut j_, mut mb) = (w, 0u64, li, 0i64, 0u64, rows as i32, 1i32, jpw as i32, packed_len(ty, rows, cols) as i64);
+        let (mut xn, mut a, mut inj) = (xn, a, inject);
+        let cfg = Launch { grid: ((rows / 32).div_ceil(4 * jpw) as u32, 1, 1), block: (128, 1, 1), smem: smem as u32 };
+        // SAFETY: assinatura de gemv_fast_q6_k_hcup em gemv_fast.cu.
+        unsafe { s.launch(self.m.function("gemv_fast_q6_k_hcup")?, cfg, &mut [arg!(wp), arg!(ids), arg!(x), arg!(xs), arg!(y), arg!(rows_), arg!(u_), arg!(j_), arg!(mb), arg!(xn), arg!(a), arg!(inj)]) }
+    }
+
     /// `nmat` matrizes `rows x cols` num so lancamento. A matriz j e `ids[j]` (ou j se `ids == 0`), contada em
     /// matrizes repacked consecutivas a partir de `w`. `x_stride` = elementos entre os x de cada matriz (0 = o mesmo).
     /// Saida `y[j*rows + r]`.
@@ -181,13 +198,15 @@ impl Fast {
         let xwords = if int8 { ((u * (uel + 16)).div_ceil(4) + u * (2 * (uel / 32).max(1) + 1)).div_ceil(4) * 4 }
                      else { (u * (uel + if ty == GgmlType::F32 { 0 } else { 4 }) + cols / 32).div_ceil(4) * 4 };
         let smem = xwords * 4 + nw * p * 32 * ub;
-        if smem > 48 * 1024 { return Err(bad(format!("gemv_fast {ty:?}: smem {smem} B passa de 48 KiB"))); }
+        if smem > smem_limit() { return Err(bad(format!("gemv_fast {ty:?}: smem {smem} B passa de {} B", smem_limit()))); }
+        let func = self.func(ty, int8)?;
+        if smem > 48 * 1024 { func.set_max_dynamic_smem(smem as u32)?; }
         let (mut wp, mut ids, mut x, mut y) = (w, ids, x, y);
         let mut j_ = jpw as i32;
         let (mut xs, mut rows_, mut u_, mut mb) = (x_stride as i64, rows as i32, u as i32, packed_len(ty, rows, cols) as i64);
         let cfg = Launch { grid: (jobs.div_ceil(nw * jpw) as u32, nmat as u32, 1), block: (nw as u32 * 32, 1, 1), smem: smem as u32 };
         // SAFETY: assinatura de gemv_fast_* em gemv_fast.cu: (w, ids, x, x_stride, y, rows, U, J, mat_bytes).
-        unsafe { s.launch(self.func(ty, int8)?, cfg, &mut [arg!(wp), arg!(ids), arg!(x), arg!(xs), arg!(y), arg!(rows_), arg!(u_), arg!(j_), arg!(mb)]) }
+        unsafe { s.launch(func, cfg, &mut [arg!(wp), arg!(ids), arg!(x), arg!(xs), arg!(y), arg!(rows_), arg!(u_), arg!(j_), arg!(mb)]) }
     }
 }
 

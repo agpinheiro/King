@@ -54,7 +54,7 @@ impl<'g> Model<'g> {
         let sp = Spec {
             r: f32buf(m * R_LEN)?, xn: f32buf(m * R_LEN)?, li: f32buf(m * 260)?, lo: f32buf(m * 256)?, gate: f32buf(m * R_LEN)?, inj: f32buf(m * 4)?, a: f32buf(m * N_EMBD)?, y: f32buf(m * N_EMBD)?,
             qkvz: f32buf(m * 12288)?, ba: f32buf(m * 64)?, gy: f32buf(m * 4096)?, qkv: f32buf(m * 9216)?, pregate: f32buf(m * 4096)?, gated: f32buf(m * 4096)?,
-            logits_r: f32buf(m * N_EXPERT)?, ids: f32buf(m * N_USED)?, wts: f32buf(m * N_USED)?, gu: f32buf(m * N_USED * 2 * N_FF)?,
+            logits_r: f32buf(m * N_ROUTER)?, ids: f32buf(m * N_USED)?, wts: f32buf(m * N_USED)?, gu: f32buf(m * N_USED * 2 * N_FF)?,
             sw: f32buf(m * N_USED * N_FF)?, ed: f32buf(m * N_USED * N_EMBD)?, sgu: f32buf(m * 2 * N_FF)?, ssw: f32buf(m * N_FF)?, sh: f32buf(m * N_EMBD)?,
             sgate: f32buf(m)?, moe: f32buf(m * N_EMBD)?, ffn: f32buf(m * N_EMBD)?, c: f32buf(m * N_EMBD)?, logits: f32buf(m * 248320)?,
             toks: f32buf(m)?, pos: f32buf(m)?, out: f32buf(m)?, hnv: f32buf(m * R_LEN)?,
@@ -125,11 +125,11 @@ impl<'g> Model<'g> {
         self.gt(fw, &lw.sh_gu, sp.a.ptr, N_EMBD, sp.sgu.ptr, t)?;
         let m = &lw.sh_down;
         fw.fast.gemv_t_sw(s, m.ty, m.buf.ptr, sp.sgu.ptr, 2 * N_FF, sp.sh.ptr, m.rows, m.cols, t, true).map_err(e)?;
-        self.hcm.dot_t(s, &lw.sh_gate_inp, sp.a.ptr, sp.sgate.ptr, N_EMBD, t).map_err(e)?;
         let next = if il + 1 < N_LAYER { &fw.layers[il + 1].hc[0].norm } else { &fw.head_hc.norm };
-        if il + 1 != self.ple_il { self.hcm.moe_post_norm_t(s, sp.ed.ptr, sp.wts.ptr, sp.sh.ptr, sp.sgate.ptr, 1, sp.r.ptr, sp.inj.ptr, next.ptr, sp.xn.ptr, t).map_err(e)?; }
+        let sgate = sp.logits_r.ptr + (N_EXPERT * 4) as u64;
+        if il + 1 != self.ple_il { self.hcm.moe_post_norm_t(s, sp.ed.ptr, sp.wts.ptr, sp.sh.ptr, sgate, N_ROUTER, sp.r.ptr, sp.inj.ptr, next.ptr, sp.xn.ptr, t).map_err(e)?; }
         else {
-            self.hcm.moe_out_t(s, sp.ed.ptr, sp.wts.ptr, sp.sh.ptr, sp.sgate.ptr, sp.moe.ptr, sp.ffn.ptr, t).map_err(e)?;
+            self.hcm.moe_out_t(s, sp.ed.ptr, sp.wts.ptr, sp.sh.ptr, sgate, N_ROUTER, sp.moe.ptr, sp.ffn.ptr, t).map_err(e)?;
             self.hcm.hc_post_t(s, sp.ffn.ptr, sp.r.ptr, sp.inj.ptr, sp.r.ptr, t).map_err(e)?;
         }
         Ok(())

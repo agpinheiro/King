@@ -22,7 +22,8 @@ enum FMixer {
     Attn { qkv: FMat, o: FMat, qn: DevBuf, kn: DevBuf },
 }
 struct FLayer {
-    hc: [FHc; 2], mixer: FMixer, router: FMat, sh_gu: FMat, sh_down: FMat, sh_gate_inp: DevBuf,
+    hc: [FHc; 2], mixer: FMixer, /// router (256 linhas) + gate do shared expert (linha 256): `logits_r[256]` e o logit do gate.
+    router: FMat, sh_gu: FMat, sh_down: FMat,
     /// gate;up por expert (1024 linhas, saida `[gate 512 | up 512]`) e down.
     exp_gu: FMat, exp_down: FMat,
 }
@@ -82,6 +83,19 @@ impl<'g> Model<'g> {
         Ok(FMat { buf: upload(&self.s, &packed).map_err(e)?, ty, rows, cols })
     }
 
+    /// ffn_gate_inp (F32 256x2048) com o ffn_gate_inp_shexp (F32 2048) como linha 256: um GEMV so para os dois.
+    fn frouter(&self, il: usize) -> Res<FMat> {
+        let t = |n: &str, len: usize| {
+            let n = format!("blk.{il}.{n}.weight");
+            let t = self.g.tensor(&n).ok_or(format!("{n} ausente"))?;
+            if t.info.ty != qr_gguf::GgmlType::F32 || t.data.len() != len * 4 { return Err(format!("{n}: esperado F32 x {len}")); }
+            Ok(t.data)
+        };
+        let src = [t("ffn_gate_inp", N_EXPERT * N_EMBD)?, t("ffn_gate_inp_shexp", N_EMBD)?].concat();
+        let packed = ff::repack(GgmlType::F32, &src, N_ROUTER, N_EMBD)?;
+        Ok(FMat { buf: upload(&self.s, &packed).map_err(e)?, ty: GgmlType::F32, rows: N_ROUTER, cols: N_EMBD })
+    }
+
     /// gate;up (por expert, empilhados) e down de todos os experts de uma camada.
     fn fexperts(&self, il: usize) -> Res<(FMat, FMat)> {
         let t = |n: &str| { let n = format!("blk.{il}.{n}.weight"); self.g.tensor(&n).ok_or(format!("{n} ausente")) };
@@ -127,9 +141,9 @@ impl<'g> Model<'g> {
         };
         let (exp_gu, exp_down) = self.fexperts(il)?;
         Ok(FLayer {
-            hc: [self.fhc(il, "attn")?, self.fhc(il, "ffn")?], mixer, router: self.fmat(&[&n("ffn_gate_inp")])?,
+            hc: [self.fhc(il, "attn")?, self.fhc(il, "ffn")?], mixer, router: self.frouter(il)?,
             sh_gu: self.fmat(&[&n("ffn_gate_shexp"), &n("ffn_up_shexp")])?, sh_down: self.fmat(&[&n("ffn_down_shexp")])?,
-            sh_gate_inp: self.f32t(&n("ffn_gate_inp_shexp"), N_EMBD)?, exp_gu, exp_down,
+            exp_gu, exp_down,
         })
     }
 
@@ -230,13 +244,13 @@ impl<'g> Model<'g> {
         self.pf(fw, 2, &[&nxt.down, &nxt.up])?;
         self.fmm(fw, &lw.sh_gu, b.a.ptr, b.sgu.ptr)?;
         fw.fast.batch_y_sw(s, lw.sh_down.ty, lw.sh_down.buf.ptr, 0, 1, b.sgu.ptr, 0, 1, b.sh.ptr, lw.sh_down.rows, lw.sh_down.cols, true).map_err(e)?;
-        self.hcm.dot(s, &lw.sh_gate_inp, &b.a, &b.sgate, N_EMBD).map_err(e)?;
         self.pf_join(fw)?;
         // o proximo HC_MIX (camada seguinte ou cabeca) so ganha o norm fundido se nada mexe em R no meio (a PLE mexe)
         let next = if il + 1 < N_LAYER { &fw.layers[il + 1].hc[0].norm } else { &fw.head_hc.norm };
-        if il + 1 != self.ple_il { self.hcm.moe_post_norm(s, &b.ed, &b.wts, &b.sh, b.sgate.ptr, &b.r, &b.inj, next, &b.xn).map_err(e) }
+        let sgate = b.logits_r.ptr + (N_EXPERT * 4) as u64;
+        if il + 1 != self.ple_il { self.hcm.moe_post_norm(s, &b.ed, &b.wts, &b.sh, sgate, &b.r, &b.inj, next, &b.xn).map_err(e) }
         else {
-            self.hcm.moe_out(s, &b.ed, &b.wts, &b.sh, &b.sgate, &b.moe, &b.ffn).map_err(e)?;
+            self.hcm.moe_out_p(s, &b.ed, &b.wts, &b.sh, sgate, &b.moe, &b.ffn).map_err(e)?;
             self.hcm.hc_post(s, &b.ffn, &b.r, &b.inj, &b.r).map_err(e)
         }
     }

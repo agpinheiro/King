@@ -7,6 +7,8 @@ pub const N_EMBD: usize = 2048;
 pub const HC: usize = 4;
 pub const N_EXPERT: usize = 256;
 pub const N_USED: usize = 8;
+/// Linhas do GEMV do roteador fast: 256 logits + o logit do gate do shared expert (linha 256).
+pub const N_ROUTER: usize = N_EXPERT + 1;
 /// epsilon do RMSNorm (`attention.layer_norm_rms_epsilon`).
 pub const RMS_EPS: f32 = 1e-6;
 /// Piso da soma dos 8 pesos do router (`ggml_clamp(sum, 6.103515625e-5, inf)` em build_moe_ffn; = menor normal f16).
@@ -110,6 +112,12 @@ impl HcMoe {
         }
     }
 
+    /// `moe_out` com `sgate` como ponteiro (o logit mora no fim de `logits_r`).
+    pub fn moe_out_p(&self, s: &Stream, down: &DevBuf, wts: &DevBuf, shexp: &DevBuf, sgate: u64, moe: &DevBuf, ffn: &DevBuf) -> Result<()> {
+        let (mut d, mut w, mut sh, mut sg, mut m, mut f) = (down.ptr, wts.ptr, shexp.ptr, sgate, moe.ptr, ffn.ptr);
+        unsafe { s.launch(self.out, cfg(N_EMBD as u32 / 256, 256), &mut [arg!(d), arg!(w), arg!(sh), arg!(sg), arg!(m), arg!(f)]) }
+    }
+
     // ---- versoes em lote (F6b): uma coluna por gridDim.y, strides em elementos f32; a conta e a da versao de uma coluna.
     fn cfg_t(gx: u32, t: usize, block: u32) -> Launch { Launch { grid: (gx, t as u32, 1), block: (block, 1, 1), smem: 0 } }
 
@@ -143,16 +151,16 @@ impl HcMoe {
         unsafe { s.launch(self.moe_pn_t, Self::cfg_t(HC as u32, t, 256), &mut [arg!(d), arg!(w), arg!(sh), arg!(sg), arg!(r), arg!(i), arg!(g), arg!(x), arg!(eps), arg!(ssg), arg!(sr), arg!(si), arg!(sx)]) }
     }
     pub fn moe_route_t(&self, s: &Stream, logits: u64, ids: u64, wts: u64, t: usize) -> Result<()> {
-        let (mut l, mut i, mut w, mut sl, mut si, mut sw) = (logits, ids, wts, N_EXPERT as i32, N_USED as i32, N_USED as i32);
+        let (mut l, mut i, mut w, mut sl, mut si, mut sw) = (logits, ids, wts, N_ROUTER as i32, N_USED as i32, N_USED as i32);
         unsafe { s.launch(self.route_t, Self::cfg_t(1, t, N_EXPERT as u32), &mut [arg!(l), arg!(i), arg!(w), arg!(sl), arg!(si), arg!(sw)]) }
     }
     pub fn dot_t(&self, s: &Stream, w: &DevBuf, x: u64, out: u64, n: usize, t: usize) -> Result<()> {
         let (mut w, mut x, mut o, mut n_, mut sx) = (w.ptr, x, out, n as u32, n as i32);
         unsafe { s.launch(self.dot_t, Self::cfg_t(1, t, 256), &mut [arg!(w), arg!(x), arg!(o), arg!(n_), arg!(sx)]) }
     }
-    pub fn moe_out_t(&self, s: &Stream, down: u64, wts: u64, shexp: u64, sgate: u64, moe: u64, ffn: u64, t: usize) -> Result<()> {
-        let (mut d, mut w, mut sh, mut sg, mut m, mut f) = (down, wts, shexp, sgate, moe, ffn);
-        unsafe { s.launch(self.out_t, Self::cfg_t(N_EMBD as u32 / 256, t, 256), &mut [arg!(d), arg!(w), arg!(sh), arg!(sg), arg!(m), arg!(f)]) }
+    pub fn moe_out_t(&self, s: &Stream, down: u64, wts: u64, shexp: u64, sgate: u64, ssg: usize, moe: u64, ffn: u64, t: usize) -> Result<()> {
+        let (mut d, mut w, mut sh, mut sg, mut m, mut f, mut ssg) = (down, wts, shexp, sgate, moe, ffn, ssg as i32);
+        unsafe { s.launch(self.out_t, Self::cfg_t(N_EMBD as u32 / 256, t, 256), &mut [arg!(d), arg!(w), arg!(sh), arg!(sg), arg!(m), arg!(f), arg!(ssg)]) }
     }
 }
 

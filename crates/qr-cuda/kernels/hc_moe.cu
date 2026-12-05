@@ -205,5 +205,5 @@ extern "C" __global__ void moe_route_t(const float* logits, int* ids, float* wts
     const size_t b = blockIdx.y; moe_route_b(logits + b * sl, ids + b * si, wts + b * sw); }
 extern "C" __global__ void dot_f32_t(const float* w, const float* x, float* out, unsigned n, int sx) {
     const size_t b = blockIdx.y; dot_f32_b(w, x + b * sx, out + b, n); }
-extern "C" __global__ void moe_out_t(const float* down, const float* wts, const float* shexp, const float* sgate, float* moe, float* ffn) {
-    const size_t b = blockIdx.y; moe_out_b(down + b * N_USED * NE, wts + b * N_USED, shexp + b * NE, sgate + b, moe + b * NE, ffn + b * NE); }
+extern "C" __global__ void moe_out_t(const float* down, const float* wts, const float* shexp, const float* sgate, float* moe, float* ffn, int ssg) {
+    const size_t b = blockIdx.y; moe_out_b(down + b * N_USED * NE, wts + b * N_USED, shexp + b * NE, sgate + b * ssg, moe + b * NE, ffn + b * NE); }

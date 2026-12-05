@@ -155,6 +155,11 @@ hc_post+hc_norm fundidos, staging f32 vetorizado, J=4 nos experts → **149 t/s,
 413 GB/s = 46,7% de 884** (bench 300 tokens, quente). PPL texto novo 5,341. Prefetch L2 por ramo
 concorrente do graph (`QR_PF`): sem ganho. Pendentes: fusões do GDN e da cadeia
 router→top-k→experts; GEMVs pequenos levam 6–9 µs contra ~3 µs de piso.
+F4a-4 2026-12-05 (fusoes do graph, medidas por span nsys): swiglu na carga do x dos downs -90 us/token;
+moe_out+hc_post_norm ~0; gate do shexp como linha 257 do router f32 -55 us/token (muda a ordem de
+soma: PPL 5,3253 vs 5,341, dentro de ±0,13); GDN conv+delta+norm num kernel so: 306 us contra 253
+dos tres, REJEITADO (patch em logs/f4-rejected.patch). Total ~-150 us: **151 t/s, 6,61 ms/token,
+419 GB/s = 47,4%**. A meta de 80% nao vem de fusao de kernels pequenos.
 F4b megakernel (rodadas 1–3, logs em `logs/mk/`): correto, mas 15,1 → 17,7 → **17,2 ms/token**.
 A linha do tempo por SM mostrou que o prefetch funciona (pesos pedidos ~70 µs antes do uso); o
 custo é o x montado pelo último a chegar (~8 ms/token), o desequilíbrio entre SMs (~5,7 ms) e a

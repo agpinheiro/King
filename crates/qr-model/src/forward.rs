@@ -7,7 +7,7 @@
 use crate::attn::{Attn, KvCache, KvType, PrepOut, HEAD_DIM, N_KV};
 use crate::gdn::{gdn_decode, GdnKernels, GdnScratch, GdnState, GdnWeights, CONV_STATE_LEN, S_LEN};
 use crate::gemv::{ty_from_gguf, Gemv, GgmlType};
-use crate::hc_moe::{HcMoe, HC, N_EMBD, N_EXPERT, N_USED};
+use crate::hc_moe::{HcMoe, HC, N_EMBD, N_EXPERT, N_ROUTER, N_USED};
 use crate::ple::{PleGpu, PleHash, PleTable, TokenEmbd};
 use crate::upload;
 use qr_cuda::{arg, cubin, DevBuf, Device, Function, Launch, Module, Stream};
@@ -73,7 +73,7 @@ impl Bufs {
             gscr: GdnScratch::new().map_err(e)?,
             qfull: f32buf(8192)?, kk: f32buf(512)?, vv: f32buf(512)?, prep: PrepOut::new().map_err(e)?,
             pregate: f32buf(4096)?, gated: f32buf(4096)?,
-            logits_r: f32buf(N_EXPERT)?, ids: f32buf(N_USED)?, wts: f32buf(N_USED)?,
+            logits_r: f32buf(N_ROUTER)?, ids: f32buf(N_USED)?, wts: f32buf(N_USED)?,
             eg: f32buf(N_USED * N_FF)?, eu: f32buf(N_USED * N_FF)?, sw: f32buf(N_USED * N_FF)?, ed: f32buf(N_USED * N_EMBD)?,
             sg: f32buf(N_FF)?, su: f32buf(N_FF)?, ssw: f32buf(N_FF)?, sh: f32buf(N_EMBD)?, sgate: f32buf(1)?,
             moe: f32buf(N_EMBD)?, ffn: f32buf(N_EMBD)?, c: f32buf(N_EMBD)?, logits: f32buf(248320)?, tok: f32buf(1)?,

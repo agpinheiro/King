@@ -171,6 +171,20 @@ int8 linhas 5,3456 (graph 5,3253 ±0,13); top-1 290–291/300; testes passam. Um
 a carga de CPU no host (com o rust-analyzer reindexando, o graph caiu para 12 ms e o King Engine ficou em
 5,03). Pendentes para virar padrão: MTP sobre o King Engine e contexto > 2048 (indexer QSA). Detalhes em
 `docs/banda-possibilidades.md` §12–14 e `tools/probe/results/s6_int.txt`.
+**MTP sobre o King Engine (branch `ke-mtp`, 2026-12-05): parado no portão do verify, não integrado.** Protótipo
+(commits `eba1319` e `58ca92f`, revertidos na ponta da branch; `QR_S6_NC=2/3`): linhas, cabeça e top-k com T colunas
+sobre o mesmo x e experts distintos por coluna; HC, colunas Q8_0, GDN, atenção e PLE ainda com uma coluna, ou seja,
+um **piso**. Mesma sessão, bench 300, ctx 1024: King Engine puro (X8R) 5,07 ms (194 t/s); protótipo T=1 5,31; **T=2
+7,05 ms, T=3 8,44 ms** (portão: T=2 < ~7); verify do graph 6,39 / 8,74 / 11,91 ms (T=1/2/3). Perfil (`QR_S6_PROF`,
+µs/token, T=1 → T=2 → T=3): experts gate/up 724 → 1523 → 2435 e down 364 → 712 → 1037 (exatamente T×: bytes e
+conta de 8T experts distintos); linhas q/k 440 → 657 → 737; v/z 720 → 745 → 809; router 78 → 113 → 142; cabeça
+522 → 519 → 539. As linhas densas quase não pagam pelas colunas extras; os experts pagam tudo. Emitir as cargas de
+gate e up juntas (`QR_S6_GU2`) não muda nada: é a conta por warp do IQ4_XS, não a latência de carga. Com o que falta
+(janelas do HC ~0,9 ms e colunas/GDN/atenção ~0,7 ms em T=1, retratos do estado GDN) a estimativa é T=2 ≈ 7,6–8,2
+ms. Com o rascunho de 1,4 ms e 1,59–1,83 tokens por passo (F6), o passo custa 4,6–5,3 ms por token no piso e
+~4,9–6,0 ms na estimativa, contra 5,07 do King Engine puro: ganha no máximo ~3% em texto fácil e perde em
+prosa difícil. O King Engine puro (194 t/s) já supera o graph+MTP n=1 (138–163 t/s) nos três prompts do F6. Só volta com
+um jeito de não pagar 8T experts (p. ex. experts comuns entre os tokens do lote, que são poucos).
 S4 no modelo real (2026-12-05, `QR_MK=1`, opt-in): correto (PPL 5,3359), mas **7,04 ms contra 6,55 do
 graph** na mesma sessão; 54% do token é sincronia e cola. Graph segue padrão. Detalhes em
 `docs/banda-possibilidades.md` §9–11.

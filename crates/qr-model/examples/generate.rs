@@ -120,14 +120,34 @@ fn main() -> Result<(), String> {
         // inicial), com o cosseno de R depois de cada camada e o argmax de cada posicao.
         let text = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
         let p: Vec<u32> = tok.encode(&text, true).into_iter().take(n).collect();
-        let (mut rs, mut out_ref) = (Vec::new(), Vec::new());
-        m.set_mk(false);
-        for &t in &p {
-            let mut per = Vec::new();
-            out_ref.push(m.decode_hook(t, &mut |_, s, r| { per.push(qr_model::download(s, r, 8192).map_err(|e| e.to_string())?); Ok(()) })?);
-            rs.push(per);
+        // QR_RDUMP=arq: so grava a referencia (R por camada + argmax) do caminho atual, p. ex. QR_SLOW=1, e sai.
+        // QR_RREF=arq: usa essa referencia no lugar do graph (o modelo lento nao cabe na VRAM junto com o rapido).
+        let (mut rs, mut out_ref): (Vec<Vec<Vec<f32>>>, Vec<u32>) = (Vec::new(), Vec::new());
+        if let Ok(rf) = std::env::var("QR_RREF") {
+            let b = std::fs::read(&rf).map_err(|e| format!("{rf}: {e}"))?;
+            let rec = 4 + 40 * 8192 * 4;
+            if b.len() != p.len() * rec { return Err(format!("{rf}: {} bytes, esperado {} tokens x {rec}", b.len(), p.len())); }
+            for c in b.chunks_exact(rec) {
+                out_ref.push(u32::from_le_bytes(c[..4].try_into().unwrap()));
+                rs.push(c[4..].chunks_exact(8192 * 4).map(|l| l.chunks_exact(4).map(|x| f32::from_le_bytes(x.try_into().unwrap())).collect()).collect());
+            }
+        } else {
+            let dump = std::env::var("QR_RDUMP").ok();
+            if dump.is_none() { m.set_mk(false); }
+            for &t in &p {
+                let mut per = Vec::new();
+                out_ref.push(m.decode_hook(t, &mut |_, s, r| { per.push(qr_model::download(s, r, 8192).map_err(|e| e.to_string())?); Ok(()) })?);
+                rs.push(per);
+            }
+            if let Some(d) = dump {
+                let mut b = Vec::new();
+                for (o, per) in out_ref.iter().zip(&rs) { b.extend(o.to_le_bytes()); for l in per { for x in l { b.extend(x.to_le_bytes()); } } }
+                std::fs::write(&d, b).map_err(|e| format!("{d}: {e}"))?;
+                println!("referencia de {} tokens gravada em {d}", p.len());
+                return Ok(());
+            }
+            m.reset()?;
         }
-        m.reset()?;
         m.set_mk(true);
         let (mut agree, mut worst) = (0usize, vec![(1f64, 0usize); 40]);
         for (i, &t) in p.iter().enumerate() {
@@ -142,7 +162,7 @@ fn main() -> Result<(), String> {
             if o == out_ref[i] { agree += 1; }
             for (il, c) in cs.iter().enumerate() { if !(*c >= worst[il].0) { worst[il] = (*c, i); } }
             if i < 4 || o != out_ref[i] {
-                println!("pos {i}: argmax S4 {o} graph {}  cos por camada: {}", out_ref[i], cs.iter().map(|c| format!("{c:.5}")).collect::<Vec<_>>().join(" "));
+                println!("pos {i}: argmax mk {o} ref {}  cos por camada: {}", out_ref[i], cs.iter().map(|c| format!("{c:.5}")).collect::<Vec<_>>().join(" "));
             }
         }
         println!("argmax igual em {agree}/{} posicoes", p.len());
@@ -382,7 +402,7 @@ fn main() -> Result<(), String> {
         let us = |a: f64, b: f64| (a - b) / nb as f64 * 1e6;
         per.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let mean = wall / nb as f64 * 1e6;
-        println!("caminho: {}  tokens {nb}  prompt {}", if m.is_mk() { "S4 (QR_MK=1: motor desacoplado, atencao densa)" } else if m.is_fast() { "rapido (gemv_fast, graph sem QR_NO_GRAPH=1)" } else { "F2 (QR_SLOW=1)" }, p.len());
+        println!("caminho: {}  tokens {nb}  prompt {}", if m.mk_level() == 2 { "S6 (QR_MK=2: intermediario local, um lancamento por token, atencao densa)" } else if m.is_mk() { "S4 (QR_MK=1: motor desacoplado, atencao densa)" } else if m.is_fast() { "rapido (gemv_fast, graph sem QR_NO_GRAPH=1)" } else { "F2 (QR_SLOW=1)" }, p.len());
         println!("{:.1} t/s  | {mean:.0} us/token (mediana {:.0}, p95 {:.0}, min {:.0})", nb as f64 / wall, per[nb / 2], per[nb * 95 / 100], per[0]);
         println!("host por token: prep (PLE hash+gather+area) {:.1} us, lancamento {:.1} us, espera do id {:.1} us", us(tm.prep, tm0.prep), us(tm.launch, tm0.launch), us(tm.wait, tm0.wait));
         if tm.crit_n > tm0.crit_n { println!("caminho critico do host (id visto -> B lancado): {:.1} us/token em {} tokens", (tm.crit - tm0.crit) / (tm.crit_n - tm0.crit_n) as f64 * 1e6, tm.crit_n - tm0.crit_n); }

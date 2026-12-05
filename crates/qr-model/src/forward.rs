@@ -406,6 +406,8 @@ impl<'g> Model<'g> {
     pub fn is_fast(&self) -> bool { self.fast.is_some() }
     /// O decode vai pelo motor S4 (`QR_MK=1`)?
     pub fn is_mk(&self) -> bool { self.fast.as_ref().is_some_and(|f| f.is_mk()) }
+    /// 0 = graph, 1 = S4 (`QR_MK=1`), 2 = S6 (`QR_MK=2`).
+    pub fn mk_level(&self) -> u8 { self.fast.as_ref().map_or(0, |f| f.mk_level()) }
     /// Liga/desliga o caminho S4 (os dois caminhos dividem pesos e estado); so entre tokens, sem graph pendente.
     pub fn set_mk(&mut self, on: bool) { if let Some(f) = self.fast.as_mut() { f.set_mk(on); } }
 

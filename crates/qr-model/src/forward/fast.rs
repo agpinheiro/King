@@ -12,6 +12,7 @@ use std::time::Instant;
 pub(super) mod mtp;
 pub(super) mod spec;
 pub(super) mod s4;
+pub(super) mod s6;
 
 /// Matriz repacked: `rows x cols` (ou `n` experts de `rows x cols` consecutivos).
 struct FMat { buf: DevBuf, ty: GgmlType, rows: usize, cols: usize }
@@ -54,13 +55,16 @@ pub(super) struct FastW {
     pending: Cell<bool>, last_id: Cell<u32>, seen: Cell<Option<Instant>>,
     /// Ramo paralelo que puxa para a L2 os pesos pequenos que vem a seguir (ver `Model::pf`). `pf_mask` = QR_PF.
     fork: Stream, ev: Event, evj: Event, pf_mask: u32, pf_last: bool, pf_used: Cell<bool>,
-    /// `QR_MK=1`: o decode vai pelo motor S4 (`s4.rs`), sobre estes mesmos pesos; montado no primeiro token.
-    mk: bool, s4: std::cell::OnceCell<s4::S4>,
+    /// `QR_MK=1`: o decode vai pelo motor S4 (`s4.rs`); `QR_MK=2`: pelo S6 (`s6.rs`). Sobre estes mesmos pesos; montados no
+    /// primeiro token. `mk` = nivel em uso (0 = graph), `mk_env` = o do ambiente.
+    mk: u8, mk_env: u8, s4: std::cell::OnceCell<s4::S4>, s6: std::cell::OnceCell<s6::S6>,
 }
 impl FastW {
     pub(super) fn pending(&self) -> bool { self.pending.get() }
-    pub(super) fn is_mk(&self) -> bool { self.mk }
-    pub(super) fn set_mk(&mut self, on: bool) { self.mk = on; }
+    pub(super) fn is_mk(&self) -> bool { self.mk != 0 }
+    pub(super) fn mk_level(&self) -> u8 { self.mk }
+    /// Liga o motor do ambiente (QR_MK; sem ele, o S4) ou volta para o graph.
+    pub(super) fn set_mk(&mut self, on: bool) { self.mk = if on { self.mk_env.max(1) } else { 0 }; }
     /// Libera o `wait_flag` do graph B: o `ple_embd` na area ja esta escrito.
     fn release(&self) {
         // SAFETY: area pinned com STAGE_BYTES; OFF_FLAG alinhado a 4.
@@ -161,6 +165,7 @@ impl<'g> Model<'g> {
         let (raw, vocab) = self.te.raw().ok_or("token_embd nao e Q5_K")?;
         let cnt = DevBuf::new(4).map_err(e)?;
         self.s.memset(&cnt, 0).map_err(e)?;
+        let mk = match std::env::var("QR_MK").as_deref() { Ok("1") => 1, Ok("2") => 2, _ => 0 };
         Ok(FastW {
             fast: Fast::new().map_err(e)?, layers, mtp: None, spec: None, head_hc, head_out, stage: PinnedBuf::new(STAGE_BYTES).map_err(e)?,
             use_graph: !std::env::var("QR_NO_GRAPH").is_ok_and(|v| v == "1"),
@@ -170,7 +175,7 @@ impl<'g> Model<'g> {
             fork: Stream::new().map_err(e)?, ev: Event::new().map_err(e)?, evj: Event::new().map_err(e)?,
             pf_mask: std::env::var("QR_PF").ok().and_then(|v| v.parse().ok()).unwrap_or(0), pf_last: std::env::var("QR_PFLAST").is_ok_and(|v| v == "1"),
             pf_used: Cell::new(false),
-            mk: std::env::var("QR_MK").is_ok_and(|v| v == "1"), s4: std::cell::OnceCell::new(),
+            mk, mk_env: mk, s4: std::cell::OnceCell::new(), s6: std::cell::OnceCell::new(),
         })
     }
 
@@ -308,7 +313,7 @@ impl<'g> Model<'g> {
     /// escreve o `ple_embd` na area e lanca B; com `more` ainda lanca o A do proximo token (so depende do id no
     /// dispositivo) antes de esperar o id, e o proximo `decode_fast` encontra A em andamento (`pending`).
     pub(super) fn decode_fast(&mut self, tok: u32, mut hook: Option<Hook>, more: bool) -> Res<u32> {
-        if self.fast.as_ref().unwrap().mk { return self.decode_s4(tok, hook); }
+        match self.fast.as_ref().unwrap().mk { 1 => return self.decode_s4(tok, hook), 2 => return self.decode_s6(tok, hook), _ => {} }
         let t0 = Instant::now();
         let pos = self.tokens.len();
         let cap = crate::attn::MAX_CELLS.min(self.kv.iter().flatten().next().map_or(usize::MAX, |k| k.max_ctx));

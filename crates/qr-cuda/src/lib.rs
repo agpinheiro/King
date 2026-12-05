@@ -30,6 +30,7 @@ unsafe extern "system" {
     fn cuMemFree_v2(p: u64) -> Res;
     fn cuMemsetD8Async(p: u64, v: u8, n: usize, s: Ptr) -> Res;
     fn cuMemcpyHtoDAsync_v2(dst: u64, src: *const c_void, n: usize, s: Ptr) -> Res;
+    fn cuMemcpyDtoDAsync_v2(dst: u64, src: u64, n: usize, s: Ptr) -> Res;
     fn cuMemcpyDtoHAsync_v2(dst: *mut c_void, src: u64, n: usize, s: Ptr) -> Res;
     fn cuMemHostAlloc(p: *mut Ptr, bytes: usize, flags: c_uint) -> Res;
     fn cuMemHostGetDevicePointer_v2(d: *mut u64, h: Ptr, flags: c_uint) -> Res;
@@ -186,6 +187,12 @@ impl Stream {
         let n = std::mem::size_of_val(dst);
         assert!(n <= src.bytes, "copy_dtoh overflows buffer");
         unsafe { ck(cuMemcpyDtoHAsync_v2(dst.as_mut_ptr().cast(), src.ptr, n, self.0)) }
+    }
+    /// Copia `bytes` entre ponteiros de dispositivo (dentro do stream; vira um no em captura).
+    pub fn copy_dtod_raw(&self, dst: u64, src: u64, bytes: usize) -> Result<()> { unsafe { ck(cuMemcpyDtoDAsync_v2(dst, src, bytes, self.0)) } }
+    /// Host -> dispositivo em `dst` (ponteiro cru, sem checagem de tamanho: o chamador garante).
+    pub fn copy_htod_raw<T: Copy>(&self, dst: u64, src: &[T]) -> Result<()> {
+        unsafe { ck(cuMemcpyHtoDAsync_v2(dst, src.as_ptr().cast(), std::mem::size_of_val(src), self.0)) }
     }
     pub fn memset(&self, dst: &DevBuf, v: u8) -> Result<()> { unsafe { ck(cuMemsetD8Async(dst.ptr, v, dst.bytes, self.0)) } }
 

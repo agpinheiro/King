@@ -16,6 +16,7 @@ use std::cell::Cell;
 
 mod fast;
 pub use fast::token_bytes;
+pub use fast::mtp::HSrc;
 
 pub type Res<T> = Result<T, String>;
 fn e<E: std::fmt::Display>(x: E) -> String { x.to_string() }
@@ -95,6 +96,8 @@ pub struct Model<'g> {
     /// Tokens ja vistos; a posicao do proximo token e `tokens.len()`.
     pub tokens: Vec<u32>,
     b: Bufs,
+    /// `h_nextn` do ultimo token do tronco (R depois da camada 39, antes da cabeca), copiado no fim das camadas.
+    hn: DevBuf, max_ctx: usize,
     /// Menor memoria livre da GPU vista durante o forward (amostrada com os pesos da camada vivos).
     pub min_free: Cell<usize>,
     /// Caminho rapido (Resident, salvo `QR_SLOW=1`): pesos repacked + graph. Substitui `resident`.
@@ -133,8 +136,8 @@ impl<'g> Model<'g> {
             ple: PleGpu::new(g, &hp, 1, &s)?, ple_il: 1,
             resident: None,
             head_hc: Self::load_hc_head(g, &s)?, head_out: None,
-            gdn: (0..N_LAYER).map(|_| None).collect(), kv: (0..N_LAYER).map(|_| None).collect(),
-            tokens: vec![], b: Bufs::new()?, hp, dev, s, min_free: Cell::new(usize::MAX), fast: None, timing: Default::default(), topk: Default::default(), router: std::rc::Rc::new(Cell::new([0.0; N_EXPERT])),
+            gdn: (0..N_LAYER).map(|_| None).collect(), kv: (0..=N_LAYER).map(|_| None).collect(),
+            tokens: vec![], b: Bufs::new()?, hn: f32buf(R_LEN)?, max_ctx, hp, dev, s, min_free: Cell::new(usize::MAX), fast: None, timing: Default::default(), topk: Default::default(), router: std::rc::Rc::new(Cell::new([0.0; N_EXPERT])),
         };
         for il in 0..N_LAYER {
             if m.hp.recurrent_layers[il] { m.gdn[il] = Some(GdnState::new(&m.s).map_err(e)?); }

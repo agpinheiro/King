@@ -37,6 +37,7 @@ fn main() -> Result<(), String> {
     let (mut ppl, mut chunks) = (None::<String>, 4usize);
     let mut dump_lp = None::<String>;
     let mut bench = None::<usize>;
+    let mut mtp_acc = None::<usize>;
     while let Some(k) = a.next() {
         let mut v = || a.next().ok_or(format!("{k} precisa de valor"));
         match k.as_str() {
@@ -46,6 +47,7 @@ fn main() -> Result<(), String> {
             "--check" => check = Some(v()?),
             "--ppl" => ppl = Some(v()?),
             "--bench" => bench = Some(v()?.parse().map_err(|_| "--bench")?),
+            "--mtp-acc" => mtp_acc = Some(v()?.parse().map_err(|_| "--mtp-acc")?),
             "--dump-lp" => dump_lp = Some(v()?),
             "--chunks" => chunks = v()?.parse().map_err(|_| "--chunks")?,
             "--model" => model = v()?,
@@ -127,6 +129,44 @@ fn main() -> Result<(), String> {
         match first_div {
             Some(d) => println!("primeira divergencia do greedy livre: token gerado #{d}"),
             None => println!("sem divergencia: o greedy livre seria identico em {} tokens", gen_.len()),
+        }
+        return Ok(());
+    }
+
+    if let Some(depth) = mtp_acc {
+        // F6a: aceitacao do rascunho MTP (greedy) contra o proprio greedy do tronco. Fase 1: tronco greedy guardando h_nextn
+        // por posicao; fase 2: para cada posicao, passo MTP verdadeiro (h_{q-1}, x_q) e cadeia de `depth` rascunhos.
+        use qr_model::forward::HSrc;
+        let path = prompt.ok_or("--prompt FILE obrigatorio")?;
+        let text = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
+        let p = tok.encode(&text, true);
+        if p.is_empty() || p.len() + n + depth + 1 > ctx { return Err(format!("prompt {} + n {n} nao cabe em ctx {ctx}", p.len())); }
+        m.enable_mtp()?;
+        let (mut seq, mut hns, mut next) = (p.clone(), Vec::new(), 0);
+        for &t in &p { next = m.decode(t)?; hns.push(m.hn_host()?); }
+        for _ in 0..n { seq.push(next); next = m.decode(next)?; hns.push(m.hn_host()?); }
+        seq.push(next);
+        let (mut reach, mut hit) = (vec![0usize; depth], vec![0usize; depth]);
+        let zero = vec![0f32; 8192];
+        let t0 = Instant::now();
+        for q in 0..seq.len() - 1 - depth {
+            let d1 = m.mtp_step(HSrc::Host(if q == 0 { &zero } else { &hns[q - 1] }), seq[q], q)?;
+            if q + 1 < p.len() { continue; } // so a regiao gerada (o prompt e texto dado, nao greedy)
+            let (mut cur, mut alive) = (d1, true);
+            for k in 0..depth {
+                if k > 0 { cur = m.mtp_step(HSrc::Chain, cur, q + k)?; }
+                reach[k] += 1;
+                alive = cur == seq[q + k + 1];
+                if alive { hit[k] += 1; } else { break; }
+            }
+            let _ = alive;
+        }
+        println!("MTP: prompt {} + {n} gerados; {:.1} s", p.len(), t0.elapsed().as_secs_f64());
+        let (mut prod, mut exp) = (1f64, 1f64);
+        for k in 0..depth {
+            let acc = hit[k] as f64 / reach[k].max(1) as f64;
+            prod *= acc; exp += prod;
+            println!("profundidade {}: alcancou {:4}  acertou {:4}  aceitacao condicional {:.1}%  tokens/passo esperados (profundidade {}) {:.2}", k + 1, reach[k], hit[k], acc * 100.0, k + 1, exp);
         }
         return Ok(());
     }

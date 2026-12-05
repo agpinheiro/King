@@ -6,6 +6,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("shards {}  tensors {}  alignment {}", g.n_shards(), g.tensors().len(), g.alignment());
     println!("{:#?}", g.hparams()?);
     // group by name with the `blk.N.` prefix stripped
+    if let Some(pre) = std::env::args().nth(2) {
+        for t in g.tensors().iter().filter(|t| t.name.starts_with(&pre)) { println!("{} {:?} {:?}", t.name, t.ty, t.shape); }
+        return Ok(());
+    }
     let mut groups: BTreeMap<String, (usize, u64, String)> = BTreeMap::new();
     for t in g.tensors() {
         let key = match t.name.strip_prefix("blk.").and_then(|r| r.split_once('.')) {

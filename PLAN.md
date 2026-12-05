@@ -177,6 +177,13 @@ lidos uma vez); endpoint OpenAI `/v1/chat/completions` com streaming, depois `/v
 Só aqui avaliar requantizar a parte densa (2,0 GiB em Q5/Q6/Q8): cada GiB a menos é +40% de teto,
 mas exige PPL/KLD contra o original.
 *Portão:* > 400 t/s com MTP em prosa.
+*F6a/F6b medido (2026-12-05, greedy, 320 tokens, 3 prompts, saída idêntica ao greedy normal token a token):* aceitação do MTP
+por profundidade 59-83% / 36-64% / 13-34%; tokens por passo 1,59-2,52. Mas a verificação em lote NÃO amortiza: os pesos
+densos são lidos uma vez, porém os experts são ~8T matrizes distintas (cada token escolhe os seus), então T tokens custam
+~T passos de experts. Verificação T=2: 10,7-13,5 ms (contra 6,8-8,2 ms de um token); T=3 15-20 ms; T=4 20-24 ms.
+Resultado: n=1 110/112/148 t/s, n=2 86/84/125, n=3 71/69/99 contra 137/122/147 do greedy normal (prosa dura/média/fácil):
+MTP é neutro no melhor caso e perde nos outros. O portão de 400 t/s é inalcançável por esse caminho; só voltaria a valer
+com experts compartilhados entre os tokens do lote (rascunho que reaproveite o roteamento) ou com o megakernel.
 
 ## Como medir sempre igual
 

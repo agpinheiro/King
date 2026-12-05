@@ -38,6 +38,8 @@ fn main() -> Result<(), String> {
     let mut dump_lp = None::<String>;
     let mut bench = None::<usize>;
     let mut mtp_acc = None::<usize>;
+    let mut vtest = None::<String>;
+    let mut mtp_spec = None::<String>;
     while let Some(k) = a.next() {
         let mut v = || a.next().ok_or(format!("{k} precisa de valor"));
         match k.as_str() {
@@ -47,6 +49,8 @@ fn main() -> Result<(), String> {
             "--check" => check = Some(v()?),
             "--ppl" => ppl = Some(v()?),
             "--bench" => bench = Some(v()?.parse().map_err(|_| "--bench")?),
+            "--vtest" => vtest = Some(v()?),
+            "--mtp" => mtp_spec = Some(v()?),
             "--mtp-acc" => mtp_acc = Some(v()?.parse().map_err(|_| "--mtp-acc")?),
             "--dump-lp" => dump_lp = Some(v()?),
             "--chunks" => chunks = v()?.parse().map_err(|_| "--chunks")?,
@@ -129,6 +133,131 @@ fn main() -> Result<(), String> {
         match first_div {
             Some(d) => println!("primeira divergencia do greedy livre: token gerado #{d}"),
             None => println!("sem divergencia: o greedy livre seria identico em {} tokens", gen_.len()),
+        }
+        return Ok(());
+    }
+
+    if let Some(depths) = mtp_spec {
+        // F6b: greedy especulativo (rascunho MTP + verificacao em lote) contra o greedy normal do mesmo runner.
+        // `--prompt a.txt,b.txt --mtp 1,2,3`: por prompt, o greedy normal uma vez e cada profundidade; confere token a token.
+        let depths: Vec<usize> = depths.split(',').map(|x| x.parse().map_err(|_| "--mtp".to_string())).collect::<Result<_, _>>()?;
+        let paths = prompt.ok_or("--prompt FILE[,FILE] obrigatorio")?;
+        m.enable_mtp()?;
+        m.enable_spec()?;
+        eprintln!("MTP + buffers de lote: livre {} MiB", m.free_vram()? >> 20);
+        let mut all_ok = true;
+        for path in paths.split(',') {
+            let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+            let p = tok.encode(&text, true);
+            if p.is_empty() || p.len() + n + 8 > ctx { return Err(format!("prompt {} + n {n} nao cabe em ctx {ctx}", p.len())); }
+            // greedy normal (decode_chain, o caminho de 149 t/s)
+            m.reset()?;
+            let mut next = 0;
+            for &t in &p { next = m.decode(t)?; }
+            let mut plain = Vec::with_capacity(n);
+            let t0 = Instant::now();
+            for i in 0..n { plain.push(next); next = m.decode_chain(next, i + 1 < n)?; }
+            let pw = t0.elapsed().as_secs_f64();
+            let bytes = |pos: usize| token_bytes(&g, pos).map(|r| (r[1].1 as f64, r.iter().map(|x| x.1).sum::<u64>() as f64, r[9].1 as f64 + r[10].1 as f64));
+            let (exp_b, tot_b, st_b) = bytes(p.len() + n / 2)?;
+            println!("== {path}  prompt {} tokens, {n} gerados", p.len());
+            println!("greedy normal: {:.1} t/s  {:.2} ms/token  {:.0} GB/s efetivos ({:.0} MiB/token)", n as f64 / pw, pw / n as f64 * 1e3, tot_b * n as f64 / pw / 1e9, tot_b / 1048576.0);
+            println!("{:>5} {:>7} {:>9} {:>10} {:>9} {:>9} {:>7} {:>26} {:>10} {:>14} {:>7}", "n", "t/s", "ms/passo", "tok/passo", "verif ms", "mtp ms", "x", "aceitacao por profundidade", "MiB/passo", "GB/s (cota)", "igual");
+            for &d in &depths {
+                m.reset()?;
+                let (out, st) = m.spec_generate(&p, n, d)?;
+                let same = out == plain;
+                let first_div = out.iter().zip(&plain).position(|(a, b)| a != b);
+                all_ok &= same;
+                let t = d + 1;
+                // cota superior: pesos densos uma vez, experts / estado / KV por token (os experts de tokens vizinhos se sobrepoem pouco)
+                let step_b = (tot_b - exp_b - st_b) + t as f64 * (exp_b + st_b);
+                let acc: Vec<String> = (0..d).map(|k| format!("{:.0}%", 100.0 * st.hit[k] as f64 / st.tried[k].max(1) as f64)).collect();
+                println!("{:>5} {:>7.1} {:>9.2} {:>10.2} {:>9.2} {:>9.2} {:>7.2} {:>26} {:>10.0} {:>14.0} {:>7}", d, n as f64 / st.total_s, st.total_s / st.steps as f64 * 1e3, st.tokens as f64 / st.steps as f64,
+                    st.verify_s / st.steps as f64 * 1e3, st.mtp_s / st.steps as f64 * 1e3, (n as f64 / st.total_s) / (n as f64 / pw), acc.join(" "),
+                    step_b / 1048576.0, step_b / (st.verify_s / st.steps as f64) / 1e9, if same { "sim".to_string() } else { format!("NAO @{}", first_div.unwrap_or(0)) });
+            }
+        }
+        println!("{}", if all_ok { "GATE: greedy especulativo == greedy normal em todos os prompts" } else { "GATE FALHOU: saidas diferentes" });
+        return if all_ok { Ok(()) } else { Err("saida especulativa diferente da normal".into()) };
+    }
+
+    if let Some(path) = vtest {
+        // F6b: verify/commit contra o greedy de um token, sem MTP no meio. Para cada T: tokens certos em lote, depois lote com
+        // rascunhos errados + commit parcial e continuacao.
+        let text = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
+        let p = tok.encode(&text, true);
+        m.enable_spec()?;
+        m.reset()?;
+        let mut next = 0;
+        for &t in &p { next = m.decode(t)?; }
+        let mut seq = vec![next];
+        for _ in 0..24 { next = m.decode(next)?; seq.push(next); }
+        if std::env::var("QR_VDIAG").is_ok() {
+            for t in 2..=3usize {
+                m.reset()?;
+                for &x in &p { m.decode(x)?; }
+                let mut lref: Vec<Vec<f32>> = Vec::new(); let mut refr: Vec<Vec<Vec<f32>>> = Vec::new(); // [token][camada]
+                for k in 0..t {
+                    let mut v = Vec::new();
+                    m.decode_hook(seq[k], &mut |_, st, r| { v.push(qr_model::download(st, r, 8192).map_err(|e| format!("{e:?}"))?); Ok(()) })?;
+                    refr.push(v);
+                    lref.push(m.logits()?);
+                }
+                m.reset()?;
+                for &x in &p { m.decode(x)?; }
+                m.set_dbg(true);
+                m.verify(&seq[0..t])?;
+                let d = m.take_dbg();
+                let lg = m.dbg_logits(t)?;
+                for k in 0..t {
+                    let g = &lg[k * 248320..(k + 1) * 248320];
+                    let (mut mx, mut am, mut ai) = (0f32, 0f32, 0usize);
+                    for (i, (x, y)) in g.iter().zip(&lref[k]).enumerate() { mx = mx.max((x - y).abs()); if *x > am { am = *x; ai = i; } }
+                    let ra = lref[k].iter().enumerate().fold((0usize, f32::MIN), |a, (i, &v)| if v > a.1 { (i, v) } else { a });
+                    println!("VDIAG T={t} col {k}: logits maxdiff {mx} argmax batch {ai} ref {}", ra.0);
+                }
+                for k in 0..t {
+                    let mut first = None;
+                    for il in 0..d.len() {
+                        let g = &d[il][k * 8192..(k + 1) * 8192];
+                        let mx = g.iter().zip(&refr[k][il]).fold(0f32, |a, (x, y)| a.max((x - y).abs()));
+                        if mx != 0.0 && first.is_none() { first = Some((il, mx)); }
+                    }
+                    println!("VDIAG T={t} col {k}: primeira camada diferente {first:?}");
+                }
+            }
+            return Ok(());
+        }
+        for t in 1..=4usize {
+            m.reset()?;
+            for &x in &p { m.decode(x)?; }
+            let mut i = 0;
+            let mut bad = 0;
+            while i + t < seq.len() {
+                let got = m.verify(&seq[i..i + t])?;
+                let ok = got.iter().zip(&seq[i + 1..]).all(|(a, b)| a == b);
+                if !ok { bad += 1; println!("T={t} pos {i}: got {got:?} want {:?}", &seq[i + 1..i + 1 + t]); }
+                m.commit(t)?;
+                i += t;
+            }
+            println!("T={t} certos: {} lotes ruins", bad);
+        }
+        for t in 2..=4usize {
+            m.reset()?;
+            for &x in &p { m.decode(x)?; }
+            let mut i = 0;
+            let mut bad = 0;
+            while i + t < seq.len() {
+                // token certo seguido de lixo; so o primeiro e mantido
+                let mut toks = vec![seq[i]];
+                toks.extend((1..t).map(|k| 1000 + k as u32));
+                let got = m.verify(&toks)?;
+                if got[0] != seq[i + 1] { bad += 1; println!("T={t} parcial pos {i}: got {} want {}", got[0], seq[i + 1]); }
+                m.commit(1)?;
+                i += 1;
+            }
+            println!("T={t} commit parcial: {bad} ruins");
         }
         return Ok(());
     }

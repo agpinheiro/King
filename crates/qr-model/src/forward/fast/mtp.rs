@@ -10,7 +10,8 @@ pub(super) struct Mtp {
 }
 
 /// De onde vem o `h` de um passo MTP.
-pub enum HSrc<'a> { Trunk, Chain, Host(&'a [f32]) }
+pub enum HSrc<'a> { Trunk, Chain, Host(&'a [f32]), /// ponteiro de dispositivo (R_LEN f32), p.ex. `hnv` da verificacao
+    Dev(u64) }
 
 impl<'g> Model<'g> {
     /// Carrega blk.40 (repacked, como as outras camadas) e `nextn.*`; ~0,6 GiB de VRAM e o KV do MTP.
@@ -39,13 +40,16 @@ impl<'g> Model<'g> {
 
     /// Um passo MTP: (h, x_tok) na posicao `pos` -> escreve o KV do MTP na celula `pos` e devolve o argmax (token de
     /// `pos+1`). `Chain` usa o `h_nextn` do passo MTP anterior.
-    pub fn mtp_step(&self, h: HSrc, tok: u32, pos: usize) -> Res<u32> {
+    pub fn mtp_step(&self, h: HSrc, tok: u32, pos: usize) -> Res<u32> { self.mtp_run(h, tok, pos, true) }
+
+    /// `head = false`: so escreve o KV do MTP (e `h` da cadeia), sem cabeca nem sincronizacao; devolve 0.
+    pub fn mtp_run(&self, h: HSrc, tok: u32, pos: usize, head: bool) -> Res<u32> {
         let fw = self.fast.as_ref().ok_or("sem caminho rapido")?;
         let mt = fw.mtp.as_ref().ok_or("MTP desligado (enable_mtp)")?;
         if pos >= self.max_ctx { return Err(format!("posicao MTP {pos} >= ctx")); }
         let (s, b) = (&self.s, &self.b);
         let hp = match h {
-            HSrc::Trunk => self.hn.ptr, HSrc::Chain => mt.h.ptr,
+            HSrc::Trunk => self.hn.ptr, HSrc::Chain => mt.h.ptr, HSrc::Dev(p) => p,
             HSrc::Host(v) => { s.copy_htod(&mt.hin, v).map_err(e)?; mt.hin.ptr }
         };
         // en = rms_norm(embd[x]) * enorm (host: 2048 f32); hn_s = rms_norm_s(h) * hnorm_s (GPU)
@@ -65,6 +69,7 @@ impl<'g> Model<'g> {
         s.copy_htod(&b.pos, &[pos as u32]).map_err(e)?;
         self.flayer(fw, N_LAYER)?;
         s.copy_dtod_raw(mt.h.ptr, b.r.ptr, R_LEN * 4).map_err(e)?;
+        if !head { return Ok(0); }
         self.fhc_mix(fw, &mt.head, true, false, &[])?;
         self.fmm(fw, &fw.head_out, b.c.ptr, b.logits.ptr)?;
         let (mut x, mut n, mut o) = (b.logits.ptr, (b.logits.bytes / 4) as i32, mt.tok.ptr);

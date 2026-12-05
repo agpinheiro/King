@@ -17,6 +17,7 @@ use std::cell::Cell;
 mod fast;
 pub use fast::token_bytes;
 pub use fast::mtp::HSrc;
+pub use fast::spec::SpecStats;
 
 pub type Res<T> = Result<T, String>;
 fn e<E: std::fmt::Display>(x: E) -> String { x.to_string() }

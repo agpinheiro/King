@@ -1,0 +1,31 @@
+SMs 82, free 22.79 GiB
+corretude X (4 niveis, 2048 saidas): max|dev-ref| = 7.400e-07, BAR/LL/LOOK divergentes bit a bit = 0
+corretude O (4 niveis, 260 saidas): max|dev-ref| = 2.975e-08, BAR/LL/LOOK divergentes bit a bit = 0
+corretude L (10 niveis, 2048 saidas): max|dev-ref| = 3.726e-07, BAR/LL/LOOK divergentes bit a bit = 0
+
+cadeia X: 100 niveis, 600.0 MiB de pesos, minimo a 884 GB/s = 0.712 ms
+  engine                ms      GB/s     %884     d(us)
+  none               0.851     739.4    83.6%
+  none+look          0.798     788.8    89.2%
+  BAR                1.380     455.8    51.6%      5.35  (vs piso mesmo pipeline)
+  BAR+look           1.350     466.2    52.7%      5.58  (vs piso mesmo pipeline)
+  LL                 1.351     465.8    52.7%      5.05  (vs piso mesmo pipeline)
+  LL+look            1.305     482.3    54.6%      5.12  (vs piso mesmo pipeline)
+
+cadeia O: 100 niveis, 250.8 MiB de pesos, minimo a 884 GB/s = 0.297 ms
+  engine                ms      GB/s     %884     d(us)
+  none               0.559     470.3    53.2%
+  none+look          0.422     623.3    70.5%
+  BAR                1.736     151.5    17.1%     11.88  (vs piso mesmo pipeline)
+  BAR+look           1.631     161.2    18.2%     12.22  (vs piso mesmo pipeline)
+  LL                 1.817     144.8    16.4%     12.70  (vs piso mesmo pipeline)
+  LL+look            1.497     175.6    19.9%     10.86  (vs piso mesmo pipeline)
+
+cadeia L: 403 niveis, 2135.9 MiB de pesos, minimo a 884 GB/s = 2.534 ms
+  engine                ms      GB/s     %884     d(us)
+  none               3.842     582.9    65.9%
+  none+look          3.540     632.7    71.6%
+  BAR                6.116     366.2    41.4%      5.66  (vs piso mesmo pipeline)
+  BAR+look           5.981     374.4    42.4%      6.07  (vs piso mesmo pipeline)
+  LL                 5.865     381.8    43.2%      5.03  (vs piso mesmo pipeline)
+  LL+look            5.758     389.0    44.0%      5.52  (vs piso mesmo pipeline)

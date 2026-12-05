@@ -108,6 +108,15 @@ fn cfg(ty: GgmlType) -> (usize, usize) {
     }
 }
 
+/// smem de um lancamento com `nt` colunas de x: `nt` areas de x e o anel de tiles (mesma conta do kernel).
+fn smem_nt(ty: GgmlType, cols: usize, int8: bool, nt: usize, nw: usize, p: usize) -> usize {
+    let (uel, ub, _) = unit(ty).unwrap();
+    let u = cols / uel;
+    let xwords = if int8 { ((u * (uel + 16)).div_ceil(4) + u * (2 * (uel / 32).max(1) + 1)).div_ceil(4) * 4 }
+                 else { (u * (uel + if ty == GgmlType::F32 { 0 } else { 4 }) + cols / 32).div_ceil(4) * 4 };
+    xwords * 4 * nt + nw * p * 32 * ub
+}
+
 /// `int8`: x quantizado em int8 por sub-bloco de 32 (como o Q8_1 do llama.cpp) + dp4a; erro ~1e-3 relativo.
 /// `!int8`: x em f32, igual ao F2 a 1e-5. O F32 (roteador) e sempre f32.
 /// `auto` (padrao): f32 em Q8_0 e Q6_K quando cabe na smem (medido 756/826/830 contra 654/757/719 GB/s em int8),
@@ -118,13 +127,9 @@ impl Fast {
     pub fn new() -> qr_cuda::Result<Self> { Ok(Self { m: Module::load(cubin::GEMV_FAST)?, int8: true, auto: true }) }
 
     fn smem_of(&self, ty: GgmlType, rows: usize, cols: usize, int8: bool) -> usize {
-        let (uel, ub, _) = unit(ty).unwrap();
-        let u = cols / uel;
-        let (nw, p) = self.wp(ty).unwrap_or_else(|| cfg(ty));
         let _ = rows;
-        let xwords = if int8 { ((u * (uel + 16)).div_ceil(4) + u * (2 * (uel / 32).max(1) + 1)).div_ceil(4) * 4 }
-                     else { (u * (uel + if ty == GgmlType::F32 { 0 } else { 4 }) + cols / 32).div_ceil(4) * 4 };
-        xwords * 4 + nw * p * 32 * ub
+        let (nw, p) = self.wp(ty).unwrap_or_else(|| cfg(ty));
+        smem_nt(ty, cols, int8, 1, nw, p)
     }
 
     fn use_int8(&self, ty: GgmlType, rows: usize, cols: usize) -> bool {
@@ -134,8 +139,9 @@ impl Fast {
         !(matches!(ty, GgmlType::Q8_0 | GgmlType::Q6K) && f32_ok)
     }
 
-    fn func(&self, ty: GgmlType, int8: bool) -> qr_cuda::Result<Function> {
+    fn func(&self, ty: GgmlType, int8: bool, nt: usize) -> qr_cuda::Result<Function> {
         let n = match ty {
+            GgmlType::F32 if nt > 1 => return self.m.function(&format!("gemv_fast_f32_n{nt}")),
             GgmlType::F32 => return self.m.function("gemv_fast_f32"),
             GgmlType::Q8_0 => "q8_0",
             GgmlType::Q4K => "q4_k",
@@ -144,6 +150,7 @@ impl Fast {
             GgmlType::IQ4XS => "iq4_xs",
             _ => return Err(bad(format!("gemv_fast: {ty:?} sem kernel"))),
         };
+        if nt > 1 { return self.m.function(&format!("gemv_fast{}_{n}_n{nt}", if int8 { "8" } else { "" })); }
         self.m.function(&format!("gemv_fast{}_{n}{}", if int8 { "8" } else { "" }, self.wp_suffix(ty)))
     }
 
@@ -175,11 +182,69 @@ impl Fast {
         unsafe { s.launch(self.m.function("gemv_fast_q6_k_hcup")?, cfg, &mut [arg!(wp), arg!(ids), arg!(x), arg!(xs), arg!(y), arg!(rows_), arg!(u_), arg!(j_), arg!(mb), arg!(xn), arg!(a), arg!(inj)]) }
     }
 
+    /// `hc_up` para `nt` tokens num lancamento (os pesos saem da DRAM uma vez): token t le `li + t*260`, `xn + t*8192` e
+    /// escreve `a + t*2048`, `inject + t*4`; mesma conta do `hc_up` por coluna.
+    pub fn hc_up_t(&self, s: &Stream, w: u64, li: u64, xn: u64, a: u64, inject: u64, nt: usize) -> qr_cuda::Result<()> {
+        if nt == 1 { return self.hc_up(s, w, li, xn, a, inject); }
+        if !(2..=4).contains(&nt) { return Err(bad(format!("hc_up_t: nt {nt}"))); }
+        let (ty, rows, cols) = (GgmlType::Q6K, 8192usize, 256usize);
+        let target = std::env::var("QR_TB").ok().and_then(|v| v.parse().ok()).unwrap_or(TARGET_BLOCKS);
+        let jpw = std::env::var("QR_J").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| (rows / 32).div_ceil(4 * target).clamp(1, 16));
+        let (nw, p) = cfg(ty);
+        let smem = smem_nt(ty, cols, false, nt, nw, p);
+        let (mut wp, mut ids, mut x, mut xs, mut y, mut rows_, mut u_, mut j_, mut mb) = (w, 0u64, li, 260i64, 0u64, rows as i32, 1i32, jpw as i32, packed_len(ty, rows, cols) as i64);
+        let (mut xn, mut a, mut inj) = (xn, a, inject);
+        let cfg = Launch { grid: ((rows / 32).div_ceil(4 * jpw) as u32, 1, 1), block: (128, 1, 1), smem: smem as u32 };
+        // SAFETY: assinatura de gemv_fast_q6_k_hcup_n* em gemv_fast.cu.
+        unsafe { s.launch(self.m.function(&format!("gemv_fast_q6_k_hcup_n{nt}"))?, cfg, &mut [arg!(wp), arg!(ids), arg!(x), arg!(xs), arg!(y), arg!(rows_), arg!(u_), arg!(j_), arg!(mb), arg!(xn), arg!(a), arg!(inj)]) }
+    }
+
+    /// `nt` colunas de x (`x + t*x_stride`, f32) contra a mesma matriz: `y[t*rows + r]`. Cada coluna faz a mesma conta e no
+    /// mesmo modo (f32/int8) do `gemv` de uma coluna; colunas que nao cabem juntas na smem viram varios lancamentos.
+    pub fn gemv_t(&self, s: &Stream, ty: GgmlType, w: u64, x: u64, x_stride: usize, y: u64, rows: usize, cols: usize, nt: usize) -> qr_cuda::Result<()> {
+        let int8 = self.use_int8(ty, rows, cols);
+        let (nw, p) = cfg(ty);
+        let mut c0 = 0;
+        while c0 < nt {
+            let mut n = (nt - c0).min(4);
+            while n > 1 && smem_nt(ty, cols, int8, n, nw, p) > smem_limit() { n -= 1; }
+            let (xx, yy) = (x + (c0 * x_stride * 4) as u64, y + (c0 * rows * 4) as u64);
+            if n == 1 { self.batch(s, ty, w, 0, 1, xx, 0, yy, rows, cols)?; } else { self.launch_cols(s, ty, w, xx, x_stride, yy, rows, cols, n)?; }
+            c0 += n;
+        }
+        Ok(())
+    }
+
+    fn launch_cols(&self, s: &Stream, ty: GgmlType, w: u64, x: u64, x_stride: usize, y: u64, rows: usize, cols: usize, nt: usize) -> qr_cuda::Result<()> {
+        let (uel, _, _) = unit(ty).ok_or_else(|| bad(format!("gemv_fast: {ty:?} sem kernel")))?;
+        let u = cols / uel;
+        let rpj = if u >= 32 { 1 } else { 32 / u };
+        let jobs = rows.div_ceil(rpj);
+        let int8 = self.use_int8(ty, rows, cols);
+        let (nw, p) = cfg(ty);
+        let target = std::env::var("QR_TB").ok().and_then(|v| v.parse().ok()).unwrap_or(TARGET_BLOCKS);
+        let jpw: usize = std::env::var("QR_J").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| jobs.div_ceil(nw * target).clamp(1, 16));
+        let smem = smem_nt(ty, cols, int8, nt, nw, p);
+        let func = self.func(ty, int8, nt)?;
+        if smem > 48 * 1024 { func.set_max_dynamic_smem(smem as u32)?; }
+        let (mut wp, mut ids, mut x, mut y, mut j_, mut yd) = (w, 0u64, x, y, jpw as i32, 1i32);
+        let (mut xs, mut rows_, mut u_, mut mb) = (x_stride as i64, rows as i32, u as i32, packed_len(ty, rows, cols) as i64);
+        let cfg = Launch { grid: (jobs.div_ceil(nw * jpw) as u32, 1, 1), block: (nw as u32 * 32, 1, 1), smem: smem as u32 };
+        // SAFETY: assinatura de gemv_fast_*_n*: (w, ids, x, x_stride, y, rows, U, J, mat_bytes, ydiv).
+        unsafe { s.launch(func, cfg, &mut [arg!(wp), arg!(ids), arg!(x), arg!(xs), arg!(y), arg!(rows_), arg!(u_), arg!(j_), arg!(mb), arg!(yd)]) }
+    }
+
     /// `nmat` matrizes `rows x cols` num so lancamento. A matriz j e `ids[j]` (ou j se `ids == 0`), contada em
     /// matrizes repacked consecutivas a partir de `w`. `x_stride` = elementos entre os x de cada matriz (0 = o mesmo).
     /// Saida `y[j*rows + r]`.
     pub fn batch(&self, s: &Stream, ty: GgmlType, w: u64, ids: u64, nmat: usize, x: u64, x_stride: usize, y: u64,
                  rows: usize, cols: usize) -> qr_cuda::Result<()> {
+        self.batch_y(s, ty, w, ids, nmat, x, x_stride, 1, y, rows, cols)
+    }
+
+    /// Como `batch`, com a matriz j lendo o x `j / ydiv` (varios experts por token: `ydiv = N_USED`).
+    pub fn batch_y(&self, s: &Stream, ty: GgmlType, w: u64, ids: u64, nmat: usize, x: u64, x_stride: usize, ydiv: usize, y: u64,
+                   rows: usize, cols: usize) -> qr_cuda::Result<()> {
         let (uel, _, _) = unit(ty).ok_or_else(|| bad(format!("gemv_fast: {ty:?} sem kernel")))?;
         if cols % uel != 0 { return Err(bad(format!("gemv_fast {ty:?}: cols {cols} nao e multiplo de {uel}"))); }
         let u = cols / uel;
@@ -196,20 +261,16 @@ impl Fast {
         // experts (ids no dispositivo): J=4 medido (150,1 t/s; J=2/3/8/13-16 deram 145/145/148/137-146)
         let jpw = std::env::var(jvar).ok().and_then(|v| v.parse().ok())
             .unwrap_or_else(|| if ids != 0 { 4 } else { (jobs * nmat).div_ceil(nw * target).clamp(1, 16) });
-        let (_, ub, _) = unit(ty).unwrap();
-        // mesma conta do kernel: x (int8 + (d, d*soma) por sub-bloco, ou f32 com folga) e depois o anel de tiles
-        let xwords = if int8 { ((u * (uel + 16)).div_ceil(4) + u * (2 * (uel / 32).max(1) + 1)).div_ceil(4) * 4 }
-                     else { (u * (uel + if ty == GgmlType::F32 { 0 } else { 4 }) + cols / 32).div_ceil(4) * 4 };
-        let smem = xwords * 4 + nw * p * 32 * ub;
+        let smem = smem_nt(ty, cols, int8, 1, nw, p);
         if smem > smem_limit() { return Err(bad(format!("gemv_fast {ty:?}: smem {smem} B passa de {} B", smem_limit()))); }
-        let func = self.func(ty, int8)?;
+        let func = self.func(ty, int8, 1)?;
         if smem > 48 * 1024 { func.set_max_dynamic_smem(smem as u32)?; }
         let (mut wp, mut ids, mut x, mut y) = (w, ids, x, y);
-        let mut j_ = jpw as i32;
+        let (mut j_, mut yd) = (jpw as i32, ydiv as i32);
         let (mut xs, mut rows_, mut u_, mut mb) = (x_stride as i64, rows as i32, u as i32, packed_len(ty, rows, cols) as i64);
         let cfg = Launch { grid: (jobs.div_ceil(nw * jpw) as u32, nmat as u32, 1), block: (nw as u32 * 32, 1, 1), smem: smem as u32 };
         // SAFETY: assinatura de gemv_fast_* em gemv_fast.cu: (w, ids, x, x_stride, y, rows, U, J, mat_bytes).
-        unsafe { s.launch(func, cfg, &mut [arg!(wp), arg!(ids), arg!(x), arg!(xs), arg!(y), arg!(rows_), arg!(u_), arg!(j_), arg!(mb)]) }
+        unsafe { s.launch(func, cfg, &mut [arg!(wp), arg!(ids), arg!(x), arg!(xs), arg!(y), arg!(rows_), arg!(u_), arg!(j_), arg!(mb), arg!(yd)]) }
     }
 }
 
@@ -288,6 +349,64 @@ mod tests {
     #[test] fn fast_f32() { real("blk.0.ffn_gate_inp.weight", 0, 256); }
     #[test] fn fast_q8_0_hc_down() { real("blk.0.hc_attn_down_inject.weight", 0, 260); }
     #[test] fn fast_q6k_hc_up() { real("blk.0.hc_attn_up.weight", 0, 1000); }
+
+    /// `gemv_t` com 2..4 colunas sai bit a bit igual a `gemv` coluna a coluna (mesma conta, mesmo modo f32/int8).
+    fn nt_identity(name: &str, row0: usize, rows: usize) {
+        let Some(gg) = open() else { return };
+        let t = gg.tensor(name).unwrap_or_else(|| panic!("{name} ausente"));
+        let ty = ty_from_gguf(t.info.ty).unwrap();
+        let cols = t.info.shape[0] as usize;
+        let rb = ty.row_bytes(cols);
+        let packed = repack(ty, &t.data[row0 * rb..(row0 + rows) * rb], rows, cols).unwrap();
+        let _dev = Device::new().unwrap();
+        let (f, s) = (Fast::new().unwrap(), Stream::new().unwrap());
+        let x = rand_vec(cols * 4, 11);
+        let (dw, dx) = (upload(&s, &packed).unwrap(), upload(&s, &x).unwrap());
+        let (d1, dn) = (DevBuf::new(rows * 4 * 4).unwrap(), DevBuf::new(rows * 4 * 4).unwrap());
+        for nt in 2..=4 {
+            f.gemv_t(&s, ty, dw.ptr, dx.ptr, cols, dn.ptr, rows, cols, nt).unwrap();
+            let got = download(&s, &dn, rows * nt).unwrap();
+            for c in 0..nt {
+                f.gemv(&s, ty, dw.ptr, dx.ptr + (c * cols * 4) as u64, d1.ptr, rows, cols).unwrap();
+                let want = download(&s, &d1, rows).unwrap();
+                let bad = (0..rows).filter(|&r| got[c * rows + r].to_bits() != want[r].to_bits()).count();
+                assert_eq!(bad, 0, "{name} {ty:?} nt={nt} coluna {c}: {bad}/{rows} linhas diferentes");
+            }
+        }
+        eprintln!("{name:34} {ty:?} {rows}x{cols}: gemv_t == gemv (bits) para nt=2..4");
+    }
+    #[test] fn nt_q5k() { nt_identity("blk.0.attn_qkv_gate.weight", 0, 1024); }
+    #[test] fn nt_q8_0_4096() { nt_identity("blk.0.ssm_out.weight", 0, 512); }
+    #[test] fn nt_q8_0_2048() { nt_identity("blk.3.attn_q.weight", 0, 512); }
+    #[test] fn nt_q6k() { nt_identity("output.weight", 100_000, 1024); }
+    #[test] fn nt_f32() { nt_identity("blk.0.ffn_gate_inp.weight", 0, 256); }
+    #[test] fn nt_q8_0_hc_down() { nt_identity("blk.0.hc_attn_down_inject.weight", 0, 260); }
+
+    /// `hc_up_t` == `hc_up` coluna a coluna.
+    #[test] fn nt_hc_up() {
+        let Some(gg) = open() else { return };
+        let t = gg.tensor("blk.0.hc_attn_up.weight").unwrap();
+        let rb = GgmlType::Q6K.row_bytes(256);
+        let mut perm = vec![0u8; t.data.len()];
+        for s in 0..4 { for ee in 0..2048 { perm[(ee * 4 + s) * rb..][..rb].copy_from_slice(&t.data[(s * 2048 + ee) * rb..][..rb]); } }
+        let packed = repack(GgmlType::Q6K, &perm, 8192, 256).unwrap();
+        let _dev = Device::new().unwrap();
+        let (f, s) = (Fast::new().unwrap(), Stream::new().unwrap());
+        let li = rand_vec(260 * 4, 5);
+        let xn = rand_vec(8192 * 4, 6);
+        let (dw, dl, dx) = (upload(&s, &packed).unwrap(), upload(&s, &li).unwrap(), upload(&s, &xn).unwrap());
+        let (a1, i1, an, inn) = (DevBuf::new(2048 * 4).unwrap(), DevBuf::new(16).unwrap(), DevBuf::new(2048 * 16).unwrap(), DevBuf::new(64).unwrap());
+        for nt in 2..=4 {
+            f.hc_up_t(&s, dw.ptr, dl.ptr, dx.ptr, an.ptr, inn.ptr, nt).unwrap();
+            let (ga, gi) = (download(&s, &an, 2048 * nt).unwrap(), download(&s, &inn, 4 * nt).unwrap());
+            for c in 0..nt {
+                f.hc_up(&s, dw.ptr, dl.ptr + (c * 260 * 4) as u64, dx.ptr + (c * 8192 * 4) as u64, a1.ptr, i1.ptr).unwrap();
+                let (wa, wi) = (download(&s, &a1, 2048).unwrap(), download(&s, &i1, 4).unwrap());
+                assert!((0..2048).all(|i| ga[c * 2048 + i].to_bits() == wa[i].to_bits()), "hc_up nt={nt} coluna {c}: a");
+                assert!((0..4).all(|i| gi[c * 4 + i].to_bits() == wi[i].to_bits()), "hc_up nt={nt} coluna {c}: inject");
+            }
+        }
+    }
 
     /// Experts: gate+up concatenados num lancamento (IQ4_XS, x compartilhado) e down (Q4_K, x por expert).
     #[test] fn fast_experts_f32x() { experts(false); }

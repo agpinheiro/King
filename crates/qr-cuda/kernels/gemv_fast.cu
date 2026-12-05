@@ -24,10 +24,10 @@ __device__ __forceinline__ float hsigm(float x) { return 1.0f / (1.0f + expf(-x)
 //   x = li (260 f32 crus do hc_down): usa silu(li[i]/4) para i < 256 e escreve inject = li[256..260]/4;
 //   as linhas estao permutadas (linha e*4+s = linha original s*2048+e), entao os 4 streams de um `e` caem em 4 lanes
 //   vizinhas e a epilogue faz a[e] = 1/4 * sum_s hxn[s,e] * sigmoid(gate) sem escrever o gate.
-template <int TY, bool I8, int WO = 0, int PO = 0, bool HU = false>
+template <int TY, bool I8, int WO = 0, int PO = 0, bool HU = false, int NT = 1>
 __device__ __forceinline__ void body(const u8* __restrict__ w, const int* __restrict__ ids, const float* __restrict__ x,
                                      long long x_stride, float* __restrict__ y, int rows, int U, int J, long long mat_bytes,
-                                     const float* __restrict__ hxn = nullptr, float* __restrict__ ha = nullptr, float* __restrict__ hinj = nullptr) {
+                                     const float* __restrict__ hxn = nullptr, float* __restrict__ ha = nullptr, float* __restrict__ hinj = nullptr, int ydiv = 1) {
     typedef F<TY> Fm;
     constexpr int W = WO ? WO : C<TY>::W, P = PO ? PO : C<TY>::P;
     constexpr int TL = Fm::TL, NW = Fm::NCH * 4;
@@ -36,11 +36,11 @@ __device__ __forceinline__ void body(const u8* __restrict__ w, const int* __rest
     constexpr int XPAD = I8 ? 16 : Fm::PAD * 4;               // bytes de folga por unidade
     constexpr int NSB = Fm::UEL / 32 > 0 ? Fm::UEL / 32 : 1;  // sub-blocos por unidade
     constexpr int DS = 2 * NSB + 1;                           // floats de (d, d*soma) por unidade (+1: sem conflito de banco)
-    extern __shared__ __align__(16) float xs[];
+    extern __shared__ __align__(16) float xs0[];
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int cols = U * Fm::UEL;
     const int xwords = I8 ? ((U * (Fm::UEL + XPAD) + 3) / 4 + U * DS + 3) / 4 * 4 : (U * (Fm::UEL + Fm::PAD) + cols / 32 + 3) / 4 * 4;
-    u8* ring = (u8*)(xs + xwords) + (long long)warp * P * TILE_BYTES;
+    u8* ring = (u8*)(xs0 + (long long)xwords * NT) + (long long)warp * P * TILE_BYTES;
     const int m = ids ? ids[blockIdx.y] : blockIdx.y;
     const u8* wm = w + (long long)m * mat_bytes;
     const int tpj = U >= 32 ? U / 32 : 1, rpj = U >= 32 ? 1 : 32 / U;
@@ -66,7 +66,11 @@ __device__ __forceinline__ void body(const u8* __restrict__ w, const int* __rest
 
     // x -> smem com folga por unidade. f32: nos K-quants tambem as somas de cada sub-bloco de 32 (termo `min`).
     // int8: quantiza cada sub-bloco de 32 (d = amax/127) e guarda d e d*soma(q) (xsum).
-    const float* xg = x + (long long)blockIdx.y * x_stride;
+    // NT colunas: coluna tc em x + tc*x_stride; NT == 1: x + (blockIdx.y/ydiv)*x_stride
+#pragma unroll 1
+    for (int tc = 0; tc < NT; tc++) {
+    float* xs = xs0 + (long long)tc * xwords;
+    const float* xg = NT == 1 ? x + (long long)(blockIdx.y / ydiv) * x_stride : x + (long long)tc * x_stride;
     float* xsum = I8 ? xs + (U * (Fm::UEL + XPAD) + 3) / 4 : xs + U * (Fm::UEL + Fm::PAD);
     // SBU sub-blocos em voo por warp, com as cadeias de shuffle (amax, soma) intercaladas: uma volta por sub-bloco
     // esperava ~300 ns de L2 mais ~350 ciclos de reducao, e o prologo de um x de 8192 elementos passava de 20 us.
@@ -147,11 +151,14 @@ __device__ __forceinline__ void body(const u8* __restrict__ w, const int* __rest
             }
         }
     }
-    if (HU && blockIdx.x == 0 && threadIdx.x < 4) hinj[threadIdx.x] = xg[256 + threadIdx.x] * 0.25f;
+    if (HU && blockIdx.x == 0 && threadIdx.x < 4) hinj[tc * 4 + threadIdx.x] = xg[256 + threadIdx.x] * 0.25f;
+    }
     __syncthreads();
     if (S <= 0) return;
 
-    float acc = 0.f;
+    float acc[NT];
+#pragma unroll
+    for (int tc = 0; tc < NT; tc++) acc[tc] = 0.f;
     const int span = U >= 32 ? 32 : U;
     for (int s = 0; s < S; s++) {
         cp_wait<P - 1>();  // restam P-1 grupos em voo: o tile s ja chegou
@@ -171,32 +178,40 @@ __device__ __forceinline__ void body(const u8* __restrict__ w, const int* __rest
         issue(s + P);
         int it = s % tpj;
         int uu = U >= 32 ? it * 32 + lane : lane % U;
-        if (I8) acc += unit_dot8<TY>(c, t0, t1, (const int*)((const char*)xs + uu * (Fm::UEL + XPAD)), xsum + uu * DS);
-        else acc += unit_dot<TY>(c, t0, t1, xs + uu * (Fm::UEL + Fm::PAD), xsum + uu * (Fm::UEL / 32));
-        if (it == tpj - 1) {
-            for (int o = span / 2; o; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
-            int job = job0 + s / tpj;
-            int row = job * rpj + (U >= 32 ? 0 : lane / U);
-            if (HU) {
-                const int base = lane & ~3;
-                const float xv = row < rows ? hxn[(row & 3) * 2048 + (row >> 2)] : 0.f;
-                float sum = 0.f;
 #pragma unroll
-                for (int q = 0; q < 4; q++) {
-                    const float g = __shfl_sync(0xffffffffu, acc, base + q), xq = __shfl_sync(0xffffffffu, xv, base + q);
-                    sum += xq * hsigm(g);
-                }
-                if ((lane & 3) == 0 && row < rows) ha[row >> 2] = 0.25f * sum;
-            } else if (lane % span == 0 && row < rows) y[(long long)blockIdx.y * rows + row] = acc;
-            acc = 0.f;
+        for (int tc = 0; tc < NT; tc++) {
+            float* xs = xs0 + (long long)tc * xwords;
+            float* xsum = I8 ? xs + (U * (Fm::UEL + XPAD) + 3) / 4 : xs + U * (Fm::UEL + Fm::PAD);
+            if (I8) acc[tc] += unit_dot8<TY>(c, t0, t1, (const int*)((const char*)xs + uu * (Fm::UEL + XPAD)), xsum + uu * DS);
+            else acc[tc] += unit_dot<TY>(c, t0, t1, xs + uu * (Fm::UEL + Fm::PAD), xsum + uu * (Fm::UEL / 32));
+        }
+        if (it == tpj - 1) {
+#pragma unroll
+            for (int tc = 0; tc < NT; tc++) {
+                for (int o = span / 2; o; o >>= 1) acc[tc] += __shfl_xor_sync(0xffffffffu, acc[tc], o);
+                int job = job0 + s / tpj;
+                int row = job * rpj + (U >= 32 ? 0 : lane / U);
+                if (HU) {
+                    const int base = lane & ~3;
+                    const float xv = row < rows ? hxn[tc * 8192 + (row & 3) * 2048 + (row >> 2)] : 0.f;
+                    float sum = 0.f;
+#pragma unroll
+                    for (int q = 0; q < 4; q++) {
+                        const float g = __shfl_sync(0xffffffffu, acc[tc], base + q), xq = __shfl_sync(0xffffffffu, xv, base + q);
+                        sum += xq * hsigm(g);
+                    }
+                    if ((lane & 3) == 0 && row < rows) ha[tc * 2048 + (row >> 2)] = 0.25f * sum;
+                } else if (lane % span == 0 && row < rows) y[((long long)blockIdx.y * NT + tc) * rows + row] = acc[tc];
+                acc[tc] = 0.f;
+            }
         }
     }
 }
 
 #define GEMV(NAME, TY, I8, SUF)                                                                                          \
     extern "C" __global__ void __launch_bounds__(C<TY>::W * 32) gemv_fast##SUF##_##NAME(                                    \
-        const u8* w, const int* ids, const float* x, long long x_stride, float* y, int rows, int U, int J, long long mat_bytes) { \
-        body<TY, I8>(w, ids, x, x_stride, y, rows, U, J, mat_bytes);                                                     \
+        const u8* w, const int* ids, const float* x, long long x_stride, float* y, int rows, int U, int J, long long mat_bytes, int ydiv) { \
+        body<TY, I8>(w, ids, x, x_stride, y, rows, U, J, mat_bytes, nullptr, nullptr, nullptr, ydiv);                                                     \
     }
 GEMV(f32, 0, false, )
 GEMV(q8_0, 8, false, )
@@ -209,12 +224,18 @@ GEMV(q4_k, 12, true, 8)
 GEMV(q5_k, 13, true, 8)
 GEMV(q6_k, 14, true, 8)
 GEMV(iq4_xs, 23, true, 8)
+// NT colunas de x (tokens) por lancamento (so matriz densa: ids = 0, grid.y = 1): coluna tc em x + tc*x_stride, y[tc*rows + r].
+#define GEMVN(NAME, TY, I8, SUF, N)                                                                                          extern "C" __global__ void __launch_bounds__(C<TY>::W * 32) gemv_fast##SUF##_##NAME##_n##N(                                    const u8* w, const int* ids, const float* x, long long x_stride, float* y, int rows, int U, int J, long long mat_bytes, int ydiv) {         body<TY, I8, 0, 0, false, N>(w, ids, x, x_stride, y, rows, U, J, mat_bytes);                                        }
+#define GEMVNS(N) GEMVN(f32, 0, false, , N) GEMVN(q8_0, 8, false, , N) GEMVN(q4_k, 12, false, , N) GEMVN(q5_k, 13, false, , N) GEMVN(q6_k, 14, false, , N) GEMVN(iq4_xs, 23, false, , N) GEMVN(q8_0, 8, true, 8, N) GEMVN(q4_k, 12, true, 8, N) GEMVN(q5_k, 13, true, 8, N) GEMVN(q6_k, 14, true, 8, N) GEMVN(iq4_xs, 23, true, 8, N)
+GEMVNS(2) GEMVNS(3) GEMVNS(4)
 
 extern "C" __global__ void __launch_bounds__(C<14>::W * 32) gemv_fast_q6_k_hcup(
     const u8* w, const int* ids, const float* x, long long x_stride, float* y, int rows, int U, int J, long long mat_bytes,
     const float* hxn, float* ha, float* hinj) {
     body<14, false, 0, 0, true>(w, ids, x, x_stride, y, rows, U, J, mat_bytes, hxn, ha, hinj);
 }
+#define HCUPN(N)                                                                                                             extern "C" __global__ void __launch_bounds__(C<14>::W * 32) gemv_fast_q6_k_hcup_n##N(                                        const u8* w, const int* ids, const float* x, long long x_stride, float* y, int rows, int U, int J, long long mat_bytes,         const float* hxn, float* ha, float* hinj) {                                                                               body<14, false, 0, 0, true, N>(w, ids, x, x_stride, y, rows, U, J, mat_bytes, hxn, ha, hinj);                        }
+HCUPN(2) HCUPN(3) HCUPN(4)
 
 // Variantes (W,P) so para varredura de configuracao (QR_WP=w,p no Rust).
 #define GEMVWP(NAME, TY, I8, SUF, WO, PO)                                                                                    extern "C" __global__ void __launch_bounds__(WO * 32) gemv_fast##SUF##_##NAME##_w##WO##p##PO(                                const u8* w, const int* ids, const float* x, long long x_stride, float* y, int rows, int U, int J, long long mat_bytes) {         body<TY, I8, WO, PO>(w, ids, x, x_stride, y, rows, U, J, mat_bytes);                                                 }

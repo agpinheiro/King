@@ -46,11 +46,18 @@ fn main() {
         if src.extension().is_none_or(|e| e != "cu") { continue; }
         println!("cargo:rerun-if-changed={}", src.display());
         let dst = out.join(src.file_stem().unwrap()).with_extension("cubin");
+        // cubin em dia (mais novo que o .cu e que todos os .cuh): nao recompila (cada nvcc leva ~15 s)
+        let newest = |dir: &Path| fs::read_dir(dir).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "cuh")).filter_map(|e| e.metadata().ok()?.modified().ok()).max();
+        let fresh = fs::metadata(&dst).and_then(|m| m.modified()).ok().is_some_and(|d| {
+            fs::metadata(&src).and_then(|m| m.modified()).is_ok_and(|s| s <= d) && newest(Path::new("kernels")).is_none_or(|h| h <= d)
+        });
+        if !fresh {
         let st = Command::new(&nvcc)
             .args(["-cubin", "-arch=sm_86", "-O3", "-std=c++17", "-lineinfo", "-Xcompiler", "/Zc:preprocessor", "-Ikernels", "-ccbin"])
             .arg(&ccbin).arg("-o").arg(&dst).arg(&src)
             .status().unwrap_or_else(|e| panic!("failed to run {nvcc}: {e}"));
         if !st.success() { panic!("nvcc failed on {}", src.display()); }
+        }
         let stem = src.file_stem().unwrap().to_str().unwrap();
         consts += &format!("pub static {}: &[u8] = include_bytes!(r\"{}\");
 ", stem.to_uppercase(), dst.display());

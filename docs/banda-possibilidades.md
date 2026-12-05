@@ -143,6 +143,10 @@ sempre bufferizados no chip (smem ~8 MB + registradores ~20 MB).
 12. **MTP (F6, em andamento):** mais tokens por passo. Não muda o % por passo, mas aumenta t/s.
 13. **Requantizar o denso:** router F32 → F16 e Q8_0 → Q6_K/Q5_K, −235 a −340 MiB/token. Mais
     t/s, % igual.
+    Checado em 2026-12-05 pelo header: os GGUFs prontos são **mais pesados por token** que o atual
+    (UD-IQ4_XS, ~2.536 MiB estimados). UD-Q4_K_M 3.042, bartowski IQ4_XS 2.948 e Q4_K_S 2.978,
+    UD-Q3_K_XL 2.805: o denso fica em Q8_0. A exceção é o bartowski Q4_0, com 2.129 (−16%), mas em
+    Q4_0/Q4_1/Q5_0, que precisam de kernels novos, e com qualidade a validar. Adiado pelo usuário.
 
 ## 5. Caminho sugerido se a decisão for insistir nos 95%
 

@@ -1,0 +1,11 @@
+/target
+/logs
+/golden
+*.exe
+*.obj
+*.pdb
+*.exp
+*.lib
+*.nsys-rep
+*.sqlite
+__pycache__/

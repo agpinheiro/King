@@ -1,0 +1,147 @@
+# QwenRunner — plano
+
+Runner próprio, Rust + CUDA, só para **Qwen4-35B-A3B (arch `qwen4exp`) numa RTX 3090**, batch 1.
+Não é um framework: um modelo, uma placa, um caminho de decode.
+
+## Requisitos (do usuário)
+
+1. **Overhead baixíssimo.**
+2. **≥95% da largura de banda em uso** durante o decode.
+
+### O que "95%" quer dizer aqui (medido, 2026-12-04)
+
+`tools/bwtest/bwtest.cu`: leitura pura, blocos de 64 KiB a 640 MiB em ordem embaralhada.
+
+| | GB/s |
+|---|---|
+| nominal (9751 MHz × 384 bits) | 936 |
+| **teto real de leitura** (qualquer tamanho de bloco, unroll 1/4/8) | **884** (94,5% do nominal) |
+| memcpy D2D | 808–826 |
+
+95% de 936 = 889 GB/s é **acima do que o hardware entrega**. A régua do projeto é o teto real:
+**meta = ≥840 GB/s efetivos** (95% de 884).
+
+**Banda efetiva** = bytes que o token *precisa* ler/escrever ÷ tempo de parede do token medido no
+host (launch, sync e sampling incluídos). Bytes lidos a mais (releitura, padding) não contam a favor.
+
+### Bytes por token (do GGUF `UD-IQ4_XS`, 40 camadas, sem MTP)
+
+| grupo | MiB |
+|---|---|
+| GDN: `attn_qkv_gate` Q5_K + `ssm_out` Q8_0, ×30 | 758 |
+| experts roteados: 8 de 256, gate/up IQ4_XS + down Q4_K, ×40 | 520 |
+| `output` (vocab 248.320, Q6_K) | 398 |
+| hyper-connections: `hc_{attn,ffn}_{up,down_inject}`, ×40 | 304 |
+| atenção (q/k/v/o) + indexer, ×10 | 301 |
+| shared expert, ×40 | 128 |
+| estado GDN f32, lê + escreve (32 heads × 128 × 128 × 4 B = 2 MiB/camada) | 120 |
+| roteador `ffn_gate_inp` **F32**, ×40 | 80 |
+| `ple_key`/`ple_value` + resto | ~44 |
+| **total, contexto curto** | **~2.650 MiB = 2,78 GB** |
+
+KV e chaves do indexer crescem com o contexto (q4_0: ~5,6 KiB por posição só no KV) — entram no
+numerador quando forem lidos.
+
+**Teto: 318 t/s a 100%, ~302 t/s a 95%**, sem MTP. Hoje o llama.cpp faz ~110 (≈ 330 GB/s, 37%).
+
+### Por que isso obriga a um desenho específico (medido, `tools/bwtest/synctest.cu`)
+
+| fronteira de dependência | custo |
+|---|---|
+| kernel fora de grafo (WDDM) | 9–25 µs |
+| kernel dentro de CUDA graph | 0,86 µs |
+| `grid.sync()` cooperativo | 0,72 µs |
+| barreira com atomics, 1 bloco/SM | 0,63 µs |
+| 1 launch + evento, isolado | 8,2 µs |
+
+Um token tem ~400 dependências (por camada: hc-pre, norm, projeções, mistura GDN/atenção, hc-post,
+roteador, top-k, experts, hc-post). Mesmo a barreira mais barata custa 400 × 0,63 = 0,25 ms = **8%
+de um token de 3,15 ms**, e depois de cada barreira a memória leva ~1 µs para voltar a encher o
+pipeline. Grafo de kernels, por mais fundido que seja, para em ~85%.
+
+**Conclusão de desenho: a leitura de pesos não pode parar nas dependências.** Pesos não dependem da
+ativação; só a conta depende. Então:
+
+- **um kernel persistente por token** (1 bloco/SM, 82 blocos), um launch e um sync por token;
+- dentro dele, **warps produtoras** puxam tiles de peso (cp.async para shared memory, prefetch para
+  o L2) seguindo uma **agenda estática** gerada na carga do modelo, sem esperar nada;
+- **warps consumidoras** esperam só o contador de dependência da tarefa (flag em memória global,
+  sem barreira global) e fazem a conta com o tile que já está no chip;
+- a única leitura que depende de dado é a dos **experts roteados** (precisa do top-k). Enquanto o
+  roteador e o top-k rodam, as produtoras puxam o shared expert e os pesos da próxima camada.
+  82 SMs × ~96 KiB de shared + 6 MiB de L2 ≈ 14 MiB em voo — sobra para cobrir essa janela.
+
+É a ideia dos "megakernels" (Hazy Research, Mirage MPK) aplicada a um modelo só, com agenda fixa.
+Risco declarado: ninguém publicou 95% fim-a-fim num token de decode. 95% é atingível por GEMV
+isolado (o bwtest mostra); fechar a conta inteira depende de esconder as fases que não são de
+streaming (top-k, recorrência GDN, atenção, sampling) atrás das leituras.
+
+## Decisões
+
+| decisão | escolha | por quê |
+|---|---|---|
+| host | Rust, `cudarc` (driver API), kernels `.cu` compilados pelo `build.rs` com nvcc → cubin `sm_86` | sem runtime C++ no meio; controle total de launch |
+| formato | GGUF continua sendo a **fonte**; na carga os pesos são **re-arrumados** (mesmos bits quantizados, layout em tiles do kernel) | sem requantizar não há perda nova e a comparação com o llama.cpp vale; re-tiling dá leitura 100% coalescida |
+| requantização | **fora** até a fase 6 | mudar bits muda qualidade; primeiro provar a banda com os bits de hoje |
+| PLE (tabela n-gram, 160M linhas IQ4_NL, 10,7 GiB) | fica na RAM, **pinned + mapeada**; o megakernel calcula os 16 hashes e lê as 16 linhas (16 × 72 B) direto pelo PCIe enquanto a camada 0 roda | só a camada 1 usa PLE (`docs/qwen4exp-forward.md` §4), então a latência do PCIe some atrás da camada 0 e o host não entra no caminho crítico. Fallback: gather na CPU + cópia de 8 KiB, se pinar 10,7 GiB não for viável |
+| sampling | na GPU (argmax/top-k/top-p) dentro do kernel; o host só recebe o id | sem round-trip de logits (vocab 248k × 4 B ≈ 1 MiB) |
+| crates | **um crate** `qwen-runner` com módulos; divide só se doer | ponytail: sem abstração antes da hora |
+| prefill | kernels separados de GEMM com tensor core (dequant → mma), depois do decode | o decode é o requisito; prefill é outra física (compute-bound) |
+
+## Fases (cada uma com portão medido)
+
+**F0 — Régua.** ✅ teto 884 GB/s; custo de fronteira 0,63–0,86 µs; bytes/token 2,78 GB.
+
+Pontos do forward que mudam o desenho (detalhe em `docs/qwen4exp-forward.md`):
+- Não há norm por camada nem `output_norm`: o resíduo são **4 streams `[2048, 4]`** e cada mixer,
+  FFN e a cabeça começam por um "HC mix" (RMS por stream → `silu(down@x/4)` → `up@` → sigmoid →
+  média) e terminam num "HC combine" com 4 escalares de injeção. São as dependências curtas que
+  mais aparecem por camada: o alvo número 1 da sobreposição.
+- GDN: a cabeça q/k usada é `h % 16` (não `h/2`); o gate da norm é sigmoid, não SiLU.
+- Atenção: q e gate vêm intercalados por head em `attn_q`; IMROPE n_rot 64 seções [11,11,10,0].
+- Indexer QSA em toda camada de atenção: pools de 4 posições, top 512 pools + cauda. **Abaixo de
+  ~2.048 tokens é exatamente atenção densa causal** — F2–F4 podem ignorá-lo; ele entra em F5.
+- O roteador é softmax top-8 renormalizado; o shared expert tem gate `sigmoid(dot(...))`.
+
+Dúvidas abertas herdadas da spec (§9) que F1 resolve empiricamente comparando com os dumps:
+desempate do top-k, `swiglu_clamp`/escalas ausentes do GGUF (assumidos default), posições y/x do
+IMROPE em texto = `pos`, alinhamento (h, token) do MTP após draft rejeitado.
+
+**F1 — Referência dourada.** Patch/ferramenta no llama.cpp que despeja os tensores intermediários
+(por camada: entrada hc, saída da mistura, roteador/top-k, saída da camada; logits) de um prompt
+fixo em `.npy`. Também 1.000 tokens greedy de referência.
+*Portão:* dumps reproduzíveis bit a bit entre duas execuções.
+
+**F2 — Forward correto, sem pressa.** GGUF + mmap, tokenizer, um kernel simples por operação,
+dequant ingênuo, tudo f32. Compara camada a camada com F1.
+*Portão:* cos ≥ 0,999 por camada; top-1 dos logits igual em ≥ 99% de 1.000 posições; greedy de 256
+tokens idêntico ao llama.cpp (ou a divergência explicada pelo q8_1 das ativações do llama.cpp).
+
+**F3 — GEMV no teto.** Um kernel por formato (IQ4_XS, Q4_K, Q5_K, Q6_K, Q8_0, BF16, F32) e por
+forma real do modelo, sobre o layout re-arrumado.
+*Portão:* cada um ≥ 860 GB/s isolado (97% do teto), saída idêntica à de F2.
+
+**F4 — Megakernel.** Agenda estática, produtoras/consumidoras, flags de dependência, experts com
+prefetch pós-top-k, sampling na GPU.
+*Portão:* **≥ 840 GB/s efetivos ≈ 300 t/s** em contexto curto, greedy igual ao de F2.
+Medidas intermediárias valem: ≥ 85% já é 2,6× o llama.cpp de hoje.
+
+**F5 — Contexto e prefill.** KV q4_0 + chaves do indexer, top-k 2048 do indexer, prefill com
+tensor cores em chunks (o TDR do Windows mata kernel > 2 s), cache de prompt.
+*Portão:* recall a 96k; prefill ≥ llama.cpp (~3.900 t/s pp512).
+
+**F6 — MTP e servidor.** Cabeça `blk.40` com verificação de 2–3 tokens no mesmo passo (pesos densos
+lidos uma vez); endpoint OpenAI `/v1/chat/completions` com streaming, depois `/v1/messages`.
+Só aqui avaliar requantizar a parte densa (2,0 GiB em Q5/Q6/Q8): cada GiB a menos é +40% de teto,
+mas exige PPL/KLD contra o original.
+*Portão:* > 400 t/s com MTP em prosa.
+
+## Como medir sempre igual
+
+- `qwen-runner bench`: N tokens greedy, imprime t/s, bytes/token da agenda e **% de 884 GB/s**.
+- nsys só para diagnóstico; o número do portão é o tempo de parede do host.
+- Mesmos prompts do `E:\DEV\turboquant\bench-ab.py` para comparar com o llama-server.
+
+## Fora do escopo
+
+Outros modelos, outras GPUs, batch > 1, multi-GPU, CPU offload, visão/áudio, Linux.

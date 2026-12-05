@@ -177,13 +177,20 @@ lidos uma vez); endpoint OpenAI `/v1/chat/completions` com streaming, depois `/v
 Só aqui avaliar requantizar a parte densa (2,0 GiB em Q5/Q6/Q8): cada GiB a menos é +40% de teto,
 mas exige PPL/KLD contra o original.
 *Portão:* > 400 t/s com MTP em prosa.
-*F6a/F6b medido (2026-12-05, greedy, 320 tokens, 3 prompts, saída idêntica ao greedy normal token a token):* aceitação do MTP
-por profundidade 59-83% / 36-64% / 13-34%; tokens por passo 1,59-2,52. Mas a verificação em lote NÃO amortiza: os pesos
-densos são lidos uma vez, porém os experts são ~8T matrizes distintas (cada token escolhe os seus), então T tokens custam
-~T passos de experts. Verificação T=2: 10,7-13,5 ms (contra 6,8-8,2 ms de um token); T=3 15-20 ms; T=4 20-24 ms.
-Resultado: n=1 110/112/148 t/s, n=2 86/84/125, n=3 71/69/99 contra 137/122/147 do greedy normal (prosa dura/média/fácil):
-MTP é neutro no melhor caso e perde nos outros. O portão de 400 t/s é inalcançável por esse caminho; só voltaria a valer
-com experts compartilhados entre os tokens do lote (rascunho que reaproveite o roteamento) ou com o megakernel.
+*F6a/F6b medido (2026-12-05, greedy, 320 tokens, 3 prompts, saida identica ao greedy normal token a token):* aceitacao do MTP
+por profundidade 59-83% / 36-64%; tokens por passo 1,59-1,83 (n=1) e 1,85-2,37 (n=2). A primeira versao da verificacao
+custava 10,7-13,5 ms em T=2 porque cada operacao por token era lancada T vezes (hc_norm, hc_split, hc_pre, moe_route, dot,
+moe_out, hc_post_norm, GDN, atencao, snapshots, embed, PLE): o gargalo era o numero de nos do grafo e o comprimento da
+cadeia, nao os bytes dos experts. Agora cada operacao e um unico lancamento sobre as T colunas (gridDim.y, ou laco interno
+nas recorrencias GDN/PLE com snapshot por posicao), aritmetica por coluna identica. Verificacao (ms): T=1 6,6; T=2 8,9;
+T=3 11,9; T=4 14,4 (decode normal 7,0). T=2/T=1 = 1,35x (meta 1,2x nao atingida). nsys em T=2: ~877 nos, soma dos kernels
+8,6 ms; os kernels densos ficam so ~13% mais lentos com 2 colunas, mas os de expert custam mais (iq4_xs gate-up 31,8 us
+contra 21,1 us; q4_k down 14,7 contra 11,7 us; ~+1,5 ms por verificacao, pois 16 matrizes de expert distintas sao lidas),
+fora ~0,7 ms de host e 1,5 ms por passo de rascunho MTP.
+Resultado (t/s, prosa dura/media/facil; greedy normal 133,7/121,4/102,6 nesta rodada, 147 limpo na facil): n=1
+138,3/139,6/162,5 (1,03x/1,15x/1,58x); n=2 110,1/117,4/140,6 (0,82x/0,97x/1,37x). n=1 e o otimo; ganho real 1,0-1,15x
+em prosa dificil e ~1,1-1,5x em texto facil. O portao de 400 t/s e inalcancavel por esse caminho (teto realista ~1,5x do
+greedy, ~220 t/s); so voltaria com o megakernel ou experts compartilhados entre os tokens do lote.
 
 ## Como medir sempre igual
 

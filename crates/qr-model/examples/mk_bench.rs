@@ -115,6 +115,83 @@ fn main() {
                 println!("variante {var} warps {nw}: {} ciclos/rep; parede {:.2} us/rep => {:.2} GHz efetivo", c[0], tw.elapsed().as_secs_f64() * 1e6 / reps as f64, c[0] as f64 / (tw.elapsed().as_secs_f64() * 1e9 / reps as f64));
             }
         }
+        "tl" => {
+            // linha do tempo de 1 token: eventos por SM e por tarefa, relativos ao instante em que o x da tarefa fica pronto
+            let _lock = Lock::take();
+            let st: usize = a.get(1).and_then(|v| v.parse().ok()).unwrap_or(120);
+            let nn: usize = a.get(2).and_then(|v| v.parse().ok()).unwrap_or(16);
+            let rc = Rc { mode: M_TL | ev("MK_MODE", 0), ..Rc::default() };
+            mk.reset(&s).unwrap();
+            for _ in 0..3 { mk.token(&s, &rc).unwrap(); }
+            s.sync().unwrap();
+            mk.clear_tl(&s).unwrap();
+            mk.token(&s, &rc).unwrap();
+            s.sync().unwrap();
+            let v = mk.timeline(&s).unwrap();
+            let nsm = mk.nsm; let nt = mk.tasks.len();
+            let g = |sm: usize, t: usize, e: usize| v[(sm * 640 + t) * 32 + e];
+            let col = |t: usize, e: usize| -> Vec<u64> { (0..nsm).map(|sm| g(sm, t, e)).filter(|&x| x != 0).collect() };
+            let mx = |t: usize, e: usize| col(t, e).into_iter().max().unwrap_or(0);
+            let mn = |t: usize, e: usize| col(t, e).into_iter().min().unwrap_or(0);
+            let med = |t: usize, e: usize| { let mut c = col(t, e); c.sort(); if c.is_empty() { 0 } else { c[c.len() / 2] } };
+            // instante em que o x da tarefa fica disponivel: flag do run_x; no caso de dependencia do top-k, o fim do top-k
+            let ready = |t: usize| -> u64 {
+                let r = mx(t, 10); if r != 0 { return r; }
+                mk.tasks[t].dep.iter().filter(|&&d| d >= 0).map(|&d| { let d = d as usize; if mk.tasks[d].kind == 3 { mx(d, 5) } else { mx(d, 6) } }).max().unwrap_or(0)
+            };
+            let o = mn(st, 2) as i64;
+            let us = |x: u64| if x == 0 { f64::NAN } else { (x as i64 - o) as f64 / 1e3 };
+            println!("# globaltimer: resolucao 1.024 us. Tempos absolutos em us desde o 1o 'comeca esperar' da tarefa {st}");
+            println!("# R = x pronto (flag); colunas: espera0(med) | R | visto(max) | estagios(min..max) | release(max) | listeners(max) | pos(max) | run_x dur | ult.chegou->run_x | R-liberacao(t-1)");
+            let mut prev_rel = 0u64;
+            for t in st..(st + nn).min(nt) {
+                if mk.tasks[t].kind == 3 { println!("{t:4} {:<18} topk: deps vistas (min..max) {:8.1} {:8.1}  pronto {:8.1}", mk.meta[t].name, us(mn(t, 4)), us(mx(t, 4)), us(mx(t, 5))); continue; }
+                let r = ready(t);
+                let x9 = mx(t, 9); let x10 = mx(t, 10); let x8 = mx(t, 8);
+                println!("{t:4} {:<18} {:8.1} | R {:8.1} | visto {:8.1} | est {:8.1}..{:8.1} | rel {:8.1} | lis {:8.1} | pos {:8.1} | runx {:5.1} | arr->runx {:5.1} | R-rel(t-1) {:6.1} | runx: init {:5.1} carga+red {:5.1} fim-xfast {:5.1} generico-pre {:5.1} | sonda ld {:5.1} fim tid0 {:5.1} fence {:5.1}",
+                    mk.meta[t].name, us(med(t, 2)), us(r), us(mx(t, 3)), us(mn(t, 5)), us(mx(t, 5)), us(mx(t, 6)), us(mx(t, 7)), us(mx(t, 11)),
+                    if x10 != 0 { (x10 as i64 - x9 as i64) as f64 / 1e3 } else { f64::NAN }, if x9 != 0 { (x9 as i64 - x8 as i64) as f64 / 1e3 } else { f64::NAN },
+                    if prev_rel != 0 { (r as i64 - prev_rel as i64) as f64 / 1e3 } else { f64::NAN },
+                    if x9 != 0 && mx(t, 12) != 0 { (mx(t, 12) as i64 - x9 as i64) as f64 / 1e3 } else { f64::NAN },
+                    if mx(t, 13) != 0 { (mx(t, 13) as i64 - mx(t, 12) as i64) as f64 / 1e3 } else { f64::NAN },
+                    if mx(t, 14) != 0 { (mx(t, 14) as i64 - mx(t, 13).max(mx(t, 12)) as i64) as f64 / 1e3 } else { f64::NAN },
+                    if mx(t, 15) != 0 { (mx(t, 15) as i64 - mx(t, 12) as i64) as f64 / 1e3 } else { f64::NAN },
+                    if mx(t, 17) != 0 { (mx(t, 17) as i64 - mx(t, 12) as i64) as f64 / 1e3 } else { f64::NAN },
+                    if mx(t, 16) != 0 { (mx(t, 16) as i64 - mx(t, 12) as i64) as f64 / 1e3 } else { f64::NAN },
+                    if mx(t, 18) != 0 { (mx(t, 18) as i64 - mx(t, 14) as i64) as f64 / 1e3 } else { f64::NAN });
+                prev_rel = mx(t, 6);
+            }
+            // prefetch: o cp.async de cada tarefa foi emitido antes de o consumidor comecar a esperar / ver o x?
+            let (mut tot, mut pre_w, mut pre_x) = (0usize, 0usize, 0usize);
+            let mut early: Vec<i64> = vec![];
+            for t in 0..nt { for sm in 0..nsm {
+                let (a0, a2, a3) = (g(sm, t, 0), g(sm, t, 2), g(sm, t, 3));
+                if a0 == 0 || a3 == 0 { continue; }
+                tot += 1; if a0 <= a2 { pre_w += 1; } if a0 <= a3 { pre_x += 1; }
+                early.push(a3 as i64 - a0 as i64);
+            } }
+            early.sort();
+            println!("# prefetch: cp.async antes de comecar a esperar {pre_w}/{tot}; antes de ver o x {pre_x}/{tot}; antecedencia (x visto - pedido) us: p10 {:.1} med {:.1} p90 {:.1}", early[early.len()/10] as f64/1e3, early[early.len()/2] as f64/1e3, early[early.len()*9/10] as f64/1e3);
+            // somas por token, por componente (tarefas que tem tudo)
+            let (mut s_stage, mut s_imb, mut s_rel, mut s_lis, mut s_runx, mut s_arr, mut s_vis, mut s_gap, mut s_nt) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0usize);
+            for t in 0..nt {
+                if mk.tasks[t].kind == 3 || col(t, 5).is_empty() { continue; }
+                let r = ready(t); if r == 0 { continue; }
+                s_nt += 1;
+                s_vis += (mx(t, 3) as i64 - r as i64) as f64 / 1e3;           // x pronto -> ultima SM ve
+                s_stage += (mn(t, 5) as i64 - mx(t, 3) as i64) as f64 / 1e3;  // vista -> 1a SM termina (prologo + estagios da mais rapida)
+                s_imb += (mx(t, 5) as i64 - mn(t, 5) as i64) as f64 / 1e3;    // 1a -> ultima SM termina
+                s_rel += (mx(t, 6) as i64 - mx(t, 5) as i64) as f64 / 1e3;    // ultima termina -> ultimo release
+                s_lis += (mx(t, 7) as i64 - mx(t, 6) as i64) as f64 / 1e3;    // release -> listeners
+                let x9 = mx(t, 9); let x10 = mx(t, 10); let x8 = mx(t, 8);
+                if x10 != 0 { s_runx += (x10 as i64 - x9 as i64) as f64 / 1e3; s_arr += (x9 as i64 - x8 as i64) as f64 / 1e3; }
+                let _ = &mut s_gap;
+            }
+            let first = (0..nt).map(|t| mn(t, 2)).filter(|&x| x != 0).min().unwrap();
+            let last = (0..nt).map(|t| mx(t, 11)).max().unwrap();
+            println!("# soma sobre {s_nt} tarefas (us/token): x-pronto->visto(max) {s_vis:.0} | visto->1a SM termina {s_stage:.0} | desequilibrio (1a->ultima termina) {s_imb:.0} | ultima termina->ultimo release {s_rel:.0} | release->listeners {s_lis:.0} | run_x {s_runx:.0} | ultimo chegou->run_x ini {s_arr:.0}");
+            println!("# token inteiro (1o wait -> ultimo pos-tarefa): {:.0} us", (last - first) as f64 / 1e3);
+        }
         "prof" => {
             // perfil da SM 0 por nome de tarefa (media entre camadas), 1 token apos aquecer; fases em us a ~1.7 GHz
             let _lock = Lock::take();
@@ -152,9 +229,12 @@ fn main() {
             if cmd == "time" {
                 println!("# (a) so streaming / decomposicao / (b) cadeia em 1 lancamento / (c) 1 lancamento por tarefa");
                 go(&mut mk, "(a) streaming puro (sem deps/prologo/conta)", Rc { mode: M_NODEPS | M_NOPRO | M_NOCOMP, ..base }, false);
+                go(&mut mk, "(a-self) 16 warps, ld.global.nc, sem anel", Rc { mode: M_SELF | M_NODEPS, ..base }, false);
                 go(&mut mk, "(a2) + conta dos estagios (sem deps, sem prologo)", Rc { mode: M_NODEPS | M_NOPRO, ..base }, false);
                 go(&mut mk, "(a3) + prologos (sem esperar deps)", Rc { mode: M_NODEPS, ..base }, false);
                 go(&mut mk, "(b) cadeia completa, 1 lancamento", base, false);
+                go(&mut mk, "(b+) cadeia com nanosleep nos spins dos produtores/aux", Rc { mode: M_PSLEEP, ..base }, false);
+                go(&mut mk, "(b++) x montado na smem e publicado em rajadas", Rc { mode: M_XSTG, ..base }, false);
                 go(&mut mk, "(c) 1 lancamento por tarefa", base, true);
             } else {
                 for (cw, pw, ns) in [(8, 7, 8), (4, 11, 8), (4, 11, 4), (2, 13, 8), (1, 14, 8), (8, 7, 16)] {

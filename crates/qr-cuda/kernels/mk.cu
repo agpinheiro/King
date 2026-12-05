@@ -19,7 +19,7 @@ typedef unsigned long long u64;
 enum { K_GEMV = 0, K_GDN = 1, K_ATTN = 2, K_TOPK = 3 };
 enum { P_LOAD = 0, P_HCN, P_HCN_C1, P_HCN_C2, P_PRE, P_SILU, P_GDNOUT, P_SWIGLU };
 enum { FL_EXPERT = 1, FL_STORE = 2, FL_ARGMAX = 4, FL_STORETOPK = 8, FL_XP = 16 };
-enum { M_NODEPS = 1, M_NOPRO = 2, M_NOCOMP = 4, M_DBG = 8, M_EXPPF_OFF = 16, M_L2ONLY = 32, M_NOPF_NEXT = 64, M_PROF = 128, M_NOSTREAM = 256, M_XOLD = 512, M_XGEN = 1024 };
+enum { M_NODEPS = 1, M_NOPRO = 2, M_NOCOMP = 4, M_DBG = 8, M_EXPPF_OFF = 16, M_L2ONLY = 32, M_NOPF_NEXT = 64, M_PROF = 128, M_NOSTREAM = 256, M_XOLD = 512, M_XGEN = 1024, M_TL = 2048, M_SELF = 4096, M_PSLEEP = 8192, M_XSTG = 16384 };
 
 // Espelhado em mk.rs::Task (repr(C), 192 B).
 struct Task {
@@ -35,6 +35,7 @@ struct Task {
 };
 static_assert(sizeof(Task) == 192, "Task layout");
 
+#define TLN 640
 struct Cfg {
     int cw, pw, ns, mode, poll, l2_ahead, t_lo, t_hi, xbytes, t_only;  // t_only >= 0: so essa tarefa corre (as de t_lo..t_only-1 so servem ao TOPK)
     unsigned epoch;
@@ -44,6 +45,7 @@ struct Cfg {
     unsigned long long* best;  // [2]: argmax do token (epoch&1)
     const int* listen;         // [tarefa*4+i]: tarefas GEMV cujo x e montado quando esta termina (-1 = fim)
     unsigned char* xg;         // x pronto por tarefa (layout da smem), stride XGS
+    unsigned long long* tl;    // linha do tempo (M_TL): [sm][TLN tarefas][16] globaltimer ns
 };
 
 struct Hdr {
@@ -54,8 +56,19 @@ struct Hdr {
     int ids[8];
     float tw[8];
     float stats[64];
+    unsigned long long* tlp;  // M_TL: log (ou nulo) e linha corrente, para as sub-etapas de run_x
+    int tlrow;
 };
 static_assert(sizeof(Hdr) <= 1024, "Hdr");
+__device__ __forceinline__ void tlh(Hdr* h, int e) {
+    if (h->tlp) { unsigned long long g; asm volatile("mov.u64 %0, %globaltimer;" : "=l"(g)); h->tlp[((long long)blockIdx.x * TLN + h->tlrow) * 32 + e] = g; }
+}
+
+// linha do tempo: 1 store de 8 B por evento por SM (M_TL). Eventos: 0 pedido do 1o cp.async, 1 1o tile chegou, 2 comeca a esperar, 3 x visto pronto,
+// 4 prologo feito, 5 estagios feitos, 6 release feito, 7 listeners feitos, 8 ultimo a chegar (na linha da dependente), 9 run_x inicio, 10 run_x fim (flag), 11 fim do pos-tarefa
+__device__ __forceinline__ void tls(const Cfg& C, int t, int e) {
+    if (C.mode & M_TL) { unsigned long long g; asm volatile("mov.u64 %0, %globaltimer;" : "=l"(g)); C.tl[((long long)blockIdx.x * TLN + t) * 32 + e] = g; }
+}
 
 // ---------------- primitivas ----------------
 __device__ __forceinline__ u32 ld_acq(const u32* p) { u32 v; asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory"); return v; }
@@ -103,6 +116,7 @@ __device__ bool mb_wait(const Cfg& C, u64* b, u32 parity, int code, int info = 0
     long long t0 = clock64();
     for (int it = 0;; it++) {
         if (mb_try(b, parity)) return true;
+        if (C.mode & M_PSLEEP) __nanosleep(40);
         if ((it & 63) == 63) {
             if (is_bad(C)) return false;
             if (clock64() - t0 > TIMEOUT_CYC) { fail(C, code, info); return false; }
@@ -112,6 +126,7 @@ __device__ bool mb_wait(const Cfg& C, u64* b, u32 parity, int code, int info = 0
 __device__ bool smem_ge(const Cfg& C, volatile int* p, int target, int code) {
     long long t0 = clock64();
     for (int it = 0; *p < target; it++) {
+        if (C.mode & M_PSLEEP) __nanosleep(40);
         if ((it & 63) == 63) {
             if (is_bad(C)) return false;
             if (clock64() - t0 > TIMEOUT_CYC) { fail(C, code); return false; }
@@ -541,8 +556,24 @@ __device__ void do_topk(const Task& T, Hdr* h, int lane) {
 }
 
 
-// x de uma tarefa montado por UM SM com todas as leituras globais emitidas de uma vez (1 ida a L2), soma de quadrados
-// acumulada dos proprios registradores (sem reler), amax/soma int8 por redux.sync. So nx == 1 e modos sem estado extra.
+// x de uma tarefa montado por UM SM (nx == 1). Duas passadas em pedacos de CH sub-blocos: a 1a so acumula a soma de quadrados
+// (os valores nao sobrevivem a passada: nada vai para a pilha, que com a L1 quase toda cedida a smem custava ~0,6 us por reload),
+// a 2a rele (L2) e normaliza/quantiza. amax/soma int8 por redux.sync.
+template <int PRO> struct XL { static constexpr int NS = PRO == P_PRE ? 4 : 1; static constexpr int CH = PRO == P_PRE ? 2 : 8; static constexpr bool RED = PRO == P_PRE || PRO == P_HCN || PRO == P_HCN_C1 || PRO == P_HCN_C2; };
+
+template <int PRO>
+__device__ __forceinline__ void xload(const Pv& pv, const float* zs, int e, float (&o0)[XL<PRO>::NS], float (&o1)[XL<PRO>::NS], float (&o2)[XL<PRO>::NS]) {
+    if (PRO == P_PRE) {
+#pragma unroll
+        for (int q = 0; q < 4; q++) { o0[q] = ldf(pv.p0, q * 2048 + e); o1[q] = ldf(pv.p1, q * 2048 + e); o2[q] = ldf(pv.p2, q * 2048 + e); }
+    } else if (PRO == P_HCN || PRO == P_HCN_C1 || PRO == P_HCN_C2) {
+        float r = ldf(pv.p0, e);
+        if (PRO == P_HCN_C1) r += ldf(pv.p2, e & 2047) * 2.f * sigm(ldf(pv.p3, e >> 11));
+        if (PRO == P_HCN_C2) r += zs[e & 2047] * 2.f * sigm(ldf(pv.p3, e >> 11));
+        o0[0] = r; o1[0] = ldf(pv.p1, e);
+    } else o0[0] = ldf(pv.p0, e);
+}
+
 template <int TY, bool I8, int PRO>
 __device__ void xfast_p(const Task& T, Hdr* h, float* zs, float* xs, int cwid, int cw, int lane, bool wr, int tid) {
     typedef F<TY> Fm;
@@ -551,69 +582,126 @@ __device__ void xfast_p(const Task& T, Hdr* h, float* zs, float* xs, int cwid, i
     constexpr int NSB = Fm::UEL / 32 > 0 ? Fm::UEL / 32 : 1;
     constexpr int DS = 2 * NSB + 1;
     constexpr int UN = PRO == P_PRE ? 8 : (PRO == P_HCN || PRO == P_HCN_C1 || PRO == P_HCN_C2) ? 32 : 8;
-    constexpr int NS = PRO == P_PRE ? 4 : 1;
+    constexpr int NS = XL<PRO>::NS, CH = XL<PRO>::CH;
     const int cols = T.cols, nsbt = cols / 32;
     const Pv pv = mkpv(T);
     float* const out4 = (float*)T.p[4];
     float* ss = h->stats + 16;
     float* xsum = I8 ? xs + ((cols / Fm::UEL) * (Fm::UEL + XPAD) + 3) / 4 : xs + (cols / Fm::UEL) * (Fm::UEL + Fm::PAD);
-    float o0[UN][NS], o1[UN][NS], o2[UN][NS];
-    float acc[4] = {0, 0, 0, 0};
+    if (XL<PRO>::RED) {
+        float acc[4] = {0, 0, 0, 0};
+#pragma unroll 1
+        for (int c = 0; c < UN; c += CH) {
+            float o0[CH][NS], o1[CH][NS], o2[CH][NS];
 #pragma unroll
-    for (int u = 0; u < UN; u++) {
-        const int sb = cwid + u * cw;
-        if (sb < nsbt) {
-            const int e = sb * 32 + lane;
-            if (PRO == P_PRE) {
+            for (int j = 0; j < CH; j++) {
+                const int sb = cwid + (c + j) * cw;
+                if (sb < nsbt) xload<PRO>(pv, zs, sb * 32 + lane, o0[j], o1[j], o2[j]);
+            }
 #pragma unroll
-                for (int q = 0; q < 4; q++) { o0[u][q] = ldf(pv.p0, q * 2048 + e); o1[u][q] = ldf(pv.p1, q * 2048 + e); o2[u][q] = ldf(pv.p2, q * 2048 + e); acc[q] += o0[u][q] * o0[u][q]; }
-            } else if (PRO == P_HCN || PRO == P_HCN_C1 || PRO == P_HCN_C2) {
-                float r = ldf(pv.p0, e);
-                if (PRO == P_HCN_C1) r += ldf(pv.p2, e & 2047) * 2.f * sigm(ldf(pv.p3, e >> 11));
-                if (PRO == P_HCN_C2) r += zs[e & 2047] * 2.f * sigm(ldf(pv.p3, e >> 11));
-                o0[u][0] = r; o1[u][0] = ldf(pv.p1, e);
-                const int st = e >> 11;
+            for (int j = 0; j < CH; j++) {
+                const int sb = cwid + (c + j) * cw;
+                if (sb < nsbt) {
+                    const int st = (sb * 32 + lane) >> 11;
 #pragma unroll
-                for (int q = 0; q < 4; q++) acc[q] += q == st ? r * r : 0.f;
-            } else o0[u][0] = ldf(pv.p0, e);
-        }
-    }
-    if (PRO == P_PRE || PRO == P_HCN || PRO == P_HCN_C1 || PRO == P_HCN_C2) {
-#pragma unroll
-        for (int q = 0; q < 4; q++) { const float a = wsum(acc[q]); if (lane == 0) atomicAdd(&ss[q], a); }
-        cbar(cw);
-    }
-#pragma unroll
-    for (int u = 0; u < UN; u++) {
-        const int sb = cwid + u * cw;
-        if (sb < nsbt) {
-            const int e = sb * 32 + lane;
-            float x, raw = 0.f;
-            if (PRO == P_PRE) {
-                float a = 0.f;
-#pragma unroll
-                for (int q = 0; q < 4; q++) a += o0[u][q] * rsqrtf(ss[q] * (1.f / 2048.f) + 1e-6f) * o1[u][q] * sigm(o2[u][q]);
-                x = a * 0.25f; raw = x;
-            } else if (PRO == P_HCN || PRO == P_HCN_C1 || PRO == P_HCN_C2) {
-                x = o0[u][0] * rsqrtf(ss[e >> 11] * (1.f / 2048.f) + 1e-6f) * o1[u][0]; raw = o0[u][0];
-            } else x = PRO == P_SILU ? o0[u][0] * sigm(o0[u][0]) : o0[u][0];
-            if (wr && (PRO == P_HCN_C1 || PRO == P_HCN_C2 || PRO == P_PRE)) out4[e] = raw;
-            if (I8) {
-                float am = __uint_as_float(__reduce_max_sync(0xffffffffu, __float_as_uint(fabsf(x))));
-                float d = am / 127.f, id = d ? 1.f / d : 0.f;
-                int q = (int)roundf(x * id);
-                int qs = __reduce_add_sync(0xffffffffu, q);
-                ((signed char*)xs)[(e / Fm::UEL) * (Fm::UEL + XPAD) + e % Fm::UEL] = (signed char)q;
-                if (lane == 0) { int uq = sb / NSB, ib = sb % NSB; xsum[uq * DS + 2 * ib] = d; xsum[uq * DS + 2 * ib + 1] = d * (float)qs; }
-            } else {
-                xs[(e / Fm::UEL) * (Fm::UEL + Fm::PAD) + e % Fm::UEL] = x;
-                if (KQ) {
-                    float t = x;
-                    for (int o = 16; o; o >>= 1) t += __shfl_xor_sync(0xffffffffu, t, o);
-                    if (lane == 0) xsum[sb] = t;
+                    for (int q = 0; q < 4; q++) acc[q] += PRO == P_PRE ? o0[j][q] * o0[j][q] : (q == st ? o0[j][0] * o0[j][0] : 0.f);
                 }
             }
         }
+#pragma unroll
+        for (int q = 0; q < 4; q++) { const float a = wsum(acc[q]); if (lane == 0) atomicAdd(&ss[q], a); }
+        cbar(cw);
+        if (tid == 0) tlh(h, 13);
+    }
+#pragma unroll 1
+    for (int c = 0; c < UN; c += CH) {
+        float o0[CH][NS], o1[CH][NS], o2[CH][NS];
+#pragma unroll
+        for (int j = 0; j < CH; j++) {
+            const int sb = cwid + (c + j) * cw;
+            if (sb < nsbt) xload<PRO>(pv, zs, sb * 32 + lane, o0[j], o1[j], o2[j]);
+        }
+#pragma unroll
+        for (int j = 0; j < CH; j++) {
+            const int sb = cwid + (c + j) * cw;
+            if (sb < nsbt) {
+                const int e = sb * 32 + lane;
+                float x, raw = 0.f;
+                if (PRO == P_PRE) {
+                    float a = 0.f;
+#pragma unroll
+                    for (int q = 0; q < 4; q++) a += o0[j][q] * rsqrtf(ss[q] * (1.f / 2048.f) + 1e-6f) * o1[j][q] * sigm(o2[j][q]);
+                    x = a * 0.25f; raw = x;
+                } else if (PRO == P_HCN || PRO == P_HCN_C1 || PRO == P_HCN_C2) {
+                    x = o0[j][0] * rsqrtf(ss[e >> 11] * (1.f / 2048.f) + 1e-6f) * o1[j][0]; raw = o0[j][0];
+                } else x = PRO == P_SILU ? o0[j][0] * sigm(o0[j][0]) : o0[j][0];
+                if (wr && (PRO == P_HCN_C1 || PRO == P_HCN_C2 || PRO == P_PRE)) out4[e] = raw;
+                if (I8) {
+                    float am = __uint_as_float(__reduce_max_sync(0xffffffffu, __float_as_uint(fabsf(x))));
+                    float d = am / 127.f, id = d ? 1.f / d : 0.f;
+                    int q = (int)roundf(x * id);
+                    int qs = __reduce_add_sync(0xffffffffu, q);
+                    ((signed char*)xs)[(e / Fm::UEL) * (Fm::UEL + XPAD) + e % Fm::UEL] = (signed char)q;
+                    if (lane == 0) { int uq = sb / NSB, ib = sb % NSB; xsum[uq * DS + 2 * ib] = d; xsum[uq * DS + 2 * ib + 1] = d * (float)qs; }
+                } else {
+                    xs[(e / Fm::UEL) * (Fm::UEL + Fm::PAD) + e % Fm::UEL] = x;
+                    if (KQ) {
+                        float t = x;
+                        for (int o = 16; o; o >>= 1) t += __shfl_xor_sync(0xffffffffu, t, o);
+                        if (lane == 0) xsum[sb] = t;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Mistura HC (4 streams x 2048 = 8192) em int8, 256 threads: cada thread 8 float4 (coalescidos), tudo emitido de uma vez; soma de quadrados por
+// stream por warp + atomico de smem; 1 so cbar; amax/soma por bloco de 32 = 8 threads vizinhas (3 shuffles); saidas em palavras de 4 int8.
+template <int TY, int PRO>
+__device__ void xhc(const Task& T, Hdr* h, const float* zs, float* xs, int cw, int lane, bool wr, int tid) {
+    typedef F<TY> Fm;
+    constexpr int XPAD = 16, NSB = Fm::UEL / 32 > 0 ? Fm::UEL / 32 : 1, DS = 2 * NSB + 1;
+    const Pv pv = mkpv(T);
+    float* const out4 = (float*)T.p[4];
+    float* ss = h->stats + 16;
+    float* xsum = xs + ((8192 / Fm::UEL) * (Fm::UEL + XPAD) + 3) / 4;
+    float4 r[8], w[8];
+#pragma unroll
+    for (int j = 0; j < 8; j++) { const int e = (j * 256 + tid) * 4; r[j] = __ldcg((const float4*)((const float*)pv.p0 + e)); w[j] = __ldcg((const float4*)((const float*)pv.p1 + e)); }
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+        const int e = (j * 256 + tid) * 4;
+        if (PRO == P_HCN_C1 || PRO == P_HCN_C2) {
+            float4 q;
+            if (PRO == P_HCN_C1) q = __ldcg((const float4*)((const float*)pv.p2 + (e & 2047)));
+            else q = *(const float4*)(zs + (e & 2047));
+            const float g = 2.f * sigm(ldf(pv.p3, j >> 1));
+            r[j].x += q.x * g; r[j].y += q.y * g; r[j].z += q.z * g; r[j].w += q.w * g;
+            if (wr) ((float4*)out4)[e >> 2] = r[j];
+        }
+    }
+    float acc[4] = {0, 0, 0, 0};
+#pragma unroll
+    for (int j = 0; j < 8; j++) acc[j >> 1] += r[j].x * r[j].x + r[j].y * r[j].y + r[j].z * r[j].z + r[j].w * r[j].w;
+#pragma unroll
+    for (int q = 0; q < 4; q++) { const float a = wsum(acc[q]); if (lane == 0) atomicAdd(&ss[q], a); }
+    cbar(cw);
+    if (tid == 0) tlh(h, 13);
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+        const int e = (j * 256 + tid) * 4;
+        const float rs = rsqrtf(ss[j >> 1] * (1.f / 2048.f) + 1e-6f);
+        const float v0 = r[j].x * rs * w[j].x, v1 = r[j].y * rs * w[j].y, v2 = r[j].z * rs * w[j].z, v3 = r[j].w * rs * w[j].w;
+        float am = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+        am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 1)); am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 2)); am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 4));
+        const float d = am / 127.f, id = d ? 1.f / d : 0.f;
+        const int q0 = (int)roundf(v0 * id), q1 = (int)roundf(v1 * id), q2 = (int)roundf(v2 * id), q3 = (int)roundf(v3 * id);
+        int qs = q0 + q1 + q2 + q3;
+        qs += __shfl_xor_sync(0xffffffffu, qs, 1); qs += __shfl_xor_sync(0xffffffffu, qs, 2); qs += __shfl_xor_sync(0xffffffffu, qs, 4);
+        const unsigned pk = (unsigned)(q0 & 255) | (unsigned)(q1 & 255) << 8 | (unsigned)(q2 & 255) << 16 | (unsigned)(q3 & 255) << 24;
+        *(unsigned*)((signed char*)xs + (e / Fm::UEL) * (Fm::UEL + XPAD) + e % Fm::UEL) = pk;
+        if ((tid & 7) == 0) { const int sb = e >> 5, uq = sb / NSB, ib = sb % NSB; xsum[uq * DS + 2 * ib] = d; xsum[uq * DS + 2 * ib + 1] = d * (float)qs; }
     }
 }
 
@@ -621,9 +709,12 @@ template <int TY, bool I8>
 __device__ __forceinline__ bool xfast(const Task& T, Hdr* h, float* zs, float* xs, int cwid, int cw, int lane, bool wr, int tid) {
     const int nsbt = T.cols / 32;
     switch (T.pro) {
-    case P_HCN: if (nsbt > 32 * cw) return false; xfast_p<TY, I8, P_HCN>(T, h, zs, xs, cwid, cw, lane, wr, tid); return true;
-    case P_HCN_C1: if (nsbt > 32 * cw) return false; xfast_p<TY, I8, P_HCN_C1>(T, h, zs, xs, cwid, cw, lane, wr, tid); return true;
-    case P_HCN_C2: if (nsbt > 32 * cw) return false; xfast_p<TY, I8, P_HCN_C2>(T, h, zs, xs, cwid, cw, lane, wr, tid); return true;
+    case P_HCN: if constexpr (I8) if (cw == 8 && T.cols == 8192) { xhc<TY, P_HCN>(T, h, zs, xs, cw, lane, wr, tid); return true; }
+        if (nsbt > 32 * cw) return false; xfast_p<TY, I8, P_HCN>(T, h, zs, xs, cwid, cw, lane, wr, tid); return true;
+    case P_HCN_C1: if constexpr (I8) if (cw == 8 && T.cols == 8192) { xhc<TY, P_HCN_C1>(T, h, zs, xs, cw, lane, wr, tid); return true; }
+        if (nsbt > 32 * cw) return false; xfast_p<TY, I8, P_HCN_C1>(T, h, zs, xs, cwid, cw, lane, wr, tid); return true;
+    case P_HCN_C2: if constexpr (I8) if (cw == 8 && T.cols == 8192) { xhc<TY, P_HCN_C2>(T, h, zs, xs, cw, lane, wr, tid); return true; }
+        if (nsbt > 32 * cw) return false; xfast_p<TY, I8, P_HCN_C2>(T, h, zs, xs, cwid, cw, lane, wr, tid); return true;
     case P_PRE: if (nsbt > 8 * cw) return false; xfast_p<TY, I8, P_PRE>(T, h, zs, xs, cwid, cw, lane, wr, tid); return true;
     case P_SILU: if (nsbt > 8 * cw) return false; xfast_p<TY, I8, P_SILU>(T, h, zs, xs, cwid, cw, lane, wr, tid); return true;
     case P_LOAD: if (nsbt > 8 * cw) return false; xfast_p<TY, I8, P_LOAD>(T, h, zs, xs, cwid, cw, lane, wr, tid); return true;
@@ -653,15 +744,31 @@ __device__ bool xfast_dispatch(const Task& T, Hdr* h, float* zs, float* xs, int 
 __device__ void run_x(const Cfg& C, Hdr* h, int L, float* zs, int tid, int wid, int cw, int lane) {
     const Task TL = C.tasks[L];
     float* xs = (float*)(C.xg + (long long)L * XGS);
+    if (tid == 0) h->tlrow = L;
     if (!(C.mode & M_XGEN)) {
         if (tid < 32) h->stats[16 + tid] = 0.f;
         if (TL.pro == P_HCN_C2) pre_pass(TL, h, zs, tid, wid, cw, lane, true);  // so o z do roteador
         else cbar(cw);
-        if (xfast_dispatch(TL, h, zs, xs, wid, cw, lane, TL.flags & FL_STORE, tid)) { cbar(cw); if (tid == 0) { __threadfence(); red_rel(C.done + (long long)L * 32 + 2); } return; }
+        if (tid == 0) { tlh(h, 12); float v0 = ldf(TL.p[0], 0); asm volatile("" :: "f"(v0) : "memory"); tlh(h, 17); }
+        // x montado na smem (xb esta livre: os estagios desta SM ja acabaram) e publicado de uma vez em rajadas de 16 B
+        float* xl = (C.mode & M_XSTG) ? zs - (C.xbytes / 4 - 2048) : xs;
+        if (xfast_dispatch(TL, h, zs, xl, wid, cw, lane, TL.flags & FL_STORE, tid)) {
+            if (tid == 0) tlh(h, 16);
+            cbar(cw);
+            if (C.mode & M_XSTG) {
+                const uint4* sx = (const uint4*)xl; uint4* gx = (uint4*)xs;
+                for (int i = tid; i < TL.xwords / 4; i += cw * 32) __stcg(gx + i, sx[i]);
+                cbar(cw);
+            }
+            if (tid == 0) { tlh(h, 14); __threadfence(); tlh(h, 18); red_rel(C.done + (long long)L * 32 + 2); }
+            return;
+        }
     }
     pre_pass(TL, h, zs, tid, wid, cw, lane);
+    if (tid == 0) tlh(h, 15);
     xprep_dispatch(TL, h->stats + 16, zs, xs, wid, cw, lane, TL.flags & FL_STORE, nullptr);
     cbar(cw);
+    if (tid == 0) tlh(h, 14);
     if (tid == 0) { __threadfence(); red_rel(C.done + (long long)L * 32 + 2); }
 }
 
@@ -684,10 +791,12 @@ __device__ void consumer(const Cfg& C, Hdr* h, float* xb, u8* ring, int wid, int
         // 1. dependencias (so a thread 0; as demais esperam na barreira)
         const bool xmode = !nodeps && !(C.mode & M_XOLD) && C.t_only < 0;
         const bool xp = xmode && (T.flags & FL_XP);  // x montado uma vez pelo ultimo SM a chegar (run_x)
+        if (tid == 0) tls(C, t, 2);
         if (!nodeps && tid == 0) {
             if (xp) wait_done_at(C, C.done + (long long)t * 32 + 2, C.epoch, t);
             else for (int d = 0; d < 3; d++) if (T.dep[d] >= 0) wait_done(C, T.dep[d], (u32)C.tasks[T.dep[d]].need * C.epoch);
         }
+        if (tid == 0) tls(C, t, 3);
         cbar(cw);
         if (prof) pb = clock64();
         if (tid == 0) h->started = t + 1;
@@ -720,6 +829,7 @@ __device__ void consumer(const Cfg& C, Hdr* h, float* xb, u8* ring, int wid, int
             }
         }
         cbar(cw);
+        if (tid == 0) tls(C, t, 4);
         if (prof) pc = clock64();
         // 3. estagios
         u64 bk = 0;
@@ -737,6 +847,7 @@ __device__ void consumer(const Cfg& C, Hdr* h, float* xb, u8* ring, int wid, int
             if (l2only) { int nb; sl = stage_src(T, g, h->ids, nb); }
             else {
                 if (!(C.mode & M_NOSTREAM) && !mb_wait(C, &h->full[slot], (u32)((q / ns) & 1), 3000 + t, (int)q)) continue;
+                if (k == 0 && lane == 0) tls(C, t, 1);
                 sl = ring + (long long)slot * SLOT;
             }
             DBGW(t, (int)q, 2);
@@ -762,7 +873,9 @@ __device__ void consumer(const Cfg& C, Hdr* h, float* xb, u8* ring, int wid, int
         // 4. sinaliza a tarefa (um incremento por SM)
         if (prof) pd = clock64();
         cbar(cw);
+        if (tid == 0) tls(C, t, 5);
         if (!nodeps && tid == 0) red_rel(C.done + (long long)t * 32);
+        if (tid == 0) tls(C, t, 6);
         if (xmode) {  // ultimo SM a terminar esta tarefa monta o x dos dependentes (todas as warps consumidoras)
             if (tid == 0) {
                 int k = 0;
@@ -775,15 +888,20 @@ __device__ void consumer(const Cfg& C, Hdr* h, float* xb, u8* ring, int wid, int
                     if (atom_add_acqrel(C.done + (long long)L * 32 + 1) + 1 == tot * C.epoch) h->xrun[k++] = L;
                 }
                 for (; k < 4; k++) h->xrun[k] = -1;
+                tls(C, t, 7);
+                for (int i = 0; i < k; i++) tls(C, h->xrun[i], 8);
             }
             cbar(cw);
             for (int i = 0; i < 4; i++) {
                 const int L = h->xrun[i];
                 if (L < 0) break;
+                if (tid == 0) tls(C, L, 9);
                 run_x(C, h, L, zs, tid, wid, cw, lane);
+                if (tid == 0) tls(C, L, 10);
             }
             if (cw > 0) cbar(cw);  // xrun reutilizado na proxima tarefa
         }
+        if (tid == 0) tls(C, t, 11);
         if (prof) { int* d_ = C.err + 8000 + t * 8; d_[0] = (int)(pb - pa); d_[1] = (int)(pc - pb); d_[2] = (int)(pd - pc); d_[3] = (int)(clock64() - pd); d_[4] = pp ? (int)(pp - pb) : 0; d_[5] = ((volatile int*)h->stats)[56]; d_[6] = ((volatile int*)h->stats)[57]; d_[7] = ((volatile int*)h->stats)[58]; }
     }
 }
@@ -817,6 +935,7 @@ __device__ void producer(const Cfg& C, Hdr* h, u8* ring, int p, int lane, int sm
                 }
                 DBGW(t, (int)q, 12);
                 u8* dst = ring + (long long)slot * SLOT;
+                if (k == 0 && lane == 0) tls(C, t, 0);
                 for (int i = lane * 16; i < nb; i += 512) cp16(dst + i, src + i);
                 cp_arrive(&h->full[slot]);
                 __syncwarp();
@@ -846,6 +965,7 @@ __device__ void aux(const Cfg& C, Hdr* h, int lane, int sm, int nsm) {
             const u32* dp = C.done + (long long)T.dep[0] * 32;
             long long t0 = clock64();
             while ((long)ld_acq(dp) < tgt) {
+                if (C.mode & M_PSLEEP) __nanosleep(100);
                 if (is_bad(C)) return;
                 if (clock64() - t0 > 2 * TIMEOUT_CYC) { fail(C, 6000 + tt); return; }  // maior que as demais: o erro que importa e o da espera que travou
                 if (C.l2_ahead > 0) {
@@ -863,9 +983,33 @@ __device__ void aux(const Cfg& C, Hdr* h, int lane, int sm, int nsm) {
                 }
             }
         }
+        if (lane == 0) tls(C, tt, 4);
         do_topk(T, h, lane);
-        if (lane == 0) h->ready = tt + 1;
+        if (lane == 0) { h->ready = tt + 1; tls(C, tt, 5); }
     }
+}
+
+// (a) sem divisao produtor/consumidor: as 16 warps leem seus proprios estagios com ld.global.nc, 18 loads de 16 B em voo por thread
+__device__ void self_stream(const Cfg& C, Hdr* h, int gw, int lane, int sm, int nsm) {
+    long q = 0;
+    uint4 sink = make_uint4(0, 0, 0, 0);
+    for (int t = C.t_lo; t < C.t_hi; t++) {
+        const Task T = C.tasks[t];
+        if (T.kind == K_TOPK) continue;
+        int s0, s1;
+        stage_range(T, sm, nsm, s0, s1);
+        for (int k = 0; k < s1 - s0; k++, q++) {
+            if ((q & 15) != gw) continue;
+            int nb;
+            const u8* src = stage_src(T, s0 + k, h->ids, nb);
+            uint4 r[18];
+#pragma unroll
+            for (int j = 0; j < 18; j++) { const int i = (j * 32 + lane) * 16; r[j] = i < nb ? __ldcs((const uint4*)(src + i)) : make_uint4(0, 0, 0, 0); }
+#pragma unroll
+            for (int j = 0; j < 18; j++) { sink.x ^= r[j].x; sink.y ^= r[j].y; sink.z ^= r[j].z; sink.w ^= r[j].w; }
+        }
+    }
+    if ((sink.x ^ sink.y ^ sink.z ^ sink.w) == 0x9e3779b9u) C.err[5] = 1;
 }
 
 extern "C" __global__ void __launch_bounds__(512, 1) mk_run(Cfg C) {
@@ -876,11 +1020,12 @@ extern "C" __global__ void __launch_bounds__(512, 1) mk_run(Cfg C) {
     const int wid = threadIdx.x >> 5, lane = threadIdx.x & 31, sm = blockIdx.x, nsm = gridDim.x;
     if (threadIdx.x == 0) {
         for (int i = 0; i < C.ns; i++) { mb_init(&h->full[i], 32); mb_init(&h->empty[i], 1); }
-        h->ready = 0; h->started = 0; h->consumed = 0;
+        h->ready = 0; h->started = 0; h->consumed = 0; h->tlp = (C.mode & M_TL) ? C.tl : nullptr; h->tlrow = 0;
         for (int i = 0; i < C.ns; i++) h->issued[i] = 0;
         if (sm == 0 && C.t_lo == 0) C.best[(C.epoch + 1) & 1] = 0;
     }
     __syncthreads();
+    if (C.mode & M_SELF) { self_stream(C, h, wid, lane, sm, nsm); return; }
     if (wid < C.cw) consumer(C, h, xb, ring, wid, lane, sm, nsm);
     else if (wid < C.cw + C.pw) producer(C, h, ring, wid - C.cw, lane, sm, nsm);
     else aux(C, h, lane, sm, nsm);

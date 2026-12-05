@@ -33,6 +33,7 @@ fn main() -> Result<(), String> {
     let (mut prompt, mut n, mut ctx, mut check) = (None, 128usize, 4096usize, None);
     let mut model = qr_model::MODEL.to_string();
     let (mut ppl, mut chunks) = (None::<String>, 4usize);
+    let mut dump_lp = None::<String>;
     while let Some(k) = a.next() {
         let mut v = || a.next().ok_or(format!("{k} precisa de valor"));
         match k.as_str() {
@@ -41,6 +42,7 @@ fn main() -> Result<(), String> {
             "--ctx" => ctx = v()?.parse().map_err(|_| "--ctx")?,
             "--check" => check = Some(v()?),
             "--ppl" => ppl = Some(v()?),
+            "--dump-lp" => dump_lp = Some(v()?),
             "--chunks" => chunks = v()?.parse().map_err(|_| "--chunks")?,
             "--model" => model = v()?,
             _ => return Err(format!("argumento desconhecido {k}")),
@@ -65,12 +67,14 @@ fn main() -> Result<(), String> {
         // igual ao llama-perplexity: tokeniza (o vocab Qwen nao adiciona BOS), chunks de `ctx` tokens, estado zerado por
         // chunk, so a segunda metade (posicoes ctx/2 .. ctx-2, alvo = token seguinte) entra no NLL.
         let text = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
+        let text: String = text.chars().filter(|&c| c as u32 != 13).collect(); // llama-perplexity le em modo texto no Windows: CRLF vira LF
         let toks = tok.encode(&text, true);
         if toks.len() < (chunks + std::env::var("QR_PPL_SKIP").ok().and_then(|v| v.parse().ok()).unwrap_or(0)) * ctx { return Err(format!("{} tokens < {chunks} x {ctx}", toks.len())); }
         let first = ctx / 2;
         std::fs::write("logs/ppl-ours-tokens.txt", format!("{:?}", &toks[..chunks * ctx])).ok();
         let (mut nll, mut nll2, mut count) = (0f64, 0f64, 0usize);
         let mut all: Vec<f64> = vec![];
+        let mut lpw = dump_lp.as_ref().map(|p| std::io::BufWriter::new(std::fs::File::create(p).expect("dump-lp")));
         let t0 = Instant::now();
         let skip: usize = std::env::var("QR_PPL_SKIP").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
         for c in skip..skip + chunks {
@@ -84,6 +88,7 @@ fn main() -> Result<(), String> {
                     let mx = l.iter().cloned().fold(f32::MIN, f32::max) as f64;
                     let lse = l.iter().map(|&x| (x as f64 - mx).exp()).sum::<f64>().ln() + mx;
                     let v = lse - l[ch[pos + 1] as usize] as f64;
+                    if let Some(w) = lpw.as_mut() { for &x in l.iter() { w.write_all(&((x as f64 - lse) as f32).to_le_bytes()).ok(); } }
                     nll += v; nll2 += v * v; count += 1; cn += v; cc += 1; all.push(v);
                 }
             }

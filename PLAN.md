@@ -20,6 +20,8 @@ Não é um framework: um modelo, uma placa, um caminho de decode.
 
 95% de 936 = 889 GB/s é **acima do que o hardware entrega**. A régua do projeto é o teto real:
 **meta = ≥840 GB/s efetivos** (95% de 884).
+**Revista em 2026-12-05 com o usuário: ~80% (≈ 700 GB/s)**, depois da rodada 4 do megakernel e da
+revisão independente (ver F4); 95% fica como teto teórico.
 
 **Banda efetiva** = bytes que o token *precisa* ler/escrever ÷ tempo de parede do token medido no
 host (launch, sync e sampling incluídos). Bytes lidos a mais (releitura, padding) não contam a favor.
@@ -139,7 +141,7 @@ hc_down em f32 (precisa de smem dinâmica > 48 KiB pela FFI).
 
 **F4 — Megakernel.** Agenda estática, produtoras/consumidoras, flags de dependência, experts com
 prefetch pós-top-k, sampling na GPU.
-*Portão:* **≥ 840 GB/s efetivos ≈ 300 t/s** em contexto curto, greedy igual ao de F2.
+*Portão:* ~~≥ 840 GB/s~~ → **~80% de 884 (≈ 700 GB/s)** por passo em contexto curto (revisto 2026-12-05), greedy igual ao de F2.
 Medidas intermediárias valem: ≥ 85% já é 2,6× o llama.cpp de hoje.
 F4a (referência sem megakernel) 2026-12-05: pesos repacked + `gemv_fast` + **um CUDA graph por
 token** (~1.600 nós) → **~125 t/s, 7,8–8,1 ms/token, ~350 GB/s = ~40% de 884**. Bytes/token medidos

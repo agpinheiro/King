@@ -123,11 +123,11 @@ impl<'a> PleTable<'a> {
 /// Pesos da camada PLE (blk.<il>) na GPU + o estado da conv (9 vetores `nrm` anteriores, por sequencia).
 pub struct PleGpu {
     _m: Module, mv: Function, inj: Function, mv_t: Function, inj_t: Function,
-    key_w: DevBuf, val_w: DevBuf, nk: DevBuf, nq: DevBuf, nc: DevBuf, conv_w: DevBuf, pub(crate) hist: DevBuf,
+    pub(crate) key_w: DevBuf, pub(crate) val_w: DevBuf, pub(crate) nk: DevBuf, pub(crate) nq: DevBuf, pub(crate) nc: DevBuf, pub(crate) conv_w: DevBuf, pub(crate) hist: DevBuf,
     pub(crate) emb: DevBuf, key: DevBuf, value: DevBuf,
     /// Saidas de depuracao do ultimo `step`: gate [4], gated [8192], silu(conv) [8192].
     pub gate: DevBuf, pub gated: DevBuf, pub conv: DevBuf,
-    eps: f32,
+    pub(crate) eps: f32,
 }
 
 impl PleGpu {

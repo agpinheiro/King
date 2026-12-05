@@ -1,0 +1,25 @@
+S6 no modelo real (QR_MK=2), branch f4-s6int, 2026-12-05. generate --bench 300 --ctx 1024, RTX 3090, mesma sessao.
+VRAM: graph carregado 3,1-3,4 GiB livres; copias por colunas Q8_0 560 MiB; com S6 2,2-2,4 GiB livres (minimo 1,5).
+
+velocidade (us/token: media | mediana; t/s da media)
+  graph                      6515 | 6544   153,5 t/s   (repeticao 6593 | 6562)
+  S6 f32                     5427 | 5324   184,3 t/s   (repeticoes 5464, 5362, 5424)
+  S6 QR_S6_X8R=1 (linhas)    5087 | 5050   196,6 t/s
+  S6 QR_S6_X8C=1 (colunas)   5327 | 5159   187,7 t/s
+  S6 X8R + X8C               5155 | 5000   194,0 t/s
+  (a 1a execucao depois de outra carga sai com cauda de host; os numeros acima sao da 2a)
+
+portoes
+  PPL (novel.txt, ctx 1024, 20 chunks; graph 5,3253, tolerancia 0,13): f32 5,3387; X8R 5,3456; X8C 5,3431; X8R+X8C 5,3646
+  top-1 em 300 tokens contra o greedy do graph: S6 f32 290; X8R 291; X8C 290; X8R+X8C 290; S4 292; QR_SLOW 289
+  R por camada contra QR_SLOW (48 tokens, QR_RDUMP/QR_RREF): argmax 46/48 (S4 45/48); pior cosseno 0,727 na camada 32,
+    posicao 43, igual ao do S4 (0,728): divergencia do caminho rapido, nao do S6. Contra o graph (12 tokens): >= 0,983.
+  determinismo: 300 ids iguais em 2 execucoes e com QR_S6_PERT=1 (atrasos antes de cada arrive); NLL por token do PPL
+    identico com e sem atrasos (10220 tokens, 5 casas)
+  cargo test --release: tudo passa; --mtp 1,2 no graph: greedy especulativo == greedy normal
+
+perfil f32 (QR_S6_PROF=1, us por token, media dos 64 SMs; 5296 dentro do lancamento, ~130 de host)
+  cabeca output.weight 504 | GDN linhas q/k 325 + v/z 529 | experts linhas gate/up 810 + down no lugar 353
+  HC (2 misturas x 40: combine, hc_down, li/lo, hc_up, x e esperas E1/E2) ~1130
+  GDN estado 155, ssm_out colunas 353, rms 78 | atencao: linhas 370, scores 38, softmax+V 38, attn_output 127
+  esperas: E6 209, E5 + top-k 157, E4 45 | router 60

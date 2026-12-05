@@ -1,0 +1,19 @@
+# erro do x em int8 (dp4a) nas pecas Q8_0 contra o caminho f32, -DFID=15 -DX8=2: so a camada L usa int8, entradas identicas ate ali
+=== [-DX8M=3] linhas e colunas
+# conferencia: argmax 209564; 4 repeticoes (2 com atrasos aleatorios antes de cada arrive): 0 divergentes; sem sincronia diverge: sim (o teste enxerga corrida)
+# x sintetico (a, f): erro rms relativo da quantizacao int8 medio 5.950e-03, pior 6.254e-03; max|x| / rms medio 4.8, pior 6.6
+# erro int8 x f32, y do GDN (beta/alpha + ssm_out)       : rms relativo medio 8.068e-03, pior camada 8.990e-03; max |erro| / rms 3.563e-02
+# erro int8 x f32, y da atencao (q, k/v, gate, attn_out) : rms relativo medio 6.939e-03, pior camada 7.731e-03; max |erro| / rms 2.819e-02
+# erro int8 x f32, z do MoE (so o shared muda)           : rms relativo medio 1.038e-02, pior camada 1.267e-02; max |erro| / rms 4.936e-02
+=== [-DX8M=1] so linhas (q, k/v, gate, beta/alpha, gate/up do shared)
+# conferencia: argmax 209564; 4 repeticoes (2 com atrasos aleatorios antes de cada arrive): 0 divergentes; sem sincronia diverge: sim (o teste enxerga corrida)
+# x sintetico (a, f): erro rms relativo da quantizacao int8 medio 5.954e-03, pior 6.305e-03; max|x| / rms medio 4.8, pior 6.6
+# erro int8 x f32, y do GDN (beta/alpha + ssm_out)       : rms relativo medio 4.528e-04, pior camada 1.622e-03; max |erro| / rms 6.193e-03
+# erro int8 x f32, y da atencao (q, k/v, gate, attn_out) : rms relativo medio 5.248e-03, pior camada 6.181e-03; max |erro| / rms 2.168e-02
+# erro int8 x f32, z do MoE (so o shared muda)           : rms relativo medio 7.164e-03, pior camada 9.840e-03; max |erro| / rms 3.773e-02
+=== [-DX8M=2] so colunas (ssm_out, attn_out, down do shared)
+# conferencia: argmax 209564; 4 repeticoes (2 com atrasos aleatorios antes de cada arrive): 0 divergentes; sem sincronia diverge: sim (o teste enxerga corrida)
+# x sintetico (a, f): erro rms relativo da quantizacao int8 medio 5.950e-03, pior 6.254e-03; max|x| / rms medio 4.8, pior 6.6
+# erro int8 x f32, y do GDN (beta/alpha + ssm_out)       : rms relativo medio 8.039e-03, pior camada 9.012e-03; max |erro| / rms 3.658e-02
+# erro int8 x f32, y da atencao (q, k/v, gate, attn_out) : rms relativo medio 4.504e-03, pior camada 4.694e-03; max |erro| / rms 1.744e-02
+# erro int8 x f32, z do MoE (so o shared muda)           : rms relativo medio 7.339e-03, pior camada 8.894e-03; max |erro| / rms 3.738e-02

@@ -1,0 +1,41 @@
+# S1: esteira sem sync; 82 SMs; livre 22.79 GiB
+# pesos sinteticos: 665.9 MiB (camada gdn 39.92, attn 40.48, cabeca 401.6, pools 104.0); y 10.2 MiB
+variante                            ms(best)   ms(med)     GB/s     %884  %884med
+# --- x int8: 2523.9 MiB lidos + 60.0 MiB escritos por token (minimo a 884 GB/s: 3.065 ms); desbalanceamento de prefixo max 50.9 KB, final 47.4 KB
+esteira (rot, g=wid*NSM+sm)            3.275     3.281    827.4    93.6%    93.4%
+# corretude esteira (rot, g=wid*NSM+sm): nao escritos 0, divergentes da referencia (bit a bit) 0
+  idem, 4 tokens/lancamento            3.252     3.261    833.2    94.2%    94.0%
+sem rotacao (g=wid*NSM+sm)             3.782     3.792    716.5    81.0%    80.8%
+# corretude sem rotacao (g=wid*NSM+sm): nao escritos 0, divergentes da referencia (bit a bit) 0
+sem rotacao, g=sm*16+wid               3.440     3.457    787.7    89.1%    88.7%
+# corretude sem rotacao, g=sm*16+wid: nao escritos 0, divergentes da referencia (bit a bit) 0
+rot, g=sm*16+wid                       3.254     3.267    832.6    94.2%    93.8%
+# corretude rot, g=sm*16+wid  : nao escritos 0, divergentes da referencia (bit a bit) 0
+so transporte (NOCOMP)                 3.217     3.225    842.1    95.3%    95.0%
+so conta (NODRAM, 1 MiB)               2.358     2.377   1148.9   130.0%   129.0%
+# --- x regra mk.rs: 2523.9 MiB lidos + 60.0 MiB escritos por token (minimo a 884 GB/s: 3.065 ms); desbalanceamento de prefixo max 50.9 KB, final 47.4 KB
+esteira (rot, g=wid*NSM+sm)            3.258     3.271    831.5    94.1%    93.7%
+# corretude esteira (rot, g=wid*NSM+sm): nao escritos 0, divergentes da referencia (bit a bit) 0
+  idem, 4 tokens/lancamento            3.270     3.286    828.5    93.7%    93.3%
+sem rotacao (g=wid*NSM+sm)             3.917     3.969    691.7    78.3%    77.2%
+# corretude sem rotacao (g=wid*NSM+sm): nao escritos 0, divergentes da referencia (bit a bit) 0
+sem rotacao, g=sm*16+wid               3.489     3.529    776.6    87.9%    86.9%
+# corretude sem rotacao, g=sm*16+wid: nao escritos 0, divergentes da referencia (bit a bit) 0
+rot, g=sm*16+wid                       3.278     3.293    826.6    93.5%    93.1%
+# corretude rot, g=sm*16+wid  : nao escritos 0, divergentes da referencia (bit a bit) 0
+so transporte (NOCOMP)                 3.201     3.257    846.4    95.8%    94.1%
+so conta (NODRAM, 1 MiB)               2.408     2.416   1125.0   127.3%   126.9%
+# --- x f32: 2523.9 MiB lidos + 60.0 MiB escritos por token (minimo a 884 GB/s: 3.065 ms); desbalanceamento de prefixo max 50.9 KB, final 47.4 KB
+esteira (rot, g=wid*NSM+sm)            3.379     3.391    801.8    90.7%    90.4%
+# corretude esteira (rot, g=wid*NSM+sm): nao escritos 0, divergentes da referencia (bit a bit) 0
+  idem, 4 tokens/lancamento            3.792     3.915    714.5    80.8%    78.3%
+sem rotacao (g=wid*NSM+sm)             4.450     4.507    608.8    68.9%    68.0%
+# corretude sem rotacao (g=wid*NSM+sm): nao escritos 0, divergentes da referencia (bit a bit) 0
+sem rotacao, g=sm*16+wid               4.014     4.185    675.0    76.4%    73.2%
+# corretude sem rotacao, g=sm*16+wid: nao escritos 0, divergentes da referencia (bit a bit) 0
+rot, g=sm*16+wid                       3.684     3.766    735.4    83.2%    81.4%
+# corretude rot, g=sm*16+wid  : nao escritos 0, divergentes da referencia (bit a bit) 0
+so transporte (NOCOMP)                 3.219     3.232    841.6    95.2%    94.8%
+so conta (NODRAM, 1 MiB)               2.802     2.930    967.1   109.4%   104.6%
+# linha do tempo (us): inicio dos SMs espalhado em 1.0; fim dos warps entre 2905.1 e 3262.5 (lancamento 3269.6)
+# warp 0 do SM 0, inicio de cada camada (us): 0:1 4:280 8:518 12:818 16:1097 20:1370 24:1626 28:1896 32:2194 36:2482 40:2790

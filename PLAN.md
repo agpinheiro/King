@@ -169,7 +169,15 @@ liberação (~2 ms). Mesmo zerando o x a estimativa é ~9 ms, pior que o graph. 
 **5,09 ms com x int8 nas linhas (`QR_S6_X8R=1`, 197 t/s)** contra 6,52 ms (153 t/s) do graph. PPL f32 5,3387,
 int8 linhas 5,3456 (graph 5,3253 ±0,13); top-1 290–291/300; testes passam. Um lançamento por token: imune
 a carga de CPU no host (com o rust-analyzer reindexando, o graph caiu para 12 ms e o King Engine ficou em
-5,03). Pendentes para virar padrão: MTP sobre o King Engine e contexto > 2048 (indexer QSA). Detalhes em
+5,03). **Contexto > 2048 (branch `ke-ctx`, 2026-12-05):** de pos 2048 em diante roda `s6_run_long`
+(mesmo corpo, template), com atenção densa por flash-decoding por cabeça kv: os 32 SMs de cada kv dividem
+as posições, leem K/V uma vez para as 8 cabeças q, parciais em L2 e combine em cada SM. O "salto de 3 ms"
+era o PLE no host (16 page faults por token no shard mmapado), resolvido com `PrefetchVirtualMemory` das
+16 linhas (prep 1877 → ~300 µs em texto frio, ~60 µs quente). Mediana X8R, King/graph: 4k 5,56/10,57 ms,
+8k 6,23/14,65, 11k 6,01/17,72, 16k 6,22, 31k 7,3–7,5 (o graph para em 12000 células). Inclinação ~52 µs/1k
+posições contra ~22 do limite de bytes; custo fixo do `s6_run_long` ~+330 µs. ctx 1024 inalterado
+(5042 contra 5041 µs). PPL ctx 4096: 4,4585 f32 e 4,4626 X8R (graph 4,4818). mkdiff 8192: top-1 7784/8192,
+cos médio ≥0,989. Sem referência acima de 12000. Pendente para virar padrão: MTP sobre o King Engine. Detalhes em
 `docs/banda-possibilidades.md` §12–14 e `tools/probe/results/s6_int.txt`.
 **MTP sobre o King Engine (branch `ke-mtp`, 2026-12-05): parado no portão do verify, não integrado.** Protótipo
 (commits `eba1319` e `58ca92f`, revertidos na ponta da branch; `QR_S6_NC=2/3`): linhas, cabeça e top-k com T colunas

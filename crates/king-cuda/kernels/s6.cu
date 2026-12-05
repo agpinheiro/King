@@ -9,7 +9,8 @@
 //  - GDN: g = eb/4 (cabeca q/k), c = eb%4: linhas q/k [32c, 32c+32) da cabeca g, linhas v/z e estado S das 64 colunas
 //    (c&1) da cabeca v h = g + 16 (c>>1), beta/alpha de h quando c e par, 64 colunas do ssm_out.
 //  - atencao: 4 SMs por cabeca q: 64 linhas de q, 64 do gate, 16 linhas de k/v novas, scores das posicoes j = c (mod 4),
-//    V das suas 64 dims, 64 colunas do attn_output. Densa ate MAXP posicoes (o indexer nao roda abaixo de ~2k tokens).
+//    V das suas 64 dims, 64 colunas do attn_output. Densa como o caminho com graph (sem indexer); acima de MAXP
+//    posicoes vai por flash-decoding por cabeca kv (`attn_gqa_part` / `attn_gqa_comb`): cada linha de K/V lida uma vez.
 //  - MoE: 64 dims ffn de um expert escolhido (linhas gate/up IQ4_XS; down Q4_K lido NO LUGAR do layout por linhas do
 //    gemv_fast: a copia por colunas custaria 6,4 GiB). Shared expert: 32 dims por SM (64..79).
 //  - PLE (camada C.ple_il): 128 linhas do ple_key + 32 do ple_value por SM, uma troca de 13 escalares.
@@ -30,7 +31,9 @@ typedef long long s64;
 #define NT 512
 #define NLG 6          // tiles Q5_K (q do GDN) adiantados em smem durante a espera de E1
 #define NLA 16         // tiles Q8_0 (q da atencao) idem
-#define MAXP 2048      // posicoes da atencao densa (s6.rs: S6_MAX_POS)
+#define MAXP 2048      // posicoes do softmax em registradores (s6.rs: S6_MAX_POS); acima disso, attn_gqa_*
+#define GCH 64         // posicoes por rodada do flash-decoding (scores das 8 cabecas em smem; V da rodada em registradores)
+#define GPART 260      // floats por parcial (m, z, -, -, o[256]); 2 cabecas kv x 32 SMs x 8 cabecas q (s6.rs: scr)
 enum { T13 = 5632, T8 = 2176, T23 = 4352, T14 = 6720, TC8 = 1088, T12 = 4608 };   // bytes por tile (32 lanes)
 enum { HCD = 33 * TC8, HCB = HCD + 4 * T14 };                                       // HC por SM e por mistura: 62784 B
 // regiao por camada (words u32). [0, LZ) e zerada no inicio do token: acumuladores e contadores.
@@ -198,7 +201,138 @@ __device__ __forceinline__ void topk8r(const float* yp, int* ids, float* vals, i
     }
 }
 
-extern "C" __global__ void __launch_bounds__(NT, 1) s6_run(Cfg C) {
+// Contexto longo (n > MAXP): flash-decoding por cabeca kv. No caminho curto cada linha de K/V e lida pelos 8 SMs das 8
+// cabecas q que dividem a cabeca kv (8x o trafego L2 -> SM, que vira o gargalo acima de ~2k posicoes). Aqui os 32 SMs
+// da cabeca kv (w = 4 (g & 7) + c) dividem as n posicoes em faixas contiguas; cada um le a sua faixa de K e V UMA vez e
+// atende as 8 cabecas q, com softmax online em rodadas de GCH posicoes. A parcial de cada cabeca (m, z, o[256]) fica
+// no L2 (part), e attn_gqa_comb junta as 32 do jeito que cada SM consome: a sua cabeca, as suas 64 dims.
+// smem: q8 = xp [8][256]; x64: k novo [0,256), v novo [256,512), scores/probabilidades [GCH][8], m/z/escala/rms.
+// Por rodada: V pedido primeiro (registradores), K e os scores, softmax online, P*V; o V chega enquanto os scores rodam.
+__device__ __noinline__ void attn_gqa_part(const float* GQ8, const float* qw, const __half* K16, const __half* V16, const float* VN,
+                                           float* part, int n, int pos, int w, float* q8, float* x64, int tid, int wid, int lane) {
+    float *kn = x64, *vn = x64 + 256, *S = x64 + 512, *mz = x64 + 512 + 8 * GCH;   // mz: m[8] z[8] escala[8] rms[8]
+    for (int e = tid; e < 2048; e += NT) q8[e] = __ldcg(GQ8 + (e >> 8) * 264 + (e & 255));
+    if (tid < 256) vn[tid] = h2f(__ldcg(VN + tid));
+    if (tid < 8) { mz[tid] = -3e38f; mz[8 + tid] = 0.f; }
+    __syncthreads();
+    if (wid < 8) { const float4 a = ld4(q8 + wid * 256 + lane * 8), b = ld4(q8 + wid * 256 + lane * 8 + 4); const float s = wsum(dot44(a, a) + dot44(b, b)); if (lane == 0) mz[24 + wid] = rsqrtf(s * (1.f / 256.f) + 1e-6f); }
+    __syncthreads();
+    for (int e = tid; e < 2048; e += NT) q8[e] *= mz[24 + (e >> 8)] * __ldcg(qw + (e & 255));   // rms_norm * ganho, como qn
+    __syncthreads();
+    if (tid < 256) {   // IMROPE de texto, igual ao caminho curto, nas 8 cabecas
+        const int p = tid & 31; float* q = q8 + (tid >> 5) * 256; float sn, cs; sincosf((float)pos * powf(1e7f, -(float)p * (1.f / 32.f)), &sn, &cs);
+        const float q0 = q[p], q1 = q[p + 32]; q[p] = q0 * cs - q1 * sn; q[p + 32] = q0 * sn + q1 * cs;
+    }
+    __syncthreads();
+    const int per = (n + 31) >> 5, j0 = w * per, j1 = n < j0 + per ? n : j0 + per;
+    const int d = tid & 255, hv = tid >> 8;   // P*V: 1 dim x 8 cabecas por thread; as duas metades do bloco dividem as posicoes
+    const int hl = ((lane >> 4) & 1) * 4 + ((lane >> 3) & 1) * 2 + ((lane >> 2) & 1);   // cabeca que a lane fecha na reducao
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    for (int base = j0; base < j1; base += GCH) {
+        const int cnt = j1 - base < GCH ? j1 - base : GCH;
+        unsigned short u[GCH / 2];   // V da rodada (posicoes hv, hv + 2, ...): pedido antes dos scores, chega durante eles
+#pragma unroll
+        for (int b = 0; b < GCH / 2; b++) { const int jj = hv + 2 * b, j = base + jj; u[b] = jj < cnt && j != pos ? __ldcs((const unsigned short*)(V16 + (size_t)j * 256 + d)) : (unsigned short)0; }
+        {   // scores: warp por posicao (lane = 8 dims), as 8 cabecas de uma vez; GCH = 4 NWP: uma rodada
+            uint4 v[4];
+#pragma unroll
+            for (int b = 0; b < 4; b++) { const int jj = wid + b * NWP, j = base + jj; v[b] = jj < cnt && j != pos ? __ldcs((const uint4*)(K16 + (size_t)j * 256) + lane) : make_uint4(0u, 0u, 0u, 0u); }
+#pragma unroll
+            for (int b = 0; b < 4; b++) {
+                const int jj = wid + b * NWP; if (jj >= cnt) break;
+                float k[8];
+                if (base + jj == pos) { const float4 a = ld4(kn + lane * 8), c = ld4(kn + lane * 8 + 4); k[0] = a.x; k[1] = a.y; k[2] = a.z; k[3] = a.w; k[4] = c.x; k[5] = c.y; k[6] = c.z; k[7] = c.w; }
+                else { k[0] = hlo(v[b].x); k[1] = hhi(v[b].x); k[2] = hlo(v[b].y); k[3] = hhi(v[b].y); k[4] = hlo(v[b].z); k[5] = hhi(v[b].z); k[6] = hlo(v[b].w); k[7] = hhi(v[b].w); }
+                float s8[8];
+#pragma unroll
+                for (int h = 0; h < 8; h++) { const float4 a = ld4(q8 + h * 256 + lane * 8), c = ld4(q8 + h * 256 + lane * 8 + 4);
+                    s8[h] = k[0] * a.x + k[1] * a.y + k[2] * a.z + k[3] * a.w + k[4] * c.x + k[5] * c.y + k[6] * c.z + k[7] * c.w; }
+                // 8 somas de warp em 9 trocas: metade das cabecas por passo, depois as 4 lanes que sobram
+                const bool u16 = lane & 16, u8 = lane & 8, u4 = lane & 4;
+                float a4[4], a2[2];
+#pragma unroll
+                for (int i = 0; i < 4; i++) a4[i] = (u16 ? s8[i + 4] : s8[i]) + __shfl_xor_sync(0xffffffffu, u16 ? s8[i] : s8[i + 4], 16);
+#pragma unroll
+                for (int i = 0; i < 2; i++) a2[i] = (u8 ? a4[i + 2] : a4[i]) + __shfl_xor_sync(0xffffffffu, u8 ? a4[i] : a4[i + 2], 8);
+                float a1 = (u4 ? a2[1] : a2[0]) + __shfl_xor_sync(0xffffffffu, u4 ? a2[0] : a2[1], 4);
+                a1 += __shfl_xor_sync(0xffffffffu, a1, 2); a1 += __shfl_xor_sync(0xffffffffu, a1, 1);
+                if ((lane & 3) == 0) S[jj * 8 + hl] = a1 * 0.0625f;
+            }
+        }
+        __syncthreads();
+        if (wid < 8) {   // softmax online da cabeca wid: novo maximo, probabilidades no lugar, z e a escala do acumulado
+            float mc = -3e38f;
+            for (int jj = lane; jj < cnt; jj += 32) mc = fmaxf(mc, S[jj * 8 + wid]);
+            for (int o = 16; o; o >>= 1) mc = fmaxf(mc, __shfl_xor_sync(0xffffffffu, mc, o));
+            const float mo = mz[wid], mn = fmaxf(mo, mc);
+            float zs = 0.f;
+            for (int jj = lane; jj < cnt; jj += 32) { const float p = __expf(S[jj * 8 + wid] - mn); S[jj * 8 + wid] = p; zs += p; }
+            zs = wsum(zs);
+            if (lane == 0) { const float f = __expf(mo - mn); mz[16 + wid] = f; mz[8 + wid] = mz[8 + wid] * f + zs; mz[wid] = mn; }
+        }
+        __syncthreads();
+        { const float4 f0 = ld4(mz + 16), f1 = ld4(mz + 20);
+          acc[0] *= f0.x; acc[1] *= f0.y; acc[2] *= f0.z; acc[3] *= f0.w; acc[4] *= f1.x; acc[5] *= f1.y; acc[6] *= f1.z; acc[7] *= f1.w; }
+#pragma unroll
+        for (int b = 0; b < GCH / 2; b++) {
+            const int jj = hv + 2 * b; if (jj >= cnt) break;
+            const float vv = base + jj == pos ? vn[d] : __half2float(__ushort_as_half(u[b]));
+            const float4 p0 = ld4(S + jj * 8), p1 = ld4(S + jj * 8 + 4);
+            acc[0] += p0.x * vv; acc[1] += p0.y * vv; acc[2] += p0.z * vv; acc[3] += p0.w * vv; acc[4] += p1.x * vv; acc[5] += p1.y * vv; acc[6] += p1.z * vv; acc[7] += p1.w * vv;
+        }
+        __syncthreads();   // S e reusado na proxima rodada
+    }
+    // as duas metades: a de cima passa pela smem (q8 ja nao e usado), a de baixo soma e grava a parcial
+    if (hv) for (int h = 0; h < 8; h++) q8[h * 256 + d] = acc[h];
+    __syncthreads();
+    float* P = part + (size_t)w * 8 * GPART;
+    if (!hv) for (int h = 0; h < 8; h++) P[h * GPART + 4 + d] = acc[h] + q8[h * 256 + d];
+    if (tid < 8) { P[tid * GPART] = mz[tid]; P[tid * GPART + 1] = mz[8 + tid]; }
+}
+// As 32 parciais da cabeca hh nas dims [64c, 64c + 64): thread = (parcial w, 4 dims). Saida em pa[0, 64) (o resto zerado:
+// o fim da atencao soma pa[w * 64 + d] sobre os 16 warps, como no caminho curto).
+__device__ __noinline__ void attn_gqa_comb(const float* part, int hh, int c, float* buf, float* pa, float* bm, int tid, int wid, int lane) {
+    const int w = tid >> 4, dq = (tid & 15) * 4;
+    const float* P = part + ((size_t)w * 8 + hh) * GPART;
+    const float mw = __ldcg(P), zw = __ldcg(P + 1); const float4 a = __ldcg((const float4*)(P + 4 + c * 64 + dq));
+    float m = mw;
+    for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    if (lane == 0) bm[wid] = m;
+    __syncthreads();
+    m = bm[0]; for (int i = 1; i < NWP; i++) m = fmaxf(m, bm[i]);
+    const float f = __expf(mw - m);
+    buf[w * 64 + dq] = f * a.x; buf[w * 64 + dq + 1] = f * a.y; buf[w * 64 + dq + 2] = f * a.z; buf[w * 64 + dq + 3] = f * a.w;
+    if ((tid & 15) == 0) bm[16 + w] = f * zw;
+    for (int i = 64 + tid; i < NWP * 64; i += NT) pa[i] = 0.f;
+    __syncthreads();
+    if (tid < 64) { float o = 0.f, z = 0.f; for (int i = 0; i < 32; i++) { o += buf[i * 64 + tid]; z += bm[16 + i]; } pa[tid] = o / z; }
+}
+
+// Espera de contador fora do kernel principal (mesma regra do poll de s6_run: erro com a camada, timeout).
+__device__ __forceinline__ void poll_g(const u32* c, u32 target, int* err, int L) {
+    const long long c0 = clock64(); int it = 0;
+    while ((int)(ld_acq(c) - target) < 0) if ((++it & 255) == 0 && (*(volatile int*)err || clock64() - c0 > TIMEOUT_CYC)) { atomicCAS(err, 0, 1 + L); break; }
+}
+// Contexto longo inteiro numa chamada (um ponto de chamada em s6_run: cada um custa spill do estado vivo): espera o q das
+// 8 cabecas do grupo (ocg: 8 contadores, 4 SMs cada), parciais, troca entre os 32 SMs da cabeca kv (ctr), junta.
+__device__ __noinline__ void attn_gqa(u32* A_, const LP* lp, float* scr, int* err, u32 max_ctx, int L, int n, int g, int c, float* xp, float* x64, float* bm) {
+    const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31, kvh = g >> 3, hh = g & 7;
+    const __half* K16 = (const __half*)__ldcg(&lp->st) + (size_t)kvh * max_ctx * 256; const __half* V16 = (const __half*)__ldcg(&lp->cst) + (size_t)kvh * max_ctx * 256;
+    float* part = scr + 1024 + 16 * MAXP + (size_t)kvh * 32 * 8 * GPART;
+    u32* ctr = A_ + OCH + kvh * 8;   // contador do GDN, livre nas camadas de atencao
+    if (tid == 0) for (int h8 = 0; h8 < 8; h8++) poll_g(A_ + OCG + (kvh * 8 + h8) * 8, 4, err, L);
+    __syncthreads();
+    attn_gqa_part((const float*)(A_ + OGQ) + kvh * 8 * 264, (const float*)__ldcg(&lp->cw), K16, V16, scr + 512 + kvh * 256, part, n, n - 1, hh * 4 + c, xp, x64, tid, wid, lane);
+    __syncthreads();
+    if (tid == 0) { red_rel(ctr); poll_g(ctr, 32, err, L); }
+    __syncthreads();
+    attn_gqa_comb(part, hh, c, xp, x64 + 320, bm, tid, wid, lane);
+}
+
+// O corpo e compilado duas vezes (s6_run / s6_run_long, abaixo): com LG = true a atencao vai por attn_gqa (n > MAXP).
+// Duas instancias para o caminho curto nao pagar a alocacao de registradores do longo (+250 us/token medidos com um so).
+template <bool LG>
+__device__ __forceinline__ void s6_body(const Cfg& C) {
     extern __shared__ __align__(16) u8 smem[];
     u8* hcb = smem; float* xp = (float*)(smem + HCB); float* x64 = xp + 2048; u8* xi8 = (u8*)(x64 + 2176);
     float* lo = (float*)(xi8 + 2720); float* ms = lo + 272; u32* tls = (u32*)(ms + 1152); u8* xq8 = (u8*)(tls + (NLAY + 1) * NST);
@@ -443,6 +577,11 @@ extern "C" __global__ void __launch_bounds__(NT, 1) s6_run(Cfg C) {
                     if (tid < 256) { const __half kh = __float2half(x64[tid]); x64[tid] = __half2float(kh);   // a celula nova vale o que o cache guarda (f16)
                         if (c == 0 && (g & 7) == 0) { K16[(size_t)pos * 256 + tid] = kh; V16[(size_t)pos * 256 + tid] = __float2half(__ldcg(VN + tid)); } }
                     __syncthreads();
+                    float* pa = x64 + 320;
+                    if (LG) {   // contexto longo (n > MAXP): flash-decoding por cabeca kv, depois cada SM junta a sua cabeca
+                        attn_gqa(A_, lp, C.scr, C.err, C.max_ctx, L, n, g, c, xp, x64, bm);   // saida em pa
+                        ST(9);   // perfil: o trecho "scores" leva a atencao longa inteira
+                    } else {
                     {   // scores das posicoes j = 4 m + c, 4 por rodada do warp; a posicao nova vem da smem
                         const float4 q0 = ld4(qn + lane * 8), q1 = ld4(qn + lane * 8 + 4);
                         const float sk = dot44(ld4(x64 + lane * 8), q0) + dot44(ld4(x64 + lane * 8 + 4), q1);
@@ -459,7 +598,7 @@ extern "C" __global__ void __launch_bounds__(NT, 1) s6_run(Cfg C) {
                     }
                     arrive(A_ + OCS + g * 8, true); ST(9);
                     wait(A_ + OCS + g * 8, 4);
-                    float* pr = xp; float* pa = x64 + 320;
+                    float* pr = xp;
                     {   // softmax sobre as n posicoes, replicado nos 4 SMs do grupo
                         float s[MAXP / NT], m = -3e38f, z = 0.f;
 #pragma unroll
@@ -492,6 +631,7 @@ extern "C" __global__ void __launch_bounds__(NT, 1) s6_run(Cfg C) {
                         }
 #pragma unroll
                         for (int i = 0; i < 8; i++) { a8[i] += __shfl_xor_sync(0xffffffffu, a8[i], 8); a8[i] += __shfl_xor_sync(0xffffffffu, a8[i], 16); if (lane < 8) pa[wid * 64 + d8 + i] = a8[i]; }
+                    }
                     }
                     __syncthreads();
                     if (tid < 64) { float o = 0.f; for (int w = 0; w < NWP; w++) o += pa[w * 64 + tid]; QX(o * sig(gate[tid])); }
@@ -543,3 +683,5 @@ extern "C" __global__ void __launch_bounds__(NT, 1) s6_run(Cfg C) {
     __syncthreads();
     if (tl) for (int i = tid; i < (NLAY + 1) * NST; i += NT) C.tl[(size_t)sm * (NLAY + 1) * NST + i] = tls[i];
 }
+extern "C" __global__ void __launch_bounds__(NT, 1) s6_run(Cfg C) { s6_body<false>(C); }
+extern "C" __global__ void __launch_bounds__(NT, 1) s6_run_long(Cfg C) { s6_body<true>(C); }   // s6.rs: pos >= S6_MAX_POS

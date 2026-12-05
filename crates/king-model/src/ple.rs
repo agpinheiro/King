@@ -111,11 +111,29 @@ impl<'a> PleTable<'a> {
     /// `[16 * 128]` f32, cabeca 0 primeiro (= `ple_embd`).
     pub fn gather(&self, rows: &[u64; N_HEADS]) -> Res<Vec<f32>> {
         let mut out = vec![0f32; N_HEADS * PLE_ROW];
+        self.prefetch(rows);
         for (h, &r) in rows.iter().enumerate() {
             dequant_row(Q::IQ4NL, self.row_bytes(r)?, &mut out[h * PLE_ROW..(h + 1) * PLE_ROW]).map_err(e)?;
         }
         Ok(out)
     }
+    /// As 16 linhas caem em paginas espalhadas pela tabela (~11 GB no disco): texto novo = paginas frias, e 16 faltas de
+    /// pagina em serie custam ~3 ms por token num SSD SATA (o salto que parecia vir do contexto > 2048). Pedir as 16 de uma
+    /// vez deixa o disco ler em paralelo: ~uma latencia de leitura. Pagina ja residente: a chamada e quase de graca.
+    #[cfg(windows)]
+    fn prefetch(&self, rows: &[u64; N_HEADS]) {
+        #[repr(C)]
+        struct Range { va: *const u8, n: usize }
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> isize;
+            fn PrefetchVirtualMemory(process: isize, n: usize, ranges: *const Range, flags: u32) -> i32;
+        }
+        let r: Vec<Range> = rows.iter().filter_map(|&r| self.row_bytes(r).ok()).map(|b| Range { va: b.as_ptr(), n: b.len() }).collect();
+        // SAFETY: as faixas apontam para dentro do mmap da tabela, vivo enquanto `self`; a chamada so le o mapeamento.
+        unsafe { PrefetchVirtualMemory(GetCurrentProcess(), r.len(), r.as_ptr(), 0); }
+    }
+    #[cfg(not(windows))]
+    fn prefetch(&self, _: &[u64; N_HEADS]) {}
 }
 
 // ---------------------------------------------------------------- injecao (GPU)

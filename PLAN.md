@@ -141,6 +141,12 @@ hc_down em f32 (precisa de smem dinâmica > 48 KiB pela FFI).
 prefetch pós-top-k, sampling na GPU.
 *Portão:* **≥ 840 GB/s efetivos ≈ 300 t/s** em contexto curto, greedy igual ao de F2.
 Medidas intermediárias valem: ≥ 85% já é 2,6× o llama.cpp de hoje.
+F4a (referência sem megakernel) 2026-12-05: pesos repacked + `gemv_fast` + **um CUDA graph por
+token** (~1.600 nós) → **~125 t/s, 7,8–8,1 ms/token, ~350 GB/s = ~40% de 884**. Bytes/token medidos
+das tensores carregadas: 2.642 MiB (bate com a tabela). PPL texto novo 5,344 (F2: 5,328, stderr
+0,13); greedy 91,5%. O tempo some em nós dependentes de 2–17 MiB que nunca chegam ao regime e na
+cadeia HC (hc_norm/split/pre/post ≈ 37% do token); argmax de 1 bloco ≈ 75 µs. Confirma o desenho:
+o ganho tem de vir de manter os pesos fluindo através das dependências, não de GEMV isolado melhor.
 
 **F5 — Contexto e prefill.** KV q4_0 + chaves do indexer, top-k 2048 do indexer, prefill com
 tensor cores em chunks (o TDR do Windows mata kernel > 2 s), cache de prompt.

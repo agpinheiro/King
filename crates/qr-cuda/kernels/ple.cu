@@ -1,1 +1,75 @@
-// (F2) reservado para o agente ple.
+// PLE (layer 1) da fase F2: matvec BF16 ingenuo + injecao (gate, norms, conv dilatada com estado, add no residual).
+// Tudo F32 entre ops. Corretude antes de velocidade; kernels de poucos microssegundos.
+
+#define N_EMBD 2048
+#define HC 4
+#define CH (N_EMBD * HC)   // 8192 canais da conv
+#define KERN 4
+#define DIL 3
+#define HIST ((KERN - 1) * DIL)   // 9 vetores nrm anteriores
+
+__device__ __forceinline__ float bf16_to_f32(unsigned short b) { return __uint_as_float(((unsigned)b) << 16); }
+
+// y[o] = sum_i w[o*n_in + i] * x[i], w BF16. Um warp por linha, 8 linhas por bloco (256 threads).
+extern "C" __global__ void ple_matvec_bf16(const unsigned short* w, const float* x, float* y, int n_in, int n_out) {
+    int o = blockIdx.x * 8 + (threadIdx.x >> 5);
+    int lane = threadIdx.x & 31;
+    if (o >= n_out) return;
+    const unsigned short* row = w + (size_t)o * n_in;
+    float acc = 0.f;
+    for (int i = lane; i < n_in; i += 32) acc += bf16_to_f32(row[i]) * x[i];
+    for (int m = 16; m; m >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, m);
+    if (lane == 0) y[o] = acc;
+}
+
+__device__ float block_sum(float v, float* sm) {
+    for (int m = 16; m; m >>= 1) v += __shfl_xor_sync(0xffffffffu, v, m);
+    int w = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    __syncthreads();
+    if ((threadIdx.x & 31) == 0) sm[w] = v;
+    __syncthreads();
+    float t = 0.f;
+    for (int i = 0; i < nw; i++) t += sm[i];
+    return t;
+}
+
+// Um bloco por stream. R[st*2048+e] += gated + silu(conv); hist [9][8192] desloca 1 coluna e guarda nrm.
+// Saidas de depuracao: gate_out[4], gated_out[8192], conv_out[8192] (silu(conv), sem o residual).
+extern "C" __global__ void ple_inject(float* R, const float* key, const float* value,
+                                      const float* norm_key, const float* norm_query, const float* norm_conv,
+                                      const float* conv_w /* [8192][4] */, float* hist,
+                                      float* gate_out, float* gated_out, float* conv_out, float eps) {
+    __shared__ float sm[32];
+    const int st = blockIdx.x, base = st * N_EMBD;
+    float sk = 0.f, sr = 0.f, sv = 0.f;
+    for (int e = threadIdx.x; e < N_EMBD; e += blockDim.x) {
+        float k = key[base + e], r = R[base + e], v = value[e];
+        sk += k * k; sr += r * r; sv += v * v;
+    }
+    sk = block_sum(sk, sm); sr = block_sum(sr, sm); sv = block_sum(sv, sm);
+    float rk = rsqrtf(sk / N_EMBD + eps), rr = rsqrtf(sr / N_EMBD + eps);
+    float d = 0.f;
+    for (int e = threadIdx.x; e < N_EMBD; e += blockDim.x)
+        d += (key[base + e] * rk * norm_key[base + e]) * (R[base + e] * rr * norm_query[base + e]);
+    d = block_sum(d, sm);
+    float s = d * rsqrtf((float)N_EMBD);
+    float mag = sqrtf(fmaxf(fabsf(s), 1e-6f));
+    float sg = s > 0.f ? 1.f : (s < 0.f ? -1.f : 0.f);
+    float gate = 1.f / (1.f + expf(-sg * mag));
+    if (threadIdx.x == 0) gate_out[st] = gate;
+    // gated = value * gate  =>  sum(gated^2) = gate^2 * sum(value^2)
+    float rg = rsqrtf(gate * gate * sv / N_EMBD + eps);
+    for (int e = threadIdx.x; e < N_EMBD; e += blockDim.x) {
+        int c = base + e;
+        float gated = value[e] * gate;
+        float nrm = gated * rg * norm_conv[c];
+        float4 w = *(const float4*)(conv_w + (size_t)c * KERN);
+        float acc = w.x * hist[0 * CH + c] + w.y * hist[3 * CH + c] + w.z * hist[6 * CH + c] + w.w * nrm;
+        for (int j = 0; j < HIST - 1; j++) hist[j * CH + c] = hist[(j + 1) * CH + c];
+        hist[(HIST - 1) * CH + c] = nrm;
+        float cv = acc / (1.f + expf(-acc));
+        gated_out[c] = gated;
+        conv_out[c] = cv;
+        R[c] += gated + cv;
+    }
+}

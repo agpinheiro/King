@@ -165,6 +165,12 @@ A linha do tempo por SM mostrou que o prefetch funciona (pesos pedidos ~70 µs a
 custo é o x montado pelo último a chegar (~8 ms/token), o desequilíbrio entre SMs (~5,7 ms) e a
 liberação (~2 ms). Mesmo zerando o x a estimativa é ~9 ms, pior que o graph. **Pausado.** Achado
 útil: streaming com 16 warps lendo direto (`ld.global.nc`, sem anel) dá 848–868 GB/s (96–98%).
+**King Engine (S6, intermediário local) no modelo real, 2026-12-05, `QR_MK=2`:** 5,43 ms f32 (184 t/s) e
+**5,09 ms com x int8 nas linhas (`QR_S6_X8R=1`, 197 t/s)** contra 6,52 ms (153 t/s) do graph. PPL f32 5,3387,
+int8 linhas 5,3456 (graph 5,3253 ±0,13); top-1 290–291/300; testes passam. Um lançamento por token: imune
+a carga de CPU no host (com o rust-analyzer reindexando, o graph caiu para 12 ms e o King Engine ficou em
+5,03). Pendentes para virar padrão: MTP sobre o King Engine e contexto > 2048 (indexer QSA). Detalhes em
+`docs/banda-possibilidades.md` §12–14 e `tools/probe/results/s6_int.txt`.
 S4 no modelo real (2026-12-05, `QR_MK=1`, opt-in): correto (PPL 5,3359), mas **7,04 ms contra 6,55 do
 graph** na mesma sessão; 54% do token é sincronia e cola. Graph segue padrão. Detalhes em
 `docs/banda-possibilidades.md` §9–11.

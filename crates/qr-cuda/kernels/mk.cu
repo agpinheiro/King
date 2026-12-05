@@ -18,7 +18,7 @@ typedef unsigned long long u64;
 enum { K_GEMV = 0, K_GDN = 1, K_ATTN = 2, K_TOPK = 3 };
 enum { P_LOAD = 0, P_HCN, P_HCN_C1, P_HCN_C2, P_PRE, P_SILU, P_GDNOUT, P_SWIGLU };
 enum { FL_EXPERT = 1, FL_STORE = 2, FL_ARGMAX = 4, FL_STORETOPK = 8 };
-enum { M_NODEPS = 1, M_NOPRO = 2, M_NOCOMP = 4, M_DBG = 8, M_EXPPF_OFF = 16, M_L2ONLY = 32, M_NOPF_NEXT = 64 };
+enum { M_NODEPS = 1, M_NOPRO = 2, M_NOCOMP = 4, M_DBG = 8, M_EXPPF_OFF = 16, M_L2ONLY = 32, M_NOPF_NEXT = 64, M_PROF = 128, M_NOSTREAM = 256 };
 
 // Espelhado em mk.rs::Task (repr(C), 192 B).
 struct Task {
@@ -136,11 +136,14 @@ __device__ __forceinline__ const u8* stage_src(const Task& T, int g, const volat
 
 // ---------------- prologo: x na smem ----------------
 // R(s,e) = o residuo (por stream s=e/2048, e%2048) conforme o modo
-__device__ __forceinline__ float rval(const Task& T, const float* zs, int i) {
+struct Pv { u64 p0, p1, p2, p3, p4; };  // ponteiros da tarefa em registradores: ler T.p[] apos cada store generico forcava recarga da pilha
+__device__ __forceinline__ Pv mkpv(const Task& T) { Pv v; v.p0 = T.p[0]; v.p1 = T.p[1]; v.p2 = T.p[2]; v.p3 = T.p[3]; v.p4 = T.p[4]; return v; }
+
+template <int PRO> __device__ __forceinline__ float rval(const Pv& T, const float* zs, int i) {
     int s = i >> 11, e = i & 2047;
-    float r = ldf(T.p[0], i);
-    if (T.pro == P_HCN_C1) r += ldf(T.p[2], e) * 2.f * sigm(ldf(T.p[3], s));
-    if (T.pro == P_HCN_C2) r += zs[e] * 2.f * sigm(ldf(T.p[3], s));
+    float r = ldf(T.p0, i);
+    if (PRO == P_HCN_C1) r += ldf(T.p2, e) * 2.f * sigm(ldf(T.p3, s));
+    if (PRO == P_HCN_C2) r += zs[e] * 2.f * sigm(ldf(T.p3, s));
     return r;
 }
 
@@ -150,9 +153,13 @@ __device__ void pre_pass(const Task& T, Hdr* h, float* zs, int tid, int cwid, in
     if (tid < 32) ss[tid] = 0.f;
     if (tid == 0) h->stats[8] = 0.f;
     const int nthr = cw * 32;
+    const Pv pv = mkpv(T);
+    long long k0 = clock64();
     cbar(cw);
+    long long k1 = clock64();
     if (T.pro == P_HCN_C2) {
         float a = 0.f;
+#pragma unroll
         for (int e = tid; e < 2048; e += nthr) a += ldf(T.p[6], e) * ldf(T.p[7], e);
         a = wsum(a);
         if (lane == 0) atomicAdd(&h->stats[8], a);
@@ -161,96 +168,119 @@ __device__ void pre_pass(const Task& T, Hdr* h, float* zs, int tid, int cwid, in
         const float* tw = (const float*)T.p[8] + 8;
         float w[8];
         for (int j = 0; j < 8; j++) w[j] = __ldcg(tw + j);
+#pragma unroll 2
         for (int e = tid; e < 2048; e += nthr) {
             float z = sg * ldf(T.p[5], e);
-            for (int j = 0; j < 8; j++) z += w[j] * ldf(T.p[2], j * 2048 + e);
+            for (int j = 0; j < 8; j++) z += w[j] * ldf(pv.p2, j * 2048 + e);
             zs[e] = z;
         }
         cbar(cw);
     }
     if (T.pro == P_HCN || T.pro == P_HCN_C1 || T.pro == P_HCN_C2 || T.pro == P_PRE) {
-        const bool plain = T.pro == P_HCN || T.pro == P_PRE;
-        for (int u = cwid; u < 16; u += cw) {  // 4 streams x 4 pedacos de 512
+        const int rot = blockIdx.x;  // cada SM comeca num ponto diferente (as 82 SMs leem o mesmo x)
+        for (int uu = cwid; uu < 16; uu += cw) {  // 4 streams x 4 pedacos de 512
+            const int u = (uu + rot) & 15;
             float a = 0.f;
-            for (int k = 0; k < 16; k++) {
-                int i = u * 512 + k * 32 + lane;
-                float r = plain ? ldf(T.p[0], i) : rval(T, zs, i);
-                a += r * r;
-            }
+#define PRE_LOOP(EXPR) _Pragma("unroll") for (int k = 0; k < 16; k++) { int i = u * 512 + ((k + rot) & 15) * 32 + lane; float r = (EXPR); a += r * r; }
+            if (T.pro == P_HCN || T.pro == P_PRE) { PRE_LOOP(ldf(pv.p0, i)) }
+            else if (T.pro == P_HCN_C1) { PRE_LOOP((rval<P_HCN_C1>(pv, zs, i))) }
+            else { PRE_LOOP((rval<P_HCN_C2>(pv, zs, i))) }
+#undef PRE_LOOP
             a = wsum(a);
             if (lane == 0) atomicAdd(&ss[u >> 2], a);
         }
+        if (tid == 0) ((volatile int*)h->stats)[57] = (int)(clock64() - k1);
     } else if (T.pro == P_GDNOUT) {
         for (int hd = cwid; hd < 32; hd += cw) {
             float a = 0.f;
-            for (int k = 0; k < 4; k++) { float o = ldf(T.p[0], hd * 128 + k * 32 + lane); a += o * o; }
+            for (int k = 0; k < 4; k++) { float o = ldf(pv.p0, hd * 128 + k * 32 + lane); a += o * o; }
             a = wsum(a);
             if (lane == 0) ss[hd] = a;
         }
     }
+    long long k2 = clock64();
     cbar(cw);
+    if (tid == 0) { ((volatile int*)h->stats)[56] = (int)(k1 - k0); ((volatile int*)h->stats)[58] = (int)(clock64() - k2); }
 }
 
-__device__ __forceinline__ float pro_elem(const Task& T, const float* ss, const float* zs, int j, int e, bool wr) {
-    switch (T.pro) {
-    case P_LOAD: return ldf(T.p[0], e);
-    case P_HCN: return ldf(T.p[0], e) * rsqrtf(ss[e >> 11] * (1.f / 2048.f) + 1e-6f) * ldf(T.p[1], e);
+template <int PRO> __device__ __forceinline__ float pro_elem(const Pv& T, const float* ss, const float* zs, int j, int e, float& raw) {
+    switch (PRO) {
+    case P_LOAD: return ldf(T.p0, e);
+    case P_HCN: return ldf(T.p0, e) * rsqrtf(ss[e >> 11] * (1.f / 2048.f) + 1e-6f) * ldf(T.p1, e);
     case P_HCN_C1:
     case P_HCN_C2: {
-        float r = rval(T, zs, e);
-        if (wr) ((float*)T.p[4])[e] = r;
-        return r * rsqrtf(ss[e >> 11] * (1.f / 2048.f) + 1e-6f) * ldf(T.p[1], e);
+        float r = rval<PRO>(T, zs, e);
+        raw = r;
+        return r * rsqrtf(ss[e >> 11] * (1.f / 2048.f) + 1e-6f) * ldf(T.p1, e);
     }
     case P_PRE: {
         float a = 0.f;
 #pragma unroll
         for (int s = 0; s < 4; s++) {
             int i = s * 2048 + e;
-            a += ldf(T.p[0], i) * rsqrtf(ss[s] * (1.f / 2048.f) + 1e-6f) * ldf(T.p[1], i) * sigm(ldf(T.p[2], i));
+            a += ldf(T.p0, i) * rsqrtf(ss[s] * (1.f / 2048.f) + 1e-6f) * ldf(T.p1, i) * sigm(ldf(T.p2, i));
         }
         a *= 0.25f;
-        if (wr) ((float*)T.p[4])[e] = a;
+        raw = a;
         return a;
     }
-    case P_SILU: { float a = ldf(T.p[0], e); return a * sigm(a); }
-    case P_GDNOUT: return ldf(T.p[0], e) * rsqrtf(ss[e >> 7] * (1.f / 128.f) + 1e-6f) * ldf(T.p[2], e & 127) * sigm(ldf(T.p[1], e));
+    case P_SILU: { float a = ldf(T.p0, e); return a * sigm(a); }
+    case P_GDNOUT: return ldf(T.p0, e) * rsqrtf(ss[e >> 7] * (1.f / 128.f) + 1e-6f) * ldf(T.p2, e & 127) * sigm(ldf(T.p1, e));
     default: {  // P_SWIGLU: x_j[e] = silu(gate_j[e]) * up_j[e]
-        const u64 gu = T.p[0] + (u64)j * 1024 * 4;
+        const u64 gu = T.p0 + (u64)j * 1024 * 4;
         float g = ldf(gu, e), u = ldf(gu, 512 + e);
         return g * sigm(g) * u;
     }
     }
 }
 
-template <int TY, bool I8>
-__device__ void xprep(const Task& T, const float* ss, const float* zs, float* xs, int cwid, int cw, int lane, bool wr, float* dbg) {
+template <int TY, bool I8, int PRO>
+__device__ __forceinline__ void xprep_p(const Task& T, const float* ss, const float* zs, float* xs, int cwid, int cw, int lane, bool wr, float* dbg) {
     typedef F<TY> Fm;
     constexpr bool KQ = TY == 12 || TY == 13;
     constexpr int XPAD = I8 ? 16 : Fm::PAD * 4;
     constexpr int NSB = Fm::UEL / 32 > 0 ? Fm::UEL / 32 : 1;
     constexpr int DS = 2 * NSB + 1;
-    const int cols = T.cols, U = cols / Fm::UEL;
-    for (int j = 0; j < T.nx; j++) {
-        float* xv = xs + (long long)j * T.xwords;
+    const int cols = T.cols, U = cols / Fm::UEL, nx = T.nx, xwd = T.xwords;
+    const Pv pv = mkpv(T);
+    float* const out4 = (float*)T.p[4];
+    for (int j = 0; j < nx; j++) {
+        float* xv = xs + (long long)j * xwd;
         float* xsum = I8 ? xv + (U * (Fm::UEL + XPAD) + 3) / 4 : xv + U * (Fm::UEL + Fm::PAD);
-        for (int sb = cwid; sb < cols / 32; sb += cw) {
-            int e = sb * 32 + lane;
-            float v = pro_elem(T, ss, zs, j, e, wr);
-            if (dbg) dbg[j * cols + e] = v;
-            if (I8) {
-                float am = fabsf(v);
-                for (int o = 16; o; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
-                float d = am / 127.f, id = d ? 1.f / d : 0.f;
-                int q = (int)roundf(v * id);
-                int qs = q;
-                for (int o = 16; o; o >>= 1) qs += __shfl_xor_sync(0xffffffffu, qs, o);
-                ((signed char*)xv)[(e / Fm::UEL) * (Fm::UEL + XPAD) + e % Fm::UEL] = (signed char)q;
-                if (lane == 0) { int u = sb / NSB, ib = sb % NSB; xsum[u * DS + 2 * ib] = d; xsum[u * DS + 2 * ib + 1] = d * (float)qs; }
-            } else {
-                xv[(e / Fm::UEL) * (Fm::UEL + Fm::PAD) + e % Fm::UEL] = v;
-                if (KQ) {
-                    for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-                    if (lane == 0) xsum[sb] = v;
+        // UN blocos de 32 por vez: todas as leituras globais saem antes da conta (a latencia de L2 dominava o prologo)
+        constexpr int UN = 4;
+        const int nsbt = cols / 32, rotsb = (blockIdx.x * 7) % nsbt;
+        for (int sb0 = cwid; sb0 < nsbt; sb0 += cw * UN) {
+            float v[UN], rw[UN];
+#pragma unroll
+            for (int u = 0; u < UN; u++) {
+                const int sb = (sb0 + u * cw + rotsb) % nsbt;
+                rw[u] = 0.f;
+                v[u] = sb0 + u * cw < nsbt ? pro_elem<PRO>(pv, ss, zs, j, sb * 32 + lane, rw[u]) : 0.f;
+            }
+#pragma unroll
+            for (int u = 0; u < UN; u++) {
+                if (sb0 + u * cw >= nsbt) break;
+                const int sb = (sb0 + u * cw + rotsb) % nsbt;
+                const int e = sb * 32 + lane;
+                float x = v[u];
+                if (PRO == P_HCN_C1 || PRO == P_HCN_C2 || PRO == P_PRE) { if (wr) out4[e] = rw[u]; }
+                if (dbg) dbg[j * cols + e] = x;
+                if (I8) {
+                    float am = fabsf(x);
+                    for (int o = 16; o; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+                    float d = am / 127.f, id = d ? 1.f / d : 0.f;
+                    int q = (int)roundf(x * id);
+                    int qs = q;
+                    for (int o = 16; o; o >>= 1) qs += __shfl_xor_sync(0xffffffffu, qs, o);
+                    ((signed char*)xv)[(e / Fm::UEL) * (Fm::UEL + XPAD) + e % Fm::UEL] = (signed char)q;
+                    if (lane == 0) { int uq = sb / NSB, ib = sb % NSB; xsum[uq * DS + 2 * ib] = d; xsum[uq * DS + 2 * ib + 1] = d * (float)qs; }
+                } else {
+                    xv[(e / Fm::UEL) * (Fm::UEL + Fm::PAD) + e % Fm::UEL] = x;
+                    if (KQ) {
+                        for (int o = 16; o; o >>= 1) x += __shfl_xor_sync(0xffffffffu, x, o);
+                        if (lane == 0) xsum[sb] = x;
+                    }
                 }
             }
         }
@@ -326,6 +356,20 @@ __device__ __forceinline__ void gemv_dispatch(const Task& T, int g, const u8* sl
     case 29: gemv_stage<14, true, G>(T, g, sl, xs, lane, argmax, bk); break;
     case 46: gemv_stage<23, false, G>(T, g, sl, xs, lane, argmax, bk); break;
     case 47: gemv_stage<23, true, G>(T, g, sl, xs, lane, argmax, bk); break;
+    }
+}
+
+template <int TY, bool I8>
+__device__ __forceinline__ void xprep(const Task& T, const float* ss, const float* zs, float* xs, int cwid, int cw, int lane, bool wr, float* dbg) {
+    switch (T.pro) {  // um laco por modo de prologo: sem ramo no corpo desenrolado, as leituras globais saem juntas
+    case P_HCN: xprep_p<TY, I8, P_HCN>(T, ss, zs, xs, cwid, cw, lane, wr, dbg); break;
+    case P_HCN_C1: xprep_p<TY, I8, P_HCN_C1>(T, ss, zs, xs, cwid, cw, lane, wr, dbg); break;
+    case P_HCN_C2: xprep_p<TY, I8, P_HCN_C2>(T, ss, zs, xs, cwid, cw, lane, wr, dbg); break;
+    case P_PRE: xprep_p<TY, I8, P_PRE>(T, ss, zs, xs, cwid, cw, lane, wr, dbg); break;
+    case P_SILU: xprep_p<TY, I8, P_SILU>(T, ss, zs, xs, cwid, cw, lane, wr, dbg); break;
+    case P_GDNOUT: xprep_p<TY, I8, P_GDNOUT>(T, ss, zs, xs, cwid, cw, lane, wr, dbg); break;
+    case P_SWIGLU: xprep_p<TY, I8, P_SWIGLU>(T, ss, zs, xs, cwid, cw, lane, wr, dbg); break;
+    default: xprep_p<TY, I8, P_LOAD>(T, ss, zs, xs, cwid, cw, lane, wr, dbg); break;
     }
 }
 
@@ -496,12 +540,15 @@ __device__ void consumer(const Cfg& C, Hdr* h, float* xb, u8* ring, int wid, int
         stage_range(T, sm, nsm, s0, s1);
         const int cnt = s1 - s0;
         if (cnt <= 0) continue;
+        const bool prof = (C.mode & M_PROF) && sm == 0 && tid == 0;  // ciclos por fase na SM 0: [espera deps, prologo, estagios, cauda]
+        long long pa = prof ? clock64() : 0, pb = 0, pc = 0, pd = 0, pp = 0;
         const int v = (sm - T.rot + nsm) % nsm;
         // 1. dependencias (so a thread 0; as demais esperam na barreira)
         if (!nodeps && tid == 0) {
             for (int d = 0; d < 3; d++) if (T.dep[d] >= 0) wait_done(C, T.dep[d], (u32)C.tasks[T.dep[d]].need * C.epoch);
         }
         cbar(cw);
+        if (prof) pb = clock64();
         if (tid == 0) h->started = t + 1;
         const bool bad = is_bad(C);
         // 2. prologo
@@ -518,6 +565,7 @@ __device__ void consumer(const Cfg& C, Hdr* h, float* xb, u8* ring, int wid, int
                     }
                 }
                 pre_pass(T, h, zs, tid, wid, cw, lane);
+                if (prof) pp = clock64();
                 xprep_dispatch(T, h->stats + 16, zs, xb, wid, cw, lane, v == 0 && (T.flags & FL_STORE), dbg);
             } else if (T.kind == K_GDN) {
                 gdn_pro(T, xb, C.epoch, s0, s1, tid, wid, cw, lane);
@@ -526,6 +574,7 @@ __device__ void consumer(const Cfg& C, Hdr* h, float* xb, u8* ring, int wid, int
             }
         }
         cbar(cw);
+        if (prof) pc = clock64();
         // 3. estagios
         u64 bk = 0;
         float av[8] = {0, 0, 0, 0, 0, 0, 0, 0};
@@ -541,7 +590,7 @@ __device__ void consumer(const Cfg& C, Hdr* h, float* xb, u8* ring, int wid, int
             DBGW(t, (int)q, 1);
             if (l2only) { int nb; sl = stage_src(T, g, h->ids, nb); }
             else {
-                if (!mb_wait(C, &h->full[slot], (u32)((q / ns) & 1), 3000 + t, (int)q)) continue;
+                if (!(C.mode & M_NOSTREAM) && !mb_wait(C, &h->full[slot], (u32)((q / ns) & 1), 3000 + t, (int)q)) continue;
                 sl = ring + (long long)slot * SLOT;
             }
             DBGW(t, (int)q, 2);
@@ -555,7 +604,7 @@ __device__ void consumer(const Cfg& C, Hdr* h, float* xb, u8* ring, int wid, int
             __syncwarp();
             DBGW(t, (int)q, 3);
             if (lane == 0) {
-                if (!l2only) mb_arrive(&h->empty[slot]);
+                if (!l2only && !(C.mode & M_NOSTREAM)) mb_arrive(&h->empty[slot]);
                 atomicAdd((int*)&h->consumed, 1);
             }
         }
@@ -565,8 +614,10 @@ __device__ void consumer(const Cfg& C, Hdr* h, float* xb, u8* ring, int wid, int
             if (lane == 0 && bk) atomicMax(C.best + (C.epoch & 1), bk);
         }
         // 4. sinaliza a tarefa (um incremento por SM)
+        if (prof) pd = clock64();
         cbar(cw);
         if (!nodeps && tid == 0) red_rel(C.done + (long long)t * 32);
+        if (prof) { int* d_ = C.err + 8000 + t * 8; d_[0] = (int)(pb - pa); d_[1] = (int)(pc - pb); d_[2] = (int)(pd - pc); d_[3] = (int)(clock64() - pd); d_[4] = pp ? (int)(pp - pb) : 0; d_[5] = ((volatile int*)h->stats)[56]; d_[6] = ((volatile int*)h->stats)[57]; d_[7] = ((volatile int*)h->stats)[58]; }
     }
 }
 
@@ -574,6 +625,7 @@ __device__ void producer(const Cfg& C, Hdr* h, u8* ring, int p, int lane, int sm
     const int ns = C.ns, pw = C.pw;
     const bool l2only = C.mode & M_L2ONLY;
     long q = 0;
+    if (C.mode & M_NOSTREAM) return;
     for (int t = C.t_lo; t < C.t_hi; t++) {
         const Task T = C.tasks[t];
         if (T.kind == K_TOPK || (C.t_only >= 0 && t != C.t_only)) continue;

@@ -34,6 +34,8 @@ pub const M_NOCOMP: i32 = 4;
 pub const M_DBG: i32 = 8;
 pub const M_EXPPF_OFF: i32 = 16;
 pub const M_L2ONLY: i32 = 32;
+pub const M_PROF: i32 = 128;
+pub const M_NOSTREAM: i32 = 256;
 
 /// Espelha `struct Task` de mk.cu (192 B).
 #[repr(C)]
@@ -444,6 +446,12 @@ impl Mk {
         let mut v = vec![0i32; self.d_err.bytes / 4];
         s.copy_dtoh(&mut v, &self.d_err)?; s.sync()?;
         Ok(v[16..].to_vec())
+    }
+    /// Ciclos por tarefa na SM 0 (modo M_PROF): [espera deps, prologo, estagios, cauda].
+    pub fn prof(&self, s: &Stream) -> qr_cuda::Result<Vec<[i32; 8]>> {
+        let mut v = vec![0i32; self.d_err.bytes / 4];
+        s.copy_dtoh(&mut v, &self.d_err)?; s.sync()?;
+        Ok((0..self.tasks.len()).map(|t| [v[8000 + 8 * t], v[8001 + 8 * t], v[8002 + 8 * t], v[8003 + 8 * t], v[8004 + 8 * t], v[8005 + 8 * t], v[8006 + 8 * t], v[8007 + 8 * t]]).collect())
     }
     pub fn err_code(&self, s: &Stream) -> qr_cuda::Result<i32> {
         Ok(self.err_info(s)?[0])

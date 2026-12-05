@@ -1,0 +1,158 @@
+# Banda no decode: onde estamos e o que ainda dá para tentar
+
+Resumo de 2026-12-05 para pensar em possibilidades. Rótulos: **[medido]**, **[estimado]**
+(conta com números medidos), **[hipótese]** (não verificado).
+
+## 1. A régua
+
+- Teto de leitura da 3090: **884 GB/s** [medido] (936 nominal).
+- Um token lê **2.640 MiB = 2,768 GB** de pesos [medido], então a 100% leva **3,13 ms** (~318 t/s).
+  95% é ≤ 3,30 ms/token (~302 t/s).
+- O token é uma cadeia de **~403 níveis de dependência**: 10 por camada × 40, mais 3 da cabeça
+  [contado]. Em média ~6,9 MB por nível, mas muito desigual:
+
+| classe | MiB/token | % dos bytes | níveis/token | observação |
+|---|---|---|---|---|
+| GDN denso (qkv_gate, ssm_out, beta_alpha) | 758 | 29% | 60 | matrizes de 8–17 MiB |
+| experts roteados (8 de 256) | 520 | 20% | 80 | endereço só depois do top-k |
+| output (cabeça) | 398 | 15% | 1 | uma matriz grande, flui bem |
+| hyper-connections | 311 | 12% | **162** | 40% dos níveis com 12% dos bytes, ~1,9 MiB por nível |
+| atenção q/k/v/o | 276 | 10% | 20 | |
+| recorrência GDN / núcleo da atenção | (estado) | — | 40 | sem pesos; lê 2 MiB de estado por camada GDN |
+| router | (no GDN/HC) | — | 40 | junto com o gate_up do shared expert |
+| shared expert | 128 | 5% | (0) | cabe nos níveis do router e dos experts |
+
+O problema não é ler os bytes, e sim ler **~400 pedaços em fila**, cada um esperando o anterior.
+
+## 2. O que foi medido
+
+| caminho | ms/token | banda | nota |
+|---|---|---|---|
+| llama.cpp | ~9 | ~37% | referência |
+| gemv_fast, um kernel isolado | — | 79–96% por launch | perde na rampa e na cauda de cada launch |
+| **F4a: CUDA graph por token (caminho atual)** | **6,7** | **47%** | 149 t/s |
+| megakernel r1–r3 (anel cp.async, contadores, x pelo último SM) | 15–17 | ~20% | handoff caro |
+| megakernel: **só streaming, sem dependências, 16 warps com `ld.global.nc`** | 3,05 | **96–98%** | o hardware entrega |
+| megakernel r4: só as 403 barreiras, sem pesos | 0,94 | — | ~2,3 µs por nível, com top-k lento |
+| megakernel r4: pesos + barreira por nível, sem cálculo | 4,9–5,9 | 51–61% | parou aqui |
+| megakernel r4: os mesmos pesos sem barreira de grade | 3,62 | 83% | |
+| esqueleto: 400 níveis de 2 MiB, só streaming | — | 54% | 4,4 µs por nível contra 2,4 ideais |
+
+Custos isolados [medido]:
+- **Barreira de grade:** 0,63 µs em microbench e ~0,9 µs dentro do kernel.
+- **Custo exposto por dependência no esqueleto:** **δ ≈ 3,7 µs**. Precisaria ficar perto de
+  0,5 µs se nada se sobrepuser.
+- **Atraso do SM mais lento:** ~1,5 ms por token. A barreira paga o máximo dos 82 SMs, não a média.
+  Cada warp recebe só 0 a 3 tiles de 2–6,7 KB por nível.
+- **Lookahead em registradores** (pedir os pesos do nível seguinte antes da barreira) **não
+  ajudou**: 5,34 contra 4,90 ms sem ele. **Ninguém descobriu por quê.**
+- **Prefetch no L2**, no graph e no megakernel, não deu ganho. O L2 de 6 MB é reescrito em ~7 µs.
+- Montar o x no último SM a chegar custava 17–46 µs por tarefa contra ~2 previstos. Causa provável
+  [hipótese do Fable, com números que fecham]: um SM lendo dados frios com 1/82 da banda, em
+  rodadas sequenciais, e a mesma entrada refeita várias vezes.
+
+Literatura [publicado]: megakernels de decode chegam a **62–86%** do pico.
+- Hazy, Llama-1B na H100: 78%.
+- MPK, Qwen3-8B na A100: ~80%.
+- MegaQwen, Qwen3-0.6B **na 3090**: 71%.
+- Cohere, MoE de 30B na H100: 62% em batch 1.
+
+Ninguém publicou 95% fim a fim.
+
+## 3. O modelo de custo e a pergunta-chave
+
+Com lookahead funcionando, a memória não para durante as esperas. O tempo do token fica:
+
+```
+T ≈ max( bytes / B ,  bytes / C + N · δ )
+```
+
+B = 884 GB/s; C = velocidade de calcular sobre pesos **já no chip**; N ≈ 403; δ = espera exposta
+por nível. Para 95% (T ≤ 3,3 ms):
+
+| se C for... | folga para as esperas | δ máximo por nível |
+|---|---|---|
+| C ≈ B | ~0 | 95% impossível |
+| C = 1,5 × B | 1,1 ms | ~2,7 µs |
+| C = 2 × B | 1,6 ms | ~4 µs |
+| C = 3 × B | 2,1 ms | ~5 µs |
+
+**Ninguém mediu C ainda.** O Fable inferiu C ≈ B porque trocar o formato do x muda 10–17% da
+vazão. Mas isso mede o cálculo misturado com a leitura, não o cálculo sozinho.
+
+Conta de teto [estimado]: a 3090 faz ~18 T operações inteiras/s. Desquantizar IQ4_XS e fazer o
+produto com dp4a custa algo como 2–4 operações por byte, o que daria C na casa de 4–9 TB/s, ou
+seja **5–10× B**. Se isso se confirmar, **95% volta a ser fisicamente possível**: o δ medido
+(~3,7 µs) caberia na folga. Para isso a memória teria que nunca parar, com 1–2 níveis de pesos
+sempre bufferizados no chip (smem ~8 MB + registradores ~20 MB).
+
+**Esta é a medição que decide se vale insistir.**
+
+## 4. Possibilidades
+
+### A. Medir antes de construir (barato, decide o resto)
+
+1. **C por formato** (IQ4_XS, Q4_K, Q5_K, Q6_K, Q8_0) com os pesos já em smem, x em smem, todos os
+   SMs. Se C ≥ 2 × B, o caminho do megakernel com buffer profundo está aberto. Se C ≈ B, morre.
+2. **Por que o lookahead em registradores não sobrepõe.** Hipótese [não verificada]: a barreira de
+   grade usa um fence (`__threadfence`/release). No hardware, o `MEMBAR` espera os acessos à
+   memória **pendentes daquela thread**, inclusive as cargas de lookahead, e isso drena exatamente
+   a sobreposição que se queria. Teste:
+   - só uma thread que não carregou nada faz o fence e sinaliza;
+   - ou o lookahead vai por `cp.async` para smem, que não é drenado pelo fence até o `wait`.
+
+   Conferir no SASS (MEMBAR, DEPBAR, ordem das LDG).
+3. **Esqueleto com buffer de 2 níveis**: os pesos dos níveis k+1 e k+2 em smem via `cp.async` antes
+   de cada barreira, cálculo stub. Se der ≥ 85%, o resto é engenharia.
+
+### B. Cortar níveis da cadeia (reduz N diretamente)
+
+4. **Fusão split-K de GEMVs encadeados.** Quando o próximo GEMV recebe f(y) com f elemento a
+   elemento, o SM que produz uma fatia de y já calcula a contribuição parcial
+   `W2[:, fatia] · f(y_fatia)`. Só falta somar as parciais, e um nível some.
+   - Candidatos: gate_up → swiglu → down dos experts e do shared expert, e out_proj → hc_down.
+   - A norma RMS sai do caminho pela identidade `W·(rs ⊙ v) = Σ_s rs_s · (W_s · v_s)`.
+   - Pode tirar 2–3 níveis por camada (~25% de N) [estimado].
+   - Custo: a soma das parciais em ordem fixa (determinística).
+5. **Juntar níveis independentes:**
+   - qkv_gate + beta_alpha;
+   - q/k/v da atenção;
+   - router + gate_up do shared expert;
+   - down do shared expert junto com os experts.
+
+   Parte já entrou na r4.
+6. **Replicar resultados minúsculos em todos os SMs** (top-k, silu do li, beta/alpha, inject) em
+   vez de esperar por eles. Troca uma dependência de grade por cálculo redundante barato.
+
+### C. Diminuir δ
+
+7. **Balanceamento dinâmico dentro do nível** (contador atômico de tiles) em vez de divisão
+   estática. Ataca o ~1,5 ms de atraso do SM mais lento. Não testado.
+8. **Sincronização em árvore ou por produtor:** cada consumidor espera só as fatias de que depende,
+   não a grade inteira. Isso era o desenho r1–r3, que falhou por outras razões (x e varredura de
+   ouvintes), não necessariamente pela ideia.
+9. **Descritores em smem** e um warp controlador (padrão do MPK e da Cohere). Nada de copiar
+   structs de 192 B para a pilha.
+
+### D. Fora do megakernel
+
+10. **Fusões no graph** (próximo passo combinado): 6,7 → ~5,8 ms [estimado pelo Fable].
+11. **Graph em duas filas** (ideia do MegaOps): kernels pares e ímpares em streams diferentes, com
+    flag de dependência no device. O kernel k+1 enche o buffer enquanto o k calcula: lookahead de
+    um nível sem megakernel. 60–70% [palpite].
+12. **MTP (F6, em andamento):** mais tokens por passo. Não muda o % por passo, mas aumenta t/s.
+13. **Requantizar o denso:** router F32 → F16 e Q8_0 → Q6_K/Q5_K, −235 a −340 MiB/token. Mais
+    t/s, % igual.
+
+## 5. Caminho sugerido se a decisão for insistir nos 95%
+
+1. Medir **A1** (C) e **A2** (o fence drena o lookahead?). Um dia, no máximo.
+2. Se C ≥ 2B e o lookahead sobrepuser: esqueleto **A3** com buffer de 2 níveis. Portão: ≥ 85% só
+   com streaming e barreiras.
+3. Com o portão passando: **B4/B5/B6** para cortar N, e só então o cálculo real e a integração
+   com o modelo.
+4. Se C ≈ B ou o lookahead não sobrepuser de jeito nenhum: 95% fica fora. Ficar com graph,
+   fusões e MTP (meta ~80%).
+
+Arquivos: `PLAN.md` (fases e números), `logs/mk/` (linhas do tempo r1–r4), `crates/qr-cuda/kernels/mk4.cu` e
+`crates/qr-model/examples/mk4_bench.rs` (r4 e esqueleto), `logs/gemv-bench-f3.txt` (GEMV isolado).

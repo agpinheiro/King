@@ -32,6 +32,7 @@ fn main() -> Result<(), String> {
     let mut a = std::env::args().skip(1);
     let (mut prompt, mut n, mut ctx, mut check) = (None, 128usize, 4096usize, None);
     let mut model = qr_model::MODEL.to_string();
+    let (mut ppl, mut chunks) = (None::<String>, 4usize);
     while let Some(k) = a.next() {
         let mut v = || a.next().ok_or(format!("{k} precisa de valor"));
         match k.as_str() {
@@ -39,6 +40,8 @@ fn main() -> Result<(), String> {
             "-n" => n = v()?.parse().map_err(|_| "-n")?,
             "--ctx" => ctx = v()?.parse().map_err(|_| "--ctx")?,
             "--check" => check = Some(v()?),
+            "--ppl" => ppl = Some(v()?),
+            "--chunks" => chunks = v()?.parse().map_err(|_| "--chunks")?,
             "--model" => model = v()?,
             _ => return Err(format!("argumento desconhecido {k}")),
         }
@@ -57,6 +60,43 @@ fn main() -> Result<(), String> {
     let t0 = Instant::now();
     let mut m = Model::new(&g, Mode::Resident, ctx)?;
     eprintln!("carga: {:.1} s; livre depois {} MiB", t0.elapsed().as_secs_f64(), m.free_vram()? >> 20);
+
+    if let Some(path) = ppl {
+        // igual ao llama-perplexity: tokeniza (o vocab Qwen nao adiciona BOS), chunks de `ctx` tokens, estado zerado por
+        // chunk, so a segunda metade (posicoes ctx/2 .. ctx-2, alvo = token seguinte) entra no NLL.
+        let text = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
+        let toks = tok.encode(&text, true);
+        if toks.len() < (chunks + std::env::var("QR_PPL_SKIP").ok().and_then(|v| v.parse().ok()).unwrap_or(0)) * ctx { return Err(format!("{} tokens < {chunks} x {ctx}", toks.len())); }
+        let first = ctx / 2;
+        std::fs::write("logs/ppl-ours-tokens.txt", format!("{:?}", &toks[..chunks * ctx])).ok();
+        let (mut nll, mut nll2, mut count) = (0f64, 0f64, 0usize);
+        let mut all: Vec<f64> = vec![];
+        let t0 = Instant::now();
+        let skip: usize = std::env::var("QR_PPL_SKIP").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        for c in skip..skip + chunks {
+            m.reset()?;
+            let ch = &toks[c * ctx..(c + 1) * ctx];
+            let (mut cn, mut cc) = (0f64, 0usize);
+            for (pos, &t) in ch[..ctx - 1].iter().enumerate() {
+                m.decode(t)?;
+                if pos >= first {
+                    let l = m.logits()?;
+                    let mx = l.iter().cloned().fold(f32::MIN, f32::max) as f64;
+                    let lse = l.iter().map(|&x| (x as f64 - mx).exp()).sum::<f64>().ln() + mx;
+                    let v = lse - l[ch[pos + 1] as usize] as f64;
+                    nll += v; nll2 += v * v; count += 1; cn += v; cc += 1; all.push(v);
+                }
+            }
+            println!("chunk {} PPL = {:.4}  | acumulado {:.4}  ({:.1} s)", c + 1, (cn / cc as f64).exp(), (nll / count as f64).exp(), t0.elapsed().as_secs_f64());
+        }
+        let (av, av2) = (nll / count as f64, nll2 / count as f64);
+        let sd = ((av2 - av * av) / (count as f64 - 1.0)).sqrt();
+        println!("Final estimate: PPL = {:.4} +/- {:.5}  ({count} tokens)", av.exp(), sd * av.exp());
+        let nl: Vec<String> = all.iter().map(|v| format!("{v:.5}")).collect();
+        std::fs::write("logs/ppl-ours-nll.txt", nl.join("
+")).ok();
+        return Ok(());
+    }
 
     if let Some(path) = check {
         let j = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;

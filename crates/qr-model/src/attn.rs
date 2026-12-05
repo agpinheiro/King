@@ -40,12 +40,12 @@ impl PrepOut {
     }
 }
 
-pub struct Attn { _m: Module, prep: Function, decode: Function }
+pub struct Attn { _m: Module, prep: Function, decode: Function, emu: i32 }
 impl Attn {
     pub fn new() -> Result<Self> {
         let m = Module::load(cubin::ATTN)?;
         let (prep, decode) = (m.function("attn_prep")?, m.function("attn_decode")?);
-        Ok(Self { _m: m, prep, decode })
+        Ok(Self { _m: m, prep, decode, emu: std::env::var("QR_Q8_1").is_ok_and(|v| v == "1") as i32 })
     }
 
     /// q-norm/k-norm + IMROPE de texto (posicao `pos`) + escrita de K (pos. rope) e V na celula `pos`.
@@ -71,10 +71,10 @@ impl Attn {
         assert!(n >= 1 && n <= kv.max_ctx && n <= MAX_CELLS);
         let (mut qp, mut qf, mut kc, mut vc) = (q.ptr, qfull.ptr, kv.k.ptr, kv.v.ptr);
         let (mut mc, mut nn, mut sc) = (kv.max_ctx as u32, n as u32, 1.0 / (HEAD_DIM as f32).sqrt());
-        let (mut pg, mut gt) = (pregate.ptr, gated.ptr);
+        let (mut pg, mut gt, mut emu) = (pregate.ptr, gated.ptr, self.emu);
         unsafe {
             s.launch(self.decode, Launch { grid: (N_HEAD as u32, 1, 1), block: (256, 1, 1), smem: (n * 4) as u32 },
-                &mut [arg!(qp), arg!(qf), arg!(kc), arg!(vc), arg!(mc), arg!(nn), arg!(sc), arg!(pg), arg!(gt)])
+                &mut [arg!(qp), arg!(qf), arg!(kc), arg!(vc), arg!(mc), arg!(nn), arg!(sc), arg!(pg), arg!(gt), arg!(emu)])
         }
     }
 }

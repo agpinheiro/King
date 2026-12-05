@@ -389,6 +389,14 @@ impl<'g> Model<'g> {
         self.head()
     }
 
+    /// Nova sequencia: zera estados GDN, historico do PLE e a lista de tokens (o KV e lido so ate a posicao atual).
+    pub fn reset(&mut self) -> Res<()> {
+        for st in self.gdn.iter().flatten() { self.s.memset(&st.conv, 0).map_err(e)?; self.s.memset(&st.s, 0).map_err(e)?; }
+        self.ple.reset(&self.s)?;
+        self.tokens.clear();
+        self.s.sync().map_err(e)
+    }
+
     /// Logits do ultimo `decode` (248320 f32).
     pub fn logits(&self) -> Res<Vec<f32>> { crate::download(&self.s, &self.b.logits, self.b.logits.bytes / 4).map_err(e) }
 
@@ -587,6 +595,156 @@ mod tests {
                 m.hp.recurrent_layers[il], ty("attn_qkv_gate"), ty("attn_q"), ty("ssm_out"), ty("attn_output"),
                 ty("ffn_gate_exps"), ty("ffn_up_exps"), ty("ffn_down_exps"), ty("ffn_down_shexp"),
                 ty("hc_ffn_down_inject"), ty("hc_ffn_up"));
+        }
+    }
+
+    /// Prompt longo (golden/ref600, 608 tokens do llama.cpp em lote): cos por camada em faixas de posicao.
+    /// Resident (rapido). So roda com `--ignored` e com o dump presente.
+    #[test]
+    #[ignore]
+    fn long_prompt_vs_golden() {
+        let dir = "E:/DEV/QwenRunner/golden/ref600";
+        if !std::path::Path::new(&format!("{dir}/meta.json")).exists() { eprintln!("SKIP"); return; }
+        let meta = std::fs::read_to_string(format!("{dir}/meta.json")).unwrap();
+        let prompt = ids(&meta, "prompt_ids");
+        let np = prompt.len();
+        let rd = |n: &str| crate::npy::read(&format!("{dir}/step_prompt/{n}.npy")).unwrap().data;
+        let gg = Gguf::open(MODEL).unwrap();
+        let mut m = Model::new(&gg, Mode::Resident, np + 8).unwrap();
+        let gold: Vec<Vec<f32>> = (0..N_LAYER).map(|il| rd(&format!("l_last-{il}"))).collect();
+        let mut cos = vec![vec![f64::NAN; N_LAYER]; np];
+        for (p, &tok) in prompt.iter().enumerate() {
+            m.decode_hook(tok, &mut |il, st, r| {
+                let rows = gold[il].len() / R_LEN;
+                if p + rows >= np {
+                    let row = p + rows - np;
+                    cos[p][il] = compare(&download(st, r, R_LEN).map_err(e)?, &gold[il][row * R_LEN..(row + 1) * R_LEN]).1;
+                }
+                Ok(())
+            }).unwrap();
+        }
+        let bands = [(0, 1), (1, 2), (2, 3), (3, 4), (4, 8), (8, 16), (16, 32)];
+        eprint!("il  type ");
+        for (a, b) in bands { eprint!(" {a:>3}-{b:<3}"); }
+        eprintln!();
+        for il in 0..N_LAYER {
+            eprint!("{il:2}  {}   ", if m.hp.recurrent_layers[il] { "gdn " } else { "attn" });
+            for (a, b) in bands {
+                let v: Vec<f64> = (a..b.min(np)).map(|p| cos[p][il]).filter(|c| !c.is_nan()).collect();
+                if v.is_empty() { eprint!("    -   "); } else { eprint!(" {:.5}", v.iter().sum::<f64>() / v.len() as f64); }
+            }
+            eprintln!();
+        }
+    }
+
+    /// Decode contra decode: golden/dec160 (llama.cpp com o prompt token a token, `golden --tokenwise`), estado igual dos
+    /// dois lados. cos por camada nas posicoes dumpadas. Rode com e sem `QR_Q8_1=1`.
+    #[test]
+    #[ignore]
+    fn decode_vs_decode_golden() {
+        let dir = "E:/DEV/QwenRunner/golden/dec160";
+        if !std::path::Path::new(&format!("{dir}/meta.json")).exists() { eprintln!("SKIP"); return; }
+        let meta = std::fs::read_to_string(format!("{dir}/meta.json")).unwrap();
+        let prompt = ids(&meta, "prompt_ids");
+        let ps = [5usize, 30, 80, 140];
+        let gg = Gguf::open(MODEL).unwrap();
+        let mut m = Model::new(&gg, Mode::Resident, prompt.len() + 8).unwrap();
+        let mut cos = vec![vec![f64::NAN; N_LAYER]; ps.len()];
+        let mut mx = vec![vec![0f32; N_LAYER]; ps.len()];
+        for (p, &tok) in prompt.iter().enumerate() {
+            let k = ps.iter().position(|&q| q == p);
+            let probe: Vec<(&str, u64, usize)> = vec![
+                ("linear_attn_qkvz-1", m.b.qkvz.ptr, 12288), ("linear_attn_out-1", m.b.y.ptr, 2048),
+                ("ffn_moe_logits-1", m.b.logits_r.ptr, 256), ("ffn_moe_out-1", m.b.moe.ptr, 2048), ("ffn_out-1", m.b.ffn.ptr, 2048)];
+            m.decode_hook(tok, &mut |il, st, r| {
+                if k.is_some() && il == 1 {
+                    for &(nm, ptr, n) in &probe {
+                        let b = std::mem::ManuallyDrop::new(DevBuf { ptr, bytes: n * 4 });
+                        let want = crate::npy::read(&format!("{dir}/step_{}/{nm}.npy", 1000 + p)).unwrap().data;
+                        let (d, c) = compare(&download(st, &b, n).map_err(e)?, &want);
+                        eprintln!("pos {p} L1 {nm}: cos {c:.8} max-abs {d:.2e} (max|golden| {:.3e})", want.iter().fold(0f32, |a, v| a.max(v.abs())));
+                    }
+                }
+                if let Some(k) = k {
+                    let want = crate::npy::read(&format!("{dir}/step_{}/l_last-{il}.npy", 1000 + p)).unwrap().data;
+                    let (d, c) = compare(&download(st, r, R_LEN).map_err(e)?, &want[want.len() - R_LEN..]);
+                    cos[k][il] = c; mx[k][il] = d;
+                }
+                Ok(())
+            }).unwrap();
+            if k.is_some() {
+                for (nm, b, n) in [("ple_gate-1", &m.ple.gate, 4), ("ple_gated_value-1", &m.ple.gated, 8192), ("ple_conv_out-1", &m.ple.conv, 8192)] {
+                    let want = crate::npy::read(&format!("{dir}/step_{}/{nm}.npy", 1000 + p)).unwrap().data;
+                    let (d, c) = compare(&download(&m.s, b, n).map_err(e).unwrap(), &want);
+                    let mine = download(&m.s, b, n).map_err(e).unwrap();
+                    let nbad = mine.iter().zip(&want).filter(|(a, b)| (**a - **b).abs() > 2e-6).count();
+                    eprintln!("pos {p} {nm}: cos {c:.8} max-abs {d:.2e} (max|golden| {:.3e}) elementos com erro >2e-6: {nbad}/{n}", want.iter().fold(0f32, |a, v| a.max(v.abs())));
+                }
+            }
+        }
+        eprintln!("il  cos@pos {ps:?}   max-abs@pos");
+        for il in 0..N_LAYER {
+            eprint!("{il:2} ");
+            for k in 0..ps.len() { eprint!(" {:.7}", cos[k][il]); }
+            eprint!("  ");
+            for k in 0..ps.len() { eprint!(" {:.2e}", mx[k][il]); }
+            eprintln!();
+        }
+    }
+
+    /// Isola a semente: em cada posicao 0..8 troca R depois da camada `QR_FIX_AT` (padrao 1) pelo R do golden
+    /// (decode token a token) e mede o cos por camada na posicao 7. Se as camadas seguintes ficam exatas, o forward
+    /// e fiel e o desvio nasce antes da camada trocada.
+    #[test]
+    #[ignore]
+    fn fixed_seed_decode() {
+        let dir = "E:/DEV/QwenRunner/golden/dec8";
+        if !std::path::Path::new(&format!("{dir}/meta.json")).exists() { eprintln!("SKIP"); return; }
+        let meta = std::fs::read_to_string(format!("{dir}/meta.json")).unwrap();
+        let prompt = ids(&meta, "prompt_ids");
+        let fix: usize = std::env::var("QR_FIX_AT").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+        let gg = Gguf::open(MODEL).unwrap();
+        let mut m = Model::new(&gg, Mode::Resident, 64).unwrap();
+        for (p, &tok) in prompt[..8].iter().enumerate() {
+            let mut row = vec![];
+            let (qkvz_p, cc_p, gy_p, y_p, lr_p, moe_p, ffn_p) = (m.b.qkvz.ptr, m.b.gscr.c.ptr, m.b.gy.ptr, m.b.y.ptr, m.b.logits_r.ptr, m.b.moe.ptr, m.b.ffn.ptr);
+            let probe: Vec<(&str, u64, usize)> = vec![
+                ("Qcur_full-3", m.b.qfull.ptr, 8192), ("Qcur_normed-3", m.b.prep.q_normed.ptr, 4096), ("Qcur-3", m.b.prep.q_rope.ptr, 4096),
+                ("Kcur_normed-3", m.b.prep.k_normed.ptr, 512), ("attn_pregate-3", m.b.pregate.ptr, 4096), ("attn_gated-3", m.b.gated.ptr, 4096),
+                ("attn_output-3", m.b.y.ptr, 2048), ("hc_mixed-3", m.b.a.ptr, 2048)];
+            m.decode_hook(tok, &mut |il, st, r| {
+                if il == 2 && p <= 1 {
+                    let pr: Vec<(&str, u64, usize)> = vec![
+                        ("linear_attn_qkvz-2", qkvz_p, 12288), ("conv_output_silu-2", cc_p, 8192), ("final_output-2", gy_p, 4096),
+                        ("linear_attn_out-2", y_p, 2048), ("ffn_moe_logits-2", lr_p, 256), ("ffn_moe_out-2", moe_p, 2048), ("ffn_out-2", ffn_p, 2048)];
+                    for &(nm, ptr, n) in &pr {
+                        let b = std::mem::ManuallyDrop::new(DevBuf { ptr, bytes: n * 4 });
+                        let want = crate::npy::read(&format!("{dir}/step_{}/{nm}.npy", 1000 + p)).unwrap().data;
+                        let (d, c) = compare(&download(st, &b, n).map_err(e)?, &want);
+                        eprintln!("pos {p} L2 {nm}: cos {c:.9} max-abs {d:.2e} (max|golden| {:.3e})", want.iter().fold(0f32, |a, v| a.max(v.abs())));
+                    }
+                }
+                if il == 3 && p <= 1 {
+                    for &(nm, ptr, n) in &probe {
+                        let b = std::mem::ManuallyDrop::new(DevBuf { ptr, bytes: n * 4 });
+                        let want = crate::npy::read(&format!("{dir}/step_{}/{nm}.npy", 1000 + p)).unwrap().data;
+                        let (d, c) = compare(&download(st, &b, n).map_err(e)?, &want);
+                        eprintln!("pos {p} L3 {nm}: cos {c:.8} max-abs {d:.2e} (max|golden| {:.3e})", want.iter().fold(0f32, |a, v| a.max(v.abs())));
+                    }
+                }
+                let rd = |il: usize| crate::npy::read(&format!("{dir}/step_{}/l_last-{il}.npy", 1000 + p)).unwrap().data;
+                if il == fix { st.copy_htod(r, &rd(il)).map_err(e)?; }
+                if il >= fix {
+                    let (d, c) = compare(&download(st, r, R_LEN).map_err(e)?, &rd(il)[..R_LEN]);
+                    row.push((il, c, d));
+                }
+                Ok(())
+            }).unwrap();
+            eprintln!("pos {p} max-abs por camada 2..8: {}", row.iter().filter(|x| (2..9).contains(&x.0)).map(|x| format!("{:.1e}", x.2)).collect::<Vec<_>>().join(" "));
+            if false {
+                eprintln!("pos {p}, R trocado depois da camada {fix}:");
+                for (il, c, d) in row.iter().filter(|x| x.0 % 3 == 0 || x.0 < fix + 4) { eprintln!("  il {il:2} cos {c:.8} max-abs {d:.2e}"); }
+            }
         }
     }
 

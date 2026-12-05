@@ -62,13 +62,15 @@ extern "C" __global__ void attn_prep(const float* qfull, const float* kraw, cons
 // smem dinamico: n floats (scores). pregate/gated: [16][256].
 extern "C" __global__ void attn_decode(const float* q, const float* qfull, const __half* kc, const __half* vc,
                                        unsigned max_ctx, unsigned n, float scale,
-                                       float* pregate, float* gated) {
+                                       float* pregate, float* gated, int emu) {
     extern __shared__ float sc[];
     __shared__ float sm[8], qs[HD];
     int h = blockIdx.x, t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const __half* K = kc + (size_t)(h / (NH / NKV)) * max_ctx * HD;
     const __half* V = vc + (size_t)(h / (NH / NKV)) * max_ctx * HD;
-    qs[t] = q[h * HD + t];
+    // emu (QR_Q8_1=1): o llama.cpp na 3090 usa o kernel MMA f16: Q em f16, P = exp(S - (max + 3*ln2)) em f16 no P*V,
+    // soma das linhas em f32 sobre o P sem arredondar.
+    qs[t] = emu ? __half2float(__float2half(q[h * HD + t])) : q[h * HD + t];
     __syncthreads();
     for (unsigned j = warp; j < n; j += 8) {   // um warp por chave
         float a = 0.f;
@@ -87,11 +89,11 @@ extern "C" __global__ void attn_decode(const float* q, const float* qfull, const
     for (int i = 1; i < 8; i++) m = fmaxf(m, sm[i]);
     __syncthreads();
     float s = 0.f;
-    for (unsigned j = t; j < n; j += 256) { float e = __expf(sc[j] - m); sc[j] = e; s += e; }
+    for (unsigned j = t; j < n; j += 256) { float e = emu ? expf(sc[j] - (m + 3.0f * 0.6931f)) : __expf(sc[j] - m); sc[j] = e; s += e; }
     s = block_sum(s, sm);
     __syncthreads();
     float acc = 0.f;
-    for (unsigned j = 0; j < n; j++) acc += sc[j] * __half2float(V[(size_t)j * HD + t]);
+    for (unsigned j = 0; j < n; j++) acc += (emu ? __half2float(__float2half(sc[j])) : sc[j]) * __half2float(V[(size_t)j * HD + t]);
     acc /= s;
     float g = qfull[h * 2 * HD + HD + t];
     pregate[h * HD + t] = acc;

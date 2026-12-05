@@ -171,7 +171,7 @@ static void usage(const char * a0) {
 int main(int argc, char ** argv) {
     std::string mode, model = "E:/models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", prompt_file, out_dir, kv = "f16";
     std::string dump_list = "prompt,0,1";
-    int n_ctx = 4096, n_gen = -1, ubatch = 2048, threads = 8;
+    int n_ctx = 4096, n_gen = -1, ubatch = 2048, threads = 8; bool tokenwise = false;
     bool stop_eog = false;
 
     for (int i = 1; i < argc; ++i) {
@@ -190,6 +190,7 @@ int main(int argc, char ** argv) {
         else if (a == "--dump-steps") dump_list = next();
         else if (a == "--kv") kv = next();
         else if (a == "--ubatch") ubatch = atoi(next());
+        else if (a == "--tokenwise") tokenwise = true;
         else if (a == "--threads") threads = atoi(next());
         else if (a == "--stop-eog") stop_eog = true;
         else { fprintf(stderr, "golden: unknown argument %s\n", a.c_str()); usage(argv[0]); return 2; }
@@ -260,7 +261,7 @@ int main(int argc, char ** argv) {
     if (n < 0) { ids.resize(-n); n = llama_tokenize(vocab, prompt.data(), (int32_t) prompt.size(), ids.data(), (int32_t) ids.size(), true, true); }
     if (n <= 0) { fprintf(stderr, "golden: tokenization failed\n"); return 1; }
     ids.resize(n);
-    if (n > ubatch || n + n_gen > n_ctx) {
+    if ((!tokenwise && n > ubatch) || n + n_gen > n_ctx) {
         fprintf(stderr, "golden: prompt %d tokens + %d gen does not fit ubatch %d / ctx %d\n", n, n_gen, ubatch, n_ctx);
         return 1;
     }
@@ -299,7 +300,10 @@ int main(int argc, char ** argv) {
         return true;
     };
 
-    bool ok = run_step(-1, ids.data(), n);
+    bool ok = true;
+    if (tokenwise) {   // prompt one token at a time (decode path); step id 1000+i dumps to step_<1000+i>
+        for (int i = 0; ok && i < n; ++i) ok = run_step(1000 + i, &ids[i], 1);
+    } else ok = run_step(-1, ids.data(), n);
     for (int k = 0; ok && k + 1 < n_gen; ++k) {
         if (stop_eog && llama_vocab_is_eog(vocab, gen.back())) break;
         llama_token t = gen.back();

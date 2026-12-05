@@ -93,6 +93,28 @@ fn main() {
                 for w in 0..16 { let o = (blk * 16 + w) * 4; eprintln!("  blk {blk} warp {w}: t {} q {} fase {}", pr[o], pr[o + 1], pr[o + 2]); }
             }
         }
+        "pro" => {
+            // microbench do prologo HCN+int8 (8192 floats): ciclos por repeticao no bloco 0, 82 blocos ativos
+            let _lock = Lock::take();
+            let m = qr_cuda::Module::load(qr_cuda::cubin::MKPRO).unwrap();
+            let f = m.function("pro_micro").unwrap();
+            let n = 8192usize;
+            let r: Vec<f32> = (0..n).map(|i| ((i * 7919) % 1000) as f32 / 500.0 - 1.0).collect();
+            let (dr, dw) = (qr_model::upload(&s, &r).unwrap(), qr_model::upload(&s, &r).unwrap());
+            let (xq, sc, cy) = (qr_cuda::DevBuf::new(n).unwrap(), qr_cuda::DevBuf::new(1024 * 4).unwrap(), qr_cuda::DevBuf::new(82 * 8).unwrap());
+            for (var, nw) in [(0i32, 8i32), (0, 16), (1, 16)] {
+                let reps = 200i32;
+                s.sync().unwrap(); let tw = std::time::Instant::now();
+                let (mut p0, mut p1, mut p2, mut p3, mut p4) = (dr.ptr, dw.ptr, xq.ptr, sc.ptr, cy.ptr);
+                let (mut v, mut w, mut rp) = (var, nw, reps);
+                // SAFETY: argumentos na ordem de pro_micro.
+                unsafe { s.launch(f, qr_cuda::Launch { grid: (std::env::var("MK_GRID").ok().and_then(|v| v.parse().ok()).unwrap_or(82), 1, 1), block: (512, 1, 1), smem: 0 }, &mut [qr_cuda::arg!(p0), qr_cuda::arg!(p1), qr_cuda::arg!(p2), qr_cuda::arg!(p3), qr_cuda::arg!(p4), qr_cuda::arg!(v), qr_cuda::arg!(w), qr_cuda::arg!(rp)]).unwrap(); }
+                s.sync().unwrap();
+                let mut c = vec![0i64; 82];
+                s.copy_dtoh(&mut c, &cy).unwrap(); s.sync().unwrap();
+                println!("variante {var} warps {nw}: {} ciclos/rep; parede {:.2} us/rep => {:.2} GHz efetivo", c[0], tw.elapsed().as_secs_f64() * 1e6 / reps as f64, c[0] as f64 / (tw.elapsed().as_secs_f64() * 1e9 / reps as f64));
+            }
+        }
         "prof" => {
             // perfil da SM 0 por nome de tarefa (media entre camadas), 1 token apos aquecer; fases em us a ~1.7 GHz
             let _lock = Lock::take();

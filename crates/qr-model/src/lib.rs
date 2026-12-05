@@ -5,6 +5,8 @@ pub mod gdn;
 pub mod attn;
 pub mod hc_moe;
 pub mod ple;
+pub mod forward;
+pub mod gemv_fast;
 
 use qr_cuda::{DevBuf, Stream};
 

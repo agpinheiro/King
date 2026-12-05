@@ -114,3 +114,7 @@ O plano e o histórico de medições estão em [`PLAN.md`](PLAN.md). O forward p
 
 MTP foi testado e descartado: no verify com T=2 cada token traz 8 experts distintos, o passo custa
 ≥ 7,05 ms e o King Engine sozinho já é mais rápido.
+
+## Licença
+
+MIT — veja [`LICENSE`](LICENSE).

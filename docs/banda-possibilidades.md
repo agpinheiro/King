@@ -237,3 +237,42 @@ voo** de forma contínua, com a ordem LATE, x int8 e divisão por bytes. Ele pre
 cadeia longa sem sincronia**. Sem esse piso nada acima dele chega a 85%. A profundidade 2 via
 cp.async no esqueleto ainda não melhorou sobre a profundidade 1, e isso é o que precisa ser
 entendido primeiro.
+
+## 8. Motor de esteira do Fable (f4-stream, 2026-12-05)
+
+Resultados em `tools/probe/results/s0..s3*.txt`.
+
+**Portão 1, sem sincronia entre níveis: passou com 93,6% de 884 [medido].**
+- Esteira contínua: um launch por token, 16 warps lendo em registradores e conta real com x int8.
+- Cada warp tem uma fatia de cada nível, com uma rotação por nível que equilibra os bytes
+  acumulados de cada warp. Sem a rotação, dá 81%.
+- Só o transporte, sem conta, dá 95,3%.
+- A profundidade em voo não era o problema: 8 KB por SM já saturam a 99%.
+
+**Portão 2, com as dependências reais: falhou com 42–43% [medido].** É correto bit a bit contra a
+referência de um launch por nível. Por camada, contra 64,7 µs ideais:
+
+| componente | µs |
+|---|---|
+| montar o x em todo SM, redundante, limitado por instruções | 67 |
+| atraso do SM mais lento + rampa por nível | 35 |
+| sincronias, poll e top-k | ~70 |
+
+**Achado novo (S3) [medido]:** o custo da sincronia depende de quanta demanda está na fila da DRAM.
+
+| warps por SM lendo | barreira de grade |
+|---|---|
+| 4 (já 99,7% da banda) | 0,86 µs |
+| 6 | ~3 µs |
+| 8 | ~7 µs |
+| 15 | 20–26 µs |
+
+Pedir mais do que o joelho só cria fila, e toda leitura pequena (flags, x) espera nela.
+
+**Teto atualizado (estimativas do Fable):**
+- Síncrono por nível, com o x montado uma vez e distribuído, e a demanda no joelho: **55–68%**.
+- ≥ 85%: exige outro motor. Warps carregadores presos no joelho enchem uma FIFO em smem de
+  ~60 KB (~5,5 µs de DRAM), e o cálculo fica desacoplado da leitura. A conta sozinha roda a ~130%
+  da DRAM, o que sobra ~1,75 µs por nível para sincronia, x e top-k. Plausível, não provado, e é
+  uma reescrita.
+- 95% com dependências: ele não promete.

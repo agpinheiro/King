@@ -41,6 +41,31 @@ typedef unsigned long long u64;
 #ifndef STAGE
 #define STAGE 1   // 0: HC direto da DRAM; 1: as duas misturas pre-carregadas em smem; 2: so a mistura 0 (durante a espera do top-k)
 #endif
+#ifndef HCUP16
+#define HCUP16 1  // hc_up em 512 threads (1/4 de bloco Q6_K por thread, lido de smem) em vez de 4 warps
+#endif
+#ifndef LAS
+#define LAS 1     // lookahead por cp.async (ordem LATE, depois do arrive de E1) para a regiao de smem que o hc_down liberou:
+#endif            //  1: 1a parte da etapa seguinte (q/k do GDN, q da atencao, router); 2: SMs do shared adiantam linhas gate/up
+#ifndef LAU
+#define LAU 1     // 1: depois do arrive de E2 a regiao do hc_up esta livre: adianta ali o hc_up da proxima mistura (o staging so traz o hc_down)
+                  // 2: na mistura 0 essa regiao recebe mais tiles da etapa seguinte, e o hc_up da mistura 1 vem depois do arrive de E4
+#endif
+#ifndef TKC
+#define TKC 0     // o warp 0 espera o router e faz o top-k enquanto os outros 15 emitem o staging do HC seguinte
+#endif
+#ifndef SDL
+#define SDL 1     // o hc_down da proxima camada e pre-carregado depois do arrive de E6 (na espera do z), nao entre o router e o top-k
+#endif
+#ifndef TKP
+#define TKP 3     // 1: softmax do top-k em 8 lanes; 3: alem disso top-k com as reducoes de warp (topk8r)
+#endif
+#ifndef SHW
+#define SHW 0     // shared expert nos 64 SMs donos (8 dims ffn cada: 16 linhas + peca de 8 colunas do down), com as linhas nos warps 1..15
+#endif            //  enquanto o warp 0 espera o router e faz o top-k; z do shared vai num acumulador proprio e o sg entra no combine
+#ifndef KSH
+#define KSH 0     // os 16 SMs do shared (ociosos no misturador) fazem: 1 as linhas k do GDN (1 cabeca k cada); 2 as linhas k/v novas da atencao
+#endif
 #ifndef LA
 #define LA 0      // mascara: adianta em registradores a 1a rodada da etapa que segue a janela do HC (1 q/k do GDN, 2 q da atencao, 4 router)
 #endif
@@ -51,12 +76,15 @@ enum { AQ = 64 * T8, AKV = 16 * T8, AG = 64 * T8, MIXA = AQ + AKV + AG + COLS8 }
 enum { STG = 64 * 512, KVB = 2 * 64 * 2048, RTB = 257 * 8192, SHB = 64 * T8 + 64 * TC8, CHB = 32 * T23 + 64 * TC4, EXPB = 8 * CHB, NHT = 62080 };
 enum { HCALL = 2 * NWK * HCB };
 // regiao de acumuladores/contadores por camada (words)
-enum { OP = 0, OA = 2112, OY = 6208, OZ = 8256, OGQ = 10304, OG2 = 14528, OG3 = 14560, OLG = 15584, OC = 15872, OCG = 16000, OCH = 16128, OCS = 16384, LW = 16640 };
+enum { OP = 0, OA = 2112, OY = 6208, OZ = 8256, OGQ = 10304, OG2 = 14528, OG3 = 14560, OLG = 15584, OC = 15872, OCG = 16000, OCH = 16128, OCS = 16384, OZS = 16640, LW = 18688 };
+enum { TC1 = 320, SHB2 = 16 * T8 + 64 * TC1, SHALL = SHW ? NWK * SHB2 : 16 * SHB };  // peca de 8 colunas Q8_0: 8 B por linha + f16 d
 enum { E1 = 0, E2 = 1, E4 = 4, E5 = 5, E6 = 6, EKV = 7 };  // contadores de grade: OC + 16 * (E + 2 * mix)
 enum { NST = 24 };
 enum { M_NOSYNC = 1, M_NOSEL = 2, M_PERT = 4, M_TL = 8, M_NOCOMP = 16 };
 #define SMEM (HCB + 8192 + 8704 + 2720 + 1040 + 4608 + (NLAY + 1) * NST * 4)
 static_assert(SMEM <= 101376, "smem");
+static_assert(!(LA && KSH) && !(LAU == 2 && KSH), "LA e LAU=2 so sem KSH");
+enum { KG = KSH & 1, KA = (KSH >> 1) & 1 };
 #define TIMEOUT_CYC 600000000ll
 
 struct Cfg { const u8* set[4]; const u8* head; const u8* pool; u32* acc; u32* ctr0; int* err; u32* tl; u32* out; int mode; };
@@ -135,6 +163,30 @@ __device__ __forceinline__ void rows(const u8* w, int nt, int U, const void* x, 
         }
     }
 }
+// 1/4 de bloco Q6_K (64 elementos: metade n, faixa cc) de uma linha de um tile em smem; mesma conta do unit_dot<14>
+__device__ __forceinline__ float q6q(const u8* tile, int row, int p, const float* xu, bool comp) {
+    const int n = p >> 1, cc = p & 1;
+    const u32* A_ = (const u32*)(tile + (4 * n + cc) * 512 + row * 16); const u32* B_ = (const u32*)(tile + (4 * n + 2 + cc) * 512 + row * 16);
+    const u32* h_ = (const u32*)(tile + (8 + p) * 512 + row * 16); const u32* sc = (const u32*)(tile + 12 * 512 + row * 16);
+    if (!comp) return (float)((A_[0] ^ B_[3] ^ h_[1]) & 1);
+    const float d = hlo(*(const unsigned short*)(tile + 13 * 512 + row * 2));
+    float a[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int w = 0; w < 4; w++) {
+        const u32 A = A_[w], Bq = B_[w], h = h_[w];
+        u32 q[4];
+        q[0] = (A & 0x0F0F0F0Fu) | ((h & 0x03030303u) << 4);
+        q[1] = (Bq & 0x0F0F0F0Fu) | (((h >> 2) & 0x03030303u) << 4);
+        q[2] = ((A >> 4) & 0x0F0F0F0Fu) | (((h >> 4) & 0x03030303u) << 4);
+        q[3] = ((Bq >> 4) & 0x0F0F0F0Fu) | (((h >> 6) & 0x03030303u) << 4);
+#pragma unroll
+        for (int k = 0; k < 4; k++) a[k] += dot4(q[k], ld4(xu + 128 * n + 32 * k + 16 * cc + 4 * w), B0 + 32.f);
+    }
+    float acc = 0.f;
+#pragma unroll
+    for (int k = 0; k < 4; k++) acc += d * (float)sbyte(sc, 8 * n + cc + 2 * k) * a[k];
+    return acc;
+}
 // GEMV por colunas, um bloco Q8_0 (32 colunas) por linha: tile = 32 linhas x [16 B | 16 B | f16 d]; x = 32 f32 locais
 template <bool G> __device__ __forceinline__ float c8dot(const u8* tp, int lane, const float* x, bool comp) {
     const uint4* pa = (const uint4*)tp + lane; const uint4* pb = (const uint4*)(tp + 512) + lane; const unsigned short* ps = (const unsigned short*)(tp + 1024) + lane;
@@ -145,6 +197,12 @@ template <bool G> __device__ __forceinline__ float c8dot(const u8* tp, int lane,
 #pragma unroll
     for (int i = 0; i < 8; i++) acc += dot4(c[i] ^ 0x80808080u, ld4(x + 4 * i), B0 + 128.f);
     return hlo(s) * acc;
+}
+// GEMV por colunas, peca de 8 colunas de um bloco Q8_0: tile = 32 linhas x [8 B | f16 d]; x = 8 f32 locais
+__device__ __forceinline__ float c1dot(const u8* tp, int lane, const float* x, bool comp) {
+    const uint2 a = __ldcs((const uint2*)tp + lane); const u32 s = __ldcs((const unsigned short*)(tp + 256) + lane);
+    if (!comp) return (float)((a.x ^ a.y ^ s) & 1);
+    return hlo(s) * (dot4(a.x ^ 0x80808080u, ld4(x), B0 + 128.f) + dot4(a.y ^ 0x80808080u, ld4(x + 4), B0 + 128.f));
 }
 // GEMV por colunas, peca Q4_K de 64 colunas (2 sub-blocos) por linha: [32 B de nibbles | f16 d, f16 dmin, sc0, m0, sc1, m1];
 //  mesma aritmetica do dot8_q45 para um par de sub-blocos. xq = 64 int8 locais; ds = {d0, d0*soma0, d1, d1*soma1}
@@ -183,6 +241,27 @@ __device__ __forceinline__ void topk8(const float* yp, int* ids, float* vals, in
     }
 }
 
+// top-8 com as reducoes de warp do sm_80+ (1 instrucao cada) em chaves u32 monotonas: 2 reducoes por rodada em vez de 10 shuffles
+__device__ __forceinline__ void topk8r(const float* yp, int* ids, float* vals, int lane) {
+    u32 k[8];
+    const float4 r0 = __ldcg((const float4*)(yp + lane * 8)), r1 = __ldcg((const float4*)(yp + lane * 8 + 4));
+    const float v[8] = {r0.x, r0.y, r0.z, r0.w, r1.x, r1.y, r1.z, r1.w};
+#pragma unroll
+    for (int i = 0; i < 8; i++) { const u32 u = __float_as_uint(v[i]); k[i] = (u & 0x80000000u) ? ~u : (u | 0x80000000u); }
+#pragma unroll
+    for (int rr = 0; rr < 8; rr++) {
+        u32 bk = k[0]; int bi = 0;
+#pragma unroll
+        for (int i = 1; i < 8; i++) { const bool g = k[i] > bk; bk = g ? k[i] : bk; bi = g ? i : bi; }
+        const u32 mk = __reduce_max_sync(0xffffffffu, bk);
+        const u32 cand = bk == mk ? (u32)(lane * 8 + bi) : 0xffffffffu;
+        const u32 mi = __reduce_min_sync(0xffffffffu, cand);
+        if (lane == 0) { ids[rr] = (int)mi; vals[rr] = __uint_as_float((mk & 0x80000000u) ? (mk & 0x7fffffffu) : ~mk); }
+#pragma unroll
+        for (int i = 0; i < 8; i++) k[i] = (cand == mi && i == bi) ? 0u : k[i];
+    }
+}
+
 extern "C" __global__ void __launch_bounds__(512, 1) s6_run(Cfg C) {
     extern __shared__ __align__(16) u8 smem[];
     u8* hcb = smem; float* xp = (float*)(smem + HCB); float* x64 = xp + 2048; u8* xi8 = (u8*)(x64 + 2176);
@@ -191,22 +270,22 @@ extern "C" __global__ void __launch_bounds__(512, 1) s6_run(Cfg C) {
     int* hq8 = (int*)(ms + 832); int* ids = (int*)(ms + 888);
     enum { RS = 0, WC = 4, RQ = 8, BE = 10, SQ = 12 };
     const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31, sm = blockIdx.x, mode = C.mode;
-    const bool wk = sm < NWK, sh = sm >= NWK && sm < NWK + 16, nosync = mode & M_NOSYNC, nosel = mode & M_NOSEL, tl = mode & M_TL, comp = !(mode & M_NOCOMP);
+    const bool wk = sm < NWK, shs = sm >= NWK && sm < NWK + 16, sh = !SHW && shs, nosync = mode & M_NOSYNC, nosel = mode & M_NOSEL, tl = mode & M_TL, comp = !(mode & M_NOCOMP);
     const int eb = sm;
     const u8* hcp = hcb;
     int L = 0;
     Reg<13> lq; Reg<8> lq8; Reg<0> lr;
-    auto wait = [&](const u32* c, u32 target) {
-        if (tid == 0 && !nosync) { const long long c0 = clock64(); while ((int)(ld_acq(c) - target) < 0) if (*(volatile int*)C.err || clock64() - c0 > TIMEOUT_CYC) { atomicCAS(C.err, 0, 1 + L); break; } }
-        __syncthreads();
+    auto poll = [&](const u32* c, u32 target) {
+        if (!nosync) { const long long c0 = clock64(); while ((int)(ld_acq(c) - target) < 0) if (*(volatile int*)C.err || clock64() - c0 > TIMEOUT_CYC) { atomicCAS(C.err, 0, 1 + L); break; } }
     };
+    auto wait = [&](const u32* c, u32 target) { if (tid == 0) poll(c, target); __syncthreads(); };
     auto arrive = [&](u32* c, bool me) {
         __syncthreads();
         if (tid == 0 && me) { if (mode & M_PERT) __nanosleep((((u32)sm * 2654435761u + (u32)(size_t)c * 40503u) >> 20) & 4095); red_rel(c); }
     };
-    auto stage = [&](int L2, int mix) {
+    auto stage = [&](int L2, int mix, int part = 0) {   // part: 0 tudo, 1 so hc_up, 2 so hc_down
         const u8* s = L2 == NLAY ? C.head + (size_t)eb * HCB : C.set[L2 & 3] + ((size_t)mix * NWK + eb) * HCB;
-        if (STAGE == 1 || (STAGE == 2 && !mix)) { for (int o = tid * 16; o < HCB; o += 8192) cp16(hcb + o, s + o); hcp = hcb; } else hcp = s;
+        if (STAGE == 1 || (STAGE == 2 && !mix)) { for (int o = (part == 1 ? HCD : 0) + tid * 16; o < (part == 2 ? HCD : HCB); o += 8192) cp16(hcb + o, s + o); hcp = hcb; } else hcp = s;
     };
 #define ST(i) do { if (tl && tid == 0) tls[L * NST + (i)] = (u32)gt(); } while (0)
     // zera os acumuladores (por camada, usados uma vez por token) e alinha a grade
@@ -230,7 +309,8 @@ extern "C" __global__ void __launch_bounds__(512, 1) s6_run(Cfg C) {
             if (wk) {
                 const bool hg = hcp != hcb;
                 if (!hg) cp_wait_all();
-                if ((L || mix) && tid < 32) { const float y = unfx(__ldcg((mix ? A_ + OY : A_ - LW + OZ) + eb * 32 + tid)); for (int s = 0; s < 4; s++) Rl[s * 32 + tid] = san(Rl[s * 32 + tid] + y * sc[WC + s]); }
+                if ((L || mix) && tid < 32) { float y = unfx(__ldcg((mix ? A_ + OY : A_ - LW + OZ) + eb * 32 + tid));
+                    if (SHW && !mix) y += (nosel ? 0.5f : sig(__ldcg((const float*)(A_ - LW + OLG) + 256))) * unfx(__ldcg(A_ - LW + OZS + eb * 32 + tid)); for (int s = 0; s < 4; s++) Rl[s * 32 + tid] = san(Rl[s * 32 + tid] + y * sc[WC + s]); }
                 __syncthreads();
                 if (wid < 4) { float v = Rl[tid]; v = wsum(v * v); if (lane == 0) red_u32(P + 1040 + wid, (u32)(fminf(v, 1.6e7f) * 256.f)); }
                 for (int t = wid; t < 33; t += 16) { const int pc = t * 32 + lane; if (pc < 1040) red_u32(P + (pc & 3) * 260 + (pc >> 2), fx(hg ? c8dot<true>(hcp + t * TC8, lane, Rl + (pc & 3) * 32, comp) : c8dot<false>(hcp + t * TC8, lane, Rl + (pc & 3) * 32, comp))); }
@@ -239,6 +319,12 @@ extern "C" __global__ void __launch_bounds__(512, 1) s6_run(Cfg C) {
             const u8* mw = set + HCALL + (size_t)eb * (attn ? MIXA : MIXG);
             const u8* mo = set + HCALL + (size_t)NWK * (attn ? MIXA : MIXG) + (attn ? KVB : NWK * STG);
             const int r0 = sm * 257 / NSM, nr = (sm + 1) * 257 / NSM - r0;
+            const u8* shw = mo + RTB + (size_t)(sm - NWK) * SHB;
+            const bool las = (LAS & 1) && STAGE == 1 && !head;
+            auto pref = [&](const u8* src, int n) { for (int o = tid * 16; o < n; o += 8192) cp16(hcb + o, src + o); };
+            const bool lar = las && !((LAS & 2) && sh);
+            if (las) { if (mix) { if (lar) pref(mo + (size_t)r0 * 8192, nr * 8192); } else if (wk) pref(mw, attn ? 16 * T8 : 6 * T13); }
+            if ((LAS & 2) && sh && !mix) pref(shw, 28 * T8);
             if (LA && !head) {
                 if (mix) { if (LA & 4) rload<0, true>(lr, mo + (size_t)r0 * 8192, nr * 16, 512, wid, lane, 0); }
                 else if (wk && !attn) { if (LA & 1) rload<13, true>(lq, mw, 16, 8, wid, lane, 0); }
@@ -252,12 +338,16 @@ extern "C" __global__ void __launch_bounds__(512, 1) s6_run(Cfg C) {
                     li *= 0.25f;
                     if (tid < 256) lo[tid] = silu(li); else sc[WC + tid - 256] = 2.f * sig(li);
                 }
-                __syncthreads();
-                if (hcp != hcb) rows<14, false, true>(hcp + HCD, 4, 1, lo, gate, wid, lane, comp); else rows<14, false, false>(hcp + HCD, 4, 1, lo, gate, wid, lane, comp);
+                __syncthreads(); if (!mix) ST(23);
+                if (hcp != hcb) rows<14, false, true>(hcp + HCD, 4, 1, lo, gate, wid, lane, comp);
+                else if (HCUP16) { float v = q6q(hcb + HCD + (tid >> 7) * T14, (tid >> 2) & 31, tid & 3, lo, comp); v += __shfl_xor_sync(0xffffffffu, v, 1); v += __shfl_xor_sync(0xffffffffu, v, 2); if (!(tid & 3)) gate[tid >> 2] = san(v); }
+                else rows<14, false, false>(hcp + HCD, 4, 1, lo, gate, wid, lane, comp);
                 __syncthreads();
                 if (tid < 32) { float a = 0.f; for (int s = 0; s < 4; s++) a += Rl[s * 32 + tid] * sc[RS + s] * sig(gate[s * 32 + tid]); ((float*)(A_ + OA + mix * 2048))[eb * 32 + tid] = san(0.25f * a); }
             }
             arrive(A_ + OC + 16 * (E2 + 2 * mix), wk); ST(mix * 12 + 3);
+            const int sd = LAU && STAGE == 1 ? 2 : 0;
+            if (sd && wk && !head) { if (LAU == 2 && !mix) { if (las) for (int o = tid * 16; o < (attn ? 12 * T8 : 4 * T13); o += 8192) cp16(hcb + HCD + o, mw + (attn ? 16 * T8 : 6 * T13) + o); } else stage(mix ? L + 1 : L, !mix, 1); }
             wait(A_ + OC + 16 * (E2 + 2 * mix), NWK); ST(mix * 12 + 4);
             {   // difusao de a/f: todo SM le os 2048 f32 e monta as imagens locais (f32 simples, f32 com folga, int8 por sub-bloco de 32)
                 const float4 v4 = __ldcg((const float4*)(A_ + OA + mix * 2048) + tid);
@@ -295,15 +385,17 @@ extern "C" __global__ void __launch_bounds__(512, 1) s6_run(Cfg C) {
                 u32* Y = A_ + OY;
                 if (!attn) {   // ---------------- GDN: 64 colunas de uma cabeca v, de ponta a ponta
                     const int h = g + 16 * (c >> 1);
-                    rows<13, true, true>(mw, 16, 8, xi8, la, wid, lane, comp, nullptr, nullptr, nullptr, 0, (LA & 1) ? &lq : nullptr);                       // q[32c..] e k[32c..] da cabeca g
+                    if (las) { cp_wait_all(); rows<13, true, false>(hcb, 6, 8, xi8, la, wid, lane, comp); if (LAU == 2) { rows<13, true, false>(hcb + HCD, 4, 8, xi8, la + 24, (wid + 10) & 15, lane, comp); rows<13, true, true>(mw + 10 * T13, 6, 8, xi8, la + 40, (wid + 6) & 15, lane, comp); }
+                        else rows<13, true, true>(mw + 6 * T13, KG ? 2 : 10, 8, xi8, la + 24, (wid + 10) & 15, lane, comp); }
+                    else rows<13, true, true>(mw, KG ? 8 : 16, 8, xi8, la, wid, lane, comp, nullptr, nullptr, nullptr, 0, (LA & 1) ? &lq : nullptr);                       // q[32c..] e k[32c..] da cabeca g
                     if (!(c & 1)) rows<8, false, true>(mw + GQK + GVZ, 2, 32, x64, la + 64, wid, lane, comp);  // beta, alpha da cabeca v
                     __syncthreads();
-                    if (tid < 64) GQ[(tid < 32 ? 0 : 128) + c * 32 + (tid & 31)] = silu(la[tid]);
+                    if (tid < (KG ? 32 : 64)) GQ[(tid < 32 ? 0 : 128) + c * 32 + (tid & 31)] = silu(la[tid]);
                     if (!(c & 1) && tid < 2) GQ[256 + (c >> 1) * 2 + tid] = tid ? __expf(-0.05f * log1pf(__expf(fminf(la[65], 30.f)))) : sig(la[64]);
                     arrive(A_ + OCG + g * 8, true); ST(6);
-                    stage(L, 1);
+                    stage(L, 1, sd);
                     rows<13, true, true>(mw + GQK, 32, 8, xi8, la, wid, lane, comp);                // v (0..63) e z (64..127) das minhas colunas
-                    ST(7); wait(A_ + OCG + g * 8, 4); ST(8);
+                    ST(7); wait(A_ + OCG + g * 8, 4 + KG); ST(8);
                     if (tid < 256) qn[tid] = __ldcg(GQ + tid);
                     if (tid < 2) sc[BE + tid] = __ldcg(GQ + 256 + (c >> 1) * 2 + tid);
                     __syncthreads();
@@ -336,16 +428,18 @@ extern "C" __global__ void __launch_bounds__(512, 1) s6_run(Cfg C) {
                 } else {       // ---------------- atencao: 64 dims de uma cabeca q
                     const int kvh = g >> 3;
                     float* KV = (float*)stp; float* G3 = (float*)(A_ + OG3) + g * 64;
-                    rows<8, false, true>(mw, 80, 32, x64, la, wid, lane, comp, nullptr, nullptr, nullptr, 0, (LA & 2) ? &lq8 : nullptr);                    // 64 linhas de q + 16 linhas de k/v do token novo
+                    if (las) { cp_wait_all(); rows<8, false, false>(hcb, 16, 32, x64, la, wid, lane, comp); if (LAU == 2) { rows<8, false, false>(hcb + HCD, 12, 32, x64, la + 16, wid, lane, comp); rows<8, false, true>(mw + 28 * T8, 52, 32, x64, la + 28, wid, lane, comp); }
+                        else rows<8, false, true>(mw + 16 * T8, KA ? 48 : 64, 32, x64, la + 16, wid, lane, comp); }
+                    else rows<8, false, true>(mw, KA ? 64 : 80, 32, x64, la, wid, lane, comp, nullptr, nullptr, nullptr, 0, (LA & 2) ? &lq8 : nullptr);                    // 64 linhas de q + 16 linhas de k/v do token novo
                     __syncthreads();
                     if (tid < 64) GQ[c * 64 + tid] = la[tid];
-                    else if (tid < 80) { const int r = eb * 16 + tid - 64; KV[((r >> 9) * 64 + 63) * 512 + (r & 511)] = la[tid]; }
+                    else if (!KA && tid < 80) { const int r = eb * 16 + tid - 64; KV[((r >> 9) * 64 + 63) * 512 + (r & 511)] = la[tid]; }
                     __syncthreads();
-                    if (tid == 0) { red_rel(A_ + OCG + g * 8); red_rel(A_ + OC + 16 * EKV); }
+                    if (tid == 0) { red_rel(A_ + OCG + g * 8); if (!KA) red_rel(A_ + OC + 16 * EKV); }
                     ST(6);
-                    stage(L, 1);
+                    stage(L, 1, sd);
                     rows<8, false, true>(mw + AQ + AKV, 64, 32, x64, gate, wid, lane, comp);       // gate das minhas 64 dims
-                    ST(7); wait(A_ + OCG + g * 8, 4); wait(A_ + OC + 16 * EKV, NWK); ST(8);
+                    ST(7); wait(A_ + OCG + g * 8, 4); wait(A_ + OC + 16 * EKV, KA ? 16 : NWK); ST(8);
                     if (tid < 256) qn[tid] = __ldcg(GQ + tid);
                     __syncthreads();
                     if (wid == 0) { const float4 a = ld4(qn + lane * 8), b = ld4(qn + lane * 8 + 4); const float s = wsum(dot44(a, a) + dot44(b, b)); if (lane == 0) sc[RQ] = rsqrtf(s * (1.f / 256.f) + 1e-6f); }
@@ -376,25 +470,57 @@ extern "C" __global__ void __launch_bounds__(512, 1) s6_run(Cfg C) {
                     ST(10);
                     for (int t = wid; t < 64; t += 16) red_u32(Y + t * 32 + lane, fx(san(c8dot<true>(mw + AQ + AKV + AG + (size_t)(2 * t) * TC8, lane, xo, comp) + c8dot<true>(mw + AQ + AKV + AG + (size_t)(2 * t + 1) * TC8, lane, xo + 32, comp))));
                 }
+              } else if (shs && (attn ? KA : KG)) {   // SM do shared: linhas k da cabeca j (GDN) ou linhas k/v novas dos 4 SMs do grupo j (atencao)
+                const int j = sm - NWK;
+                if (!attn) {
+                    for (int c = 0; c < 4; c++) rows<13, true, true>(set + HCALL + (size_t)(4 * j + c) * MIXG + 8 * T13, 8, 8, xi8, la + c * 32, (wid + 8 * (c & 1)) & 15, lane, comp);
+                    __syncthreads();
+                    if (tid < 128) ((float*)(A_ + OGQ) + j * 264)[128 + tid] = silu(la[tid]);
+                    arrive(A_ + OCG + j * 8, true);
+                } else {
+                    for (int c = 0; c < 4; c++) rows<8, false, true>(set + HCALL + (size_t)(4 * j + c) * MIXA + AQ, 16, 32, x64, la + c * 16, wid, lane, comp);
+                    __syncthreads();
+                    if (tid < 64) { const int r = j * 64 + tid; ((float*)(set + HCALL + (size_t)NWK * MIXA))[((r >> 9) * 64 + 63) * 512 + (r & 511)] = la[tid]; }
+                    arrive(A_ + OC + 16 * EKV, true);
+                }
               }
               arrive(A_ + OC + 16 * E4, wk); ST(11);
+              if (LAU == 2 && STAGE == 1 && wk) stage(L, 1, 1);
             } else {   // ---------------- MoE: router (82 SMs) -> [staging do HC seguinte | shared expert] -> top-k -> 64 colunas de um expert
                 float* LG = (float*)(A_ + OLG); u32* Z = A_ + OZ;
-                rows<0, false, true>(mo + (size_t)r0 * 8192, nr * 16, 512, xp, la, wid, lane, comp, nullptr, nullptr, nullptr, 0, (LA & 4) ? &lr : nullptr);
+                if (lar) { cp_wait_all(); rows<0, false, false>(hcb, nr * 16, 512, xp, la, wid, lane, comp); }
+                else rows<0, false, true>(mo + (size_t)r0 * 8192, nr * 16, 512, xp, la, wid, lane, comp, nullptr, nullptr, nullptr, 0, (LA & 4) ? &lr : nullptr);
                 __syncthreads();
                 if (tid < nr) LG[r0 + tid] = la[tid];
                 arrive(A_ + OC + 16 * E5, true); ST(18);
-                if (wk) stage(L + 1, 0);
-                const u8* shw = mo + RTB + (size_t)(sm - NWK) * SHB;
-                if (sh) { rows<8, false, true>(shw, 64, 32, x64, la, wid, lane, comp); __syncthreads(); if (tid < 32) xo[tid] = san(silu(la[tid]) * la[32 + tid]); }
-                ST(19);
-                if (nosel) __syncthreads(); else wait(A_ + OC + 16 * E5, NSM);
-                if (wk) {
+                const bool tkc = TKC && wk;
+                if (wk && !(tkc && wid == 0) && !(SDL && sd)) stage(L + 1, 0, sd);
+                if (sh) { if (LAS & 2) { cp_wait_all(); rows<8, false, false>(hcb, 28, 32, x64, la, wid, lane, comp); rows<8, false, true>(shw + 28 * T8, 36, 32, x64, la + 28, wid, lane, comp); } else rows<8, false, true>(shw, 64, 32, x64, la, wid, lane, comp); __syncthreads(); if (tid < 32) xo[tid] = san(silu(la[tid]) * la[32 + tid]); }
+                if (SHW && wk) {
+                    const u8* sw = mo + RTB + (size_t)eb * SHB2;
                     if (wid == 0) {
+                        if (nosel) { if (lane < 8) { ids[lane] = (lane * 37 + L * 11) & 255; wts[lane] = 0.125f; } }
+                        else { if (tid == 0) poll(A_ + OC + 16 * E5, NSM); __syncwarp(); topk8(LG, ids, wts, lane); if (lane < 8) { const float e = __expf(wts[lane] - wts[0]); float z = e; for (int o = 4; o; o >>= 1) z += __shfl_xor_sync(0xffu, z, o); wts[lane] = e / z; } }
+                    } else { rows<8, false, true>(sw, 15, 32, x64, la, wid - 1, lane, comp); if (wid == 1) rows<8, false, true>(sw + 15 * T8, 1, 32, x64, la + 15, 0, lane, comp); }
+                    __syncthreads(); ST(19);
+                    if (tid < 8) xo[tid] = san(silu(la[tid]) * la[8 + tid]);
+                    __syncthreads();
+                    for (int t = wid; t < 64; t += 16) red_u32(A_ + OZS + t * 32 + lane, fx(san(c1dot(sw + 16 * T8 + (size_t)t * TC1, lane, xo, comp))));
+                } else {
+                ST(19);
+                if (tkc) { if (wid == 0) { if (tid == 0 && !nosel) poll(A_ + OC + 16 * E5, NSM); __syncwarp(); } }
+                else if (nosel) __syncthreads(); else wait(A_ + OC + 16 * E5, NSM);
+                }
+                if (wk) {
+                    if (SHW) {
+                    } else if (TKP && !nosel) {
+                        if (wid == 0) { if (TKP == 3) topk8r(LG, ids, wts, lane); else topk8(LG, ids, wts, lane); if (lane < 8) { const float e = __expf(wts[lane] - wts[0]); float z = e; for (int o = 4; o; o >>= 1) z += __shfl_xor_sync(0xffu, z, o); wts[lane] = e / z; } }
+                    } else if (wid == 0) {
                         if (nosel) { if (lane < 8) { ids[lane] = (lane * 37 + L * 11) & 255; wts[lane] = 0.125f; } }
                         else { topk8(LG, ids, wts, lane); if (lane == 0) { float e[8], z = 0.f; for (int i = 0; i < 8; i++) { e[i] = __expf(wts[i] - wts[0]); z += e[i]; } for (int i = 0; i < 8; i++) wts[i] = e[i] / z; } }
                     }
-                    __syncthreads(); ST(20);
+                    __syncthreads(); if (tkc && wid == 0 && !(SDL && sd)) stage(L + 1, 0, sd);
+                    ST(20);
                     const u8* ew = C.pool + (size_t)ids[eb >> 3] * EXPB + (size_t)(eb & 7) * CHB;
                     rows<23, true, true>(ew, 32, 8, xi8, la, wid, lane, comp);                      // gate (0..63) e up (64..127) das minhas 64 colunas ffn
                     __syncthreads();
@@ -412,6 +538,7 @@ extern "C" __global__ void __launch_bounds__(512, 1) s6_run(Cfg C) {
                     for (int t = wid; t < 64; t += 16) red_u32(Z + t * 32 + lane, fx(san(sg * c8dot<true>(shw + 64 * T8 + (size_t)t * TC8, lane, xo, comp))));
                 }
                 arrive(A_ + OC + 16 * E6, true); ST(22);
+                if (SDL && sd && wk) stage(L + 1, 0, sd);
             }
         }
     }
@@ -440,8 +567,12 @@ __global__ void patch(u8* base, u64 period, int cnt, int nt, int tb, int off, in
     }
 }
 // auto-teste das pecas por colunas contra a conta escalar no host
-__global__ void piece_test(const u8* t8, const u8* t4, const float* x, const int* xq, const float* ds, float* out) {
+__global__ void piece_test(const u8* t8, const u8* t4, const float* x, const int* xq, const float* ds, float* out, const u8* t6, const float* x6) {
     const int lane = threadIdx.x;
+    { u32 c[52]; for (int i = 0; i < 13; i++) { const uint4 v = *((const uint4*)(t6 + i * 512) + lane); c[4 * i] = v.x; c[4 * i + 1] = v.y; c[4 * i + 2] = v.z; c[4 * i + 3] = v.w; }
+      out[64 + lane] = unit_dot<14>(c, *((const unsigned short*)(t6 + 13 * 512) + lane), 0, x6, x6);
+      float a = 0.f; for (int p = 0; p < 4; p++) a += q6q(t6, lane, p, x6, true); out[96 + lane] = a; }
+    out[128 + lane] = c1dot(t8, lane, x, true);
     out[lane] = c8dot<true>(t8, lane, x, true); out[32 + lane] = c4dot(t4, lane, xq, ds, true);
 }
 static float h2f(unsigned short h) { int e = (h >> 10) & 31, m = h & 1023; float v = e == 0 ? ldexpf((float)m, -24) : ldexpf((float)(m + 1024), e - 25); return (h & 0x8000) ? -v : v; }
@@ -450,10 +581,10 @@ int main(int argc, char** argv) {
     int nsm; cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, 0);
     if (nsm != NSM) { printf("compilado para %d SMs, ha %d\n", NSM, nsm); return 2; }
     size_t fr, tot; CK(cudaMemGetInfo(&fr, &tot));
-    const u64 setb[2] = {(u64)HCALL + (u64)NWK * MIXG + (u64)NWK * STG + RTB + 16ull * SHB, (u64)HCALL + (u64)NWK * MIXA + KVB + RTB + 16ull * SHB};
+    const u64 setb[2] = {(u64)HCALL + (u64)NWK * MIXG + (u64)NWK * STG +  RTB + (u64)SHALL, (u64)HCALL + (u64)NWK * MIXA + KVB +  RTB + (u64)SHALL};
     const u64 headb = (u64)NWK * HCB + (u64)NHT * T14, poolb = 256ull * EXPB, accb = (u64)(NLAY + 1) * LW * 4;
     const u64 total = 3 * setb[0] + setb[1] + headb + poolb + accb;
-    printf("# S6 (STAGE=%d LA=%d): motor de intermediario local, 64 SMs donos + 18 auxiliares; pesos sinteticos %.1f MiB; livre %.2f GiB\n", STAGE, LA, total / 1048576.0, fr / 1073741824.0);
+    printf("# S6 (STAGE=%d LA=%d HCUP16=%d LAS=%d LAU=%d TKC=%d SDL=%d TKP=%d SHW=%d KSH=%d): motor de intermediario local, 64 SMs donos + 18 auxiliares; pesos sinteticos %.1f MiB; livre %.2f GiB\n", STAGE, LA, HCUP16, LAS, LAU, TKC, SDL, TKP, SHW, KSH, total / 1048576.0, fr / 1073741824.0);
     if (fr < total + (1700ull << 20)) { printf("memoria livre insuficiente\n"); return 2; }
     u8 *dset[4], *dhead, *dpool; u32 *dacc, *dctr, *dtl, *dout; int* derr;
     for (int s = 0; s < 4; s++) { CK(cudaMalloc(&dset[s], setb[s == 3])); fillpool<<<1024, 256>>>(dset[s], setb[s == 3], 1000 * (s + 1)); }
@@ -472,19 +603,20 @@ int main(int argc, char** argv) {
         else { P(b, mixb, NWK, 144, T8, 2048, 2, 2, D8, D8, 0); P(b + AQ + AKV + AG, mixb, NWK, 128, TC8, 1024, 2, 1, D8, 0, 0); }
         b += NWK * mixb + (at ? (u64)KVB : (u64)NWK * STG);
         P(b, 0, 1, RTB / 512, 512, 0, 0, 0, 0.08f, 0, 2);
-        P(b + RTB, SHB, 16, 64, T8, 2048, 2, 2, D8, D8, 0); P(b + RTB + 64 * T8, SHB, 16, 64, TC8, 1024, 2, 1, D8, 0, 0);
+        if (SHW) { P(b + RTB, SHB2, NWK, 16, T8, 2048, 2, 2, D8, D8, 0); P(b + RTB + 16 * T8, SHB2, NWK, 64, TC1, 256, 2, 1, D8, 0, 0); }
+        else { P(b + RTB, SHB, 16, 64, T8, 2048, 2, 2, D8, D8, 0); P(b + RTB + 64 * T8, SHB, 16, 64, TC8, 1024, 2, 1, D8, 0, 0); }
     }
     hc(dhead, NWK); P(dhead + (u64)NWK * HCB, 0, 1, NHT, T14, 13 * 512, 2, 1, D6 * 0.3f, 0, 0);
     P(dpool, CHB, 256 * 8, 32, T23, 4096, 8, 1, DI, 0, 0); P(dpool + 32 * T23, CHB, 256 * 8, 64, TC4, 1024, 8, 2, D4, D4 * 7.5f, 1);
     CK(cudaDeviceSynchronize());
     {   // auto-teste: 1 tile de cada peca por colunas, GPU contra escalar no host (as mesmas operacoes; tolerancia de fma)
-        std::vector<u8> t8(TC8), t4(TC4); float x[64], ds[4], o[64]; int xq[16];
+        std::vector<u8> t8(TC8), t4(TC4); float x[64], ds[4], o[160], x6[256]; int xq[16];
         CK(cudaMemcpy(t8.data(), dset[0] + HCALL + GQK + GVZ + GBA, TC8, cudaMemcpyDeviceToHost)); CK(cudaMemcpy(t4.data(), dpool + 32 * T23, TC4, cudaMemcpyDeviceToHost));
         for (int i = 0; i < 64; i++) { x[i] = sinf(0.7f * i); ((signed char*)xq)[i] = (signed char)(int)(100.f * cosf(1.3f * i)); }
         ds[0] = 0.01f; ds[1] = 0.37f; ds[2] = 0.02f; ds[3] = -0.21f;
-        float *dx, *dds, *dob; int* dxq; CK(cudaMalloc(&dx, 256)); CK(cudaMalloc(&dxq, 64)); CK(cudaMalloc(&dds, 16)); CK(cudaMalloc(&dob, 256));
+        float *dx, *dds, *dob; int* dxq; CK(cudaMalloc(&dx, 256)); CK(cudaMalloc(&dxq, 64)); CK(cudaMalloc(&dds, 16)); CK(cudaMalloc(&dob, 640)); float* dx6; CK(cudaMalloc(&dx6, 1024)); for (int i = 0; i < 256; i++) x6[i] = cosf(0.3f * i); CK(cudaMemcpy(dx6, x6, 1024, cudaMemcpyHostToDevice));
         CK(cudaMemcpy(dx, x, 256, cudaMemcpyHostToDevice)); CK(cudaMemcpy(dxq, xq, 64, cudaMemcpyHostToDevice)); CK(cudaMemcpy(dds, ds, 16, cudaMemcpyHostToDevice));
-        piece_test<<<1, 32>>>(dset[0] + HCALL + GQK + GVZ + GBA, dpool + 32 * T23, dx, dxq, dds, dob); CK(cudaMemcpy(o, dob, 256, cudaMemcpyDeviceToHost));
+        piece_test<<<1, 32>>>(dset[0] + HCALL + GQK + GVZ + GBA, dpool + 32 * T23, dx, dxq, dds, dob, dhead + HCD, dx6); CK(cudaMemcpy(o, dob, 640, cudaMemcpyDeviceToHost));
         double worst = 0;
         for (int l = 0; l < 32; l++) {
             double a = 0; for (int i = 0; i < 32; i++) a += (double)(signed char)t8[(i / 16) * 512 + l * 16 + i % 16] * x[i];
@@ -492,6 +624,8 @@ int main(int argc, char** argv) {
             int i1 = 0, i2 = 0; for (int i = 0; i < 32; i++) { u8 q = t4[(i / 16) * 512 + l * 16 + i % 16]; i1 += (q & 15) * ((signed char*)xq)[i]; i2 += (q >> 4) * ((signed char*)xq)[32 + i]; }
             const u8* hh = &t4[1024 + l * 8]; double d = h2f(*(unsigned short*)hh), mn = h2f(*(unsigned short*)(hh + 2));
             double b = d * (hh[4] & 63) * ds[0] * i1 - mn * (hh[5] & 63) * ds[1] + d * (hh[6] & 63) * ds[2] * i2 - mn * (hh[7] & 63) * ds[3];
+            { double c = 0; for (int i = 0; i < 8; i++) c += (double)(signed char)t8[l * 8 + i] * x[i]; c *= h2f(*(unsigned short*)&t8[256 + l * 2]); worst = std::max(worst, fabs(c - o[128 + l]) / (fabs(c) + 1e-3)); }
+            worst = std::max(worst, fabs((double)o[64 + l] - o[96 + l]) / (fabs((double)o[64 + l]) + 1e-3));
             worst = std::max(worst, std::max(fabs(a - o[l]) / (fabs(a) + 1e-3), fabs(b - o[32 + l]) / (fabs(b) + 1e-3)));
         }
         printf("# auto-teste das pecas por colunas (Q8_0 de 32, Q4_K de 64) contra o host: erro relativo max %.2e %s\n", worst, worst < 1e-4 ? "OK" : "FALHOU");
@@ -506,12 +640,12 @@ int main(int argc, char** argv) {
     const double hcmix = (double)NWK * HCB;
     const double gdn_mix = (double)NWK * (GQK + GVZ + COLS8) + 32.0 * GBA + (double)NWK * STG, gdn_wr = (double)NWK * STG;
     const double att_mix = (double)NWK * (AQ + AKV + AG + COLS8) + NWK * 16.0 * 1024 + NWK * 64.0 * 256;
-    const double moe = (double)RTB + 16.0 * SHB + (double)NWK * CHB, headw = (double)NHT * T14;
+    const double moe = (double)RTB + (double)SHALL + (double)NWK * CHB, headw = (double)NHT * T14;
     const double rd = 30 * (2 * hcmix + gdn_mix + moe) + 10 * (2 * hcmix + att_mix + moe) + hcmix + headw, wr = 30 * gdn_wr, by = rd + wr;
     printf("# bytes por token: %.1f MiB lidos + %.1f MiB escritos (minimo a 884 GB/s: %.3f ms). Camada GDN %.2f MiB, atencao %.2f MiB, cabeca %.1f MiB\n",
            rd / 1048576, wr / 1048576, by / 884e9 * 1e3, (2 * hcmix + gdn_mix + gdn_wr + moe) / 1048576, (2 * hcmix + att_mix + moe) / 1048576, (hcmix + headw) / 1048576);
     printf("# bytes por SM e por camada GDN (KB): dono HC %.1f x2, misturador %.1f (+%.1f escritos), MoE %.1f | shared %.1f | so router %.1f; cabeca %.0f\n",
-           HCB / 1024.0, (GQK + GVZ + GBA + COLS8 + STG) / 1024.0, STG / 1024.0, (CHB + 3.13 * 8192) / 1024.0, (SHB + 3.13 * 8192) / 1024.0, 3.13 * 8192 / 1024.0, headw / NSM / 1024);
+           HCB / 1024.0, (GQK + GVZ + GBA + COLS8 + STG) / 1024.0, STG / 1024.0, (CHB + (SHW ? SHB2 : 0) + 3.13 * 8192) / 1024.0, (SHW ? 0 : SHB + 3.13 * 8192) / 1024.0, 3.13 * 8192 / 1024.0, headw / NSM / 1024);
 
     cudaEvent_t ea, eb2; cudaEventCreate(&ea); cudaEventCreate(&eb2);
     auto one = [&](int mode) -> double {
@@ -573,6 +707,16 @@ int main(int argc, char** argv) {
         }
         printf("# %-40s %8.2f  (trabalho %.2f + esperas %.2f)\n", "soma/camada", sw + se, sw, se);
     }
+    { double a = 0, b = 0; for (int L = 1; L < NLAY; L++) for (int s = 0; s < NWK; s++) { a += (T(s, L, 23) - T(s, L, 2)) / NWK / (NLAY - 1); b += (T(s, L, 3) - T(s, L, 23)) / NWK / (NLAY - 1); }
+      printf("# dentro de 'lo + hc_up + a' (mistura 0): ler P do L2 + lo %.2f us; hc_up + a + escrita + arrive %.2f us\n", a, b); }
+    {   // chegada em E5 (fim das linhas do router) e fim do staging, por classe de SM, relativo ao fim da difusao de f (media dos donos)
+        double c18[3] = {0, 0, 0}, x18[3] = {0, 0, 0}, c19[3] = {0, 0, 0}, x19[3] = {0, 0, 0}, t20 = 0; const int cn[3] = {NWK, 16, NSM - NWK - 16};
+        for (int L = 1; L < NLAY; L++) { double b = 0; for (int s = 0; s < NWK; s++) b += T(s, L, 17) / NWK;
+            double m18[3] = {-1e30, -1e30, -1e30}, m19[3] = {-1e30, -1e30, -1e30};
+            for (int s = 0; s < NSM; s++) { const int c = s < NWK ? 0 : s < NWK + 16 ? 1 : 2; const double a = T(s, L, 18) - b, d = T(s, L, 19) - b; c18[c] += a / cn[c] / (NLAY - 1); c19[c] += d / cn[c] / (NLAY - 1); m18[c] = std::max(m18[c], a); m19[c] = std::max(m19[c], d); if (!c) t20 += (T(s, L, 20) - b) / NWK / (NLAY - 1); }
+            for (int c = 0; c < 3; c++) { x18[c] += m18[c] / (NLAY - 1); x19[c] += m19[c] / (NLAY - 1); } }
+        printf("# E5, us depois da difusao de f, media/max por classe (donos | shared | sobra): router pronto %.2f/%.2f | %.2f/%.2f | %.2f/%.2f; staging ou linhas do shared emitidos %.2f/%.2f | %.2f/%.2f | %.2f/%.2f; top-k pronto (donos) %.2f\n",
+               c18[0], x18[0], c18[1], x18[1], c18[2], x18[2], c19[0], x19[0], c19[1], x19[1], c19[2], x19[2], t20); }
     { double m5 = 0, m6 = 0; for (int s = 0; s < NSM; s++) { m5 += (T(s, NLAY, 5) - T(s, NLAY - 1, 22)) / NSM; m6 += (T(s, NLAY, 6) - T(s, NLAY, 5)) / NSM; }
       printf("# cabeca: janela HC %.2f us; linhas do output + argmax local %.2f us (ideal de DRAM %.2f)\n", m5, m6, headw / 884e9 * 1e6); }
     return 0;

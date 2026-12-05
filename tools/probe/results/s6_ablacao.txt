@@ -1,0 +1,108 @@
+=== [padrao]
+# S6 (STAGE=1 LA=0 HCUP16=1 LAS=1 LAU=1 TKC=0 SDL=1 TKP=3 SHW=0 KSH=0): motor de intermediario local, 64 SMs donos + 18 auxiliares; pesos sinteticos 997.7 MiB; livre 22.79 GiB
+# conferencia: argmax 15878; 4 repeticoes (2 com atrasos aleatorios antes de cada arrive): 0 divergentes; sem sincronia diverge: sim (o teste enxerga corrida)
+variante                                              ms(best)   ms(med)     GB/s     %884
+intermediario local + dependencias reais                 4.574     4.985    602.0    68.1%
+[piso] experts estaticos (incorreto)                     4.500     4.835    611.9    69.2%
+[piso] sem sincronia (incorreto)                         3.948     4.328    697.6    78.9%
+[piso] so transporte, com sincronia                      4.081     4.448    674.9    76.3%
+[piso] so transporte, sem sincronia                      3.547     3.880    776.4    87.8%
+=== [-DHCUP16=0]
+# S6 (STAGE=1 LA=0 HCUP16=0 LAS=1 LAU=1 TKC=0 SDL=1 TKP=3 SHW=0 KSH=0): motor de intermediario local, 64 SMs donos + 18 auxiliares; pesos sinteticos 997.7 MiB; livre 22.79 GiB
+# conferencia: argmax 170509; 4 repeticoes (2 com atrasos aleatorios antes de cada arrive): 0 divergentes; sem sincronia diverge: sim (o teste enxerga corrida)
+variante                                              ms(best)   ms(med)     GB/s     %884
+intermediario local + dependencias reais                 4.659     5.092    591.1    66.9%
+[piso] experts estaticos (incorreto)                     4.535     4.978    607.2    68.7%
+[piso] sem sincronia (incorreto)                         4.138     4.205    665.5    75.3%
+[piso] so transporte, com sincronia                      4.133     4.517    666.3    75.4%
+[piso] so transporte, sem sincronia                      3.572     3.910    771.0    87.2%
+=== [-DLAS=0]
+# S6 (STAGE=1 LA=0 HCUP16=1 LAS=0 LAU=1 TKC=0 SDL=1 TKP=3 SHW=0 KSH=0): motor de intermediario local, 64 SMs donos + 18 auxiliares; pesos sinteticos 997.7 MiB; livre 22.79 GiB
+# conferencia: argmax 15878; 4 repeticoes (2 com atrasos aleatorios antes de cada arrive): 0 divergentes; sem sincronia diverge: sim (o teste enxerga corrida)
+variante                                              ms(best)   ms(med)     GB/s     %884
+intermediario local + dependencias reais                 4.641     5.088    593.4    67.1%
+[piso] experts estaticos (incorreto)                     4.543     4.906    606.1    68.6%
+[piso] sem sincronia (incorreto)                         3.700     3.774    744.3    84.2%
+[piso] so transporte, com sincronia                      4.232     4.713    650.7    73.6%
+[piso] so transporte, sem sincronia                      3.508     4.182    785.0    88.8%
+=== [-DLAU=0]
+# S6 (STAGE=1 LA=0 HCUP16=1 LAS=1 LAU=0 TKC=0 SDL=1 TKP=3 SHW=0 KSH=0): motor de intermediario local, 64 SMs donos + 18 auxiliares; pesos sinteticos 997.7 MiB; livre 22.79 GiB
+# conferencia: argmax 15878; 4 repeticoes (2 com atrasos aleatorios antes de cada arrive): 0 divergentes; sem sincronia diverge: sim (o teste enxerga corrida)
+variante                                              ms(best)   ms(med)     GB/s     %884
+intermediario local + dependencias reais                 4.717     5.834    583.9    66.0%
+[piso] experts estaticos (incorreto)                     4.677     4.699    588.9    66.6%
+[piso] sem sincronia (incorreto)                         4.026     4.076    684.0    77.4%
+[piso] so transporte, com sincronia                      4.230     4.273    651.0    73.6%
+[piso] so transporte, sem sincronia                      3.549     3.596    775.9    87.8%
+=== [-DSDL=0]
+# S6 (STAGE=1 LA=0 HCUP16=1 LAS=1 LAU=1 TKC=0 SDL=0 TKP=3 SHW=0 KSH=0): motor de intermediario local, 64 SMs donos + 18 auxiliares; pesos sinteticos 997.7 MiB; livre 22.79 GiB
+# conferencia: argmax 15878; 4 repeticoes (2 com atrasos aleatorios antes de cada arrive): 0 divergentes; sem sincronia diverge: sim (o teste enxerga corrida)
+variante                                              ms(best)   ms(med)     GB/s     %884
+intermediario local + dependencias reais                 4.610     4.647    597.4    67.6%
+[piso] experts estaticos (incorreto)                     4.579     4.911    601.4    68.0%
+[piso] sem sincronia (incorreto)                         3.946     4.339    697.8    78.9%
+[piso] so transporte, com sincronia                      4.097     4.503    672.2    76.0%
+[piso] so transporte, sem sincronia                      3.552     3.891    775.2    87.7%
+=== [-DTKP=0]
+# S6 (STAGE=1 LA=0 HCUP16=1 LAS=1 LAU=1 TKC=0 SDL=1 TKP=0 SHW=0 KSH=0): motor de intermediario local, 64 SMs donos + 18 auxiliares; pesos sinteticos 997.7 MiB; livre 22.79 GiB
+# conferencia: argmax 100845; 4 repeticoes (2 com atrasos aleatorios antes de cada arrive): 0 divergentes; sem sincronia diverge: sim (o teste enxerga corrida)
+variante                                              ms(best)   ms(med)     GB/s     %884
+intermediario local + dependencias reais                 4.652     4.840    592.0    67.0%
+[piso] experts estaticos (incorreto)                     4.508     4.533    610.9    69.1%
+[piso] sem sincronia (incorreto)                         3.893     3.933    707.3    80.0%
+[piso] so transporte, com sincronia                      4.152     4.215    663.2    75.0%
+[piso] so transporte, sem sincronia                      3.538     3.558    778.4    88.1%
+=== [-DHCUP16=0 -DLAS=0 -DLAU=0 -DSDL=0 -DTKP=0]
+# S6 (STAGE=1 LA=0 HCUP16=0 LAS=0 LAU=0 TKC=0 SDL=0 TKP=0 SHW=0 KSH=0): motor de intermediario local, 64 SMs donos + 18 auxiliares; pesos sinteticos 997.7 MiB; livre 22.79 GiB
+# conferencia: argmax 92354; 4 repeticoes (2 com atrasos aleatorios antes de cada arrive): 0 divergentes; sem sincronia diverge: sim (o teste enxerga corrida)
+variante                                              ms(best)   ms(med)     GB/s     %884
+intermediario local + dependencias reais                 4.911     5.699    560.7    63.4%
+[piso] experts estaticos (incorreto)                     4.795     5.457    574.3    65.0%
+[piso] sem sincronia (incorreto)                         4.020     4.469    685.0    77.5%
+[piso] so transporte, com sincronia                      4.471     5.260    616.0    69.7%
+[piso] so transporte, sem sincronia                      3.577     3.945    769.9    87.1%
+=== [-DLAU=2]
+# S6 (STAGE=1 LA=0 HCUP16=1 LAS=1 LAU=2 TKC=0 SDL=1 TKP=3 SHW=0 KSH=0): motor de intermediario local, 64 SMs donos + 18 auxiliares; pesos sinteticos 997.7 MiB; livre 22.79 GiB
+# conferencia: argmax 15878; 4 repeticoes (2 com atrasos aleatorios antes de cada arrive): 0 divergentes; sem sincronia diverge: sim (o teste enxerga corrida)
+variante                                              ms(best)   ms(med)     GB/s     %884
+intermediario local + dependencias reais                 4.675     5.460    589.1    66.6%
+[piso] experts estaticos (incorreto)                     4.564     4.603    603.4    68.3%
+[piso] sem sincronia (incorreto)                         4.092     5.151    673.0    76.1%
+[piso] so transporte, com sincronia                      4.161     4.630    661.9    74.9%
+[piso] so transporte, sem sincronia                      3.672     4.403    750.0    84.8%
+=== [-DSHW=1]
+# S6 (STAGE=1 LA=0 HCUP16=1 LAS=1 LAU=1 TKC=0 SDL=1 TKP=3 SHW=1 KSH=0): motor de intermediario local, 64 SMs donos + 18 auxiliares; pesos sinteticos 998.5 MiB; livre 17.21 GiB
+# conferencia: argmax 171699; 4 repeticoes (2 com atrasos aleatorios antes de cada arrive): 0 divergentes; sem sincronia diverge: sim (o teste enxerga corrida)
+variante                                              ms(best)   ms(med)     GB/s     %884
+intermediario local + dependencias reais                 4.727     5.499    584.3    66.1%
+[piso] experts estaticos (incorreto)                     4.692     5.450    588.6    66.6%
+[piso] sem sincronia (incorreto)                         4.180     4.875    660.7    74.7%
+[piso] so transporte, com sincronia                      4.256     4.965    648.9    73.4%
+[piso] so transporte, sem sincronia                      3.595     3.933    768.2    86.9%
+=== [-DKSH=1]
+# S6 (STAGE=1 LA=0 HCUP16=1 LAS=1 LAU=1 TKC=0 SDL=1 TKP=3 SHW=0 KSH=1): motor de intermediario local, 64 SMs donos + 18 auxiliares; pesos sinteticos 997.7 MiB; livre 17.66 GiB
+# conferencia: argmax 15878; 4 repeticoes (2 com atrasos aleatorios antes de cada arrive): 0 divergentes; sem sincronia diverge: sim (o teste enxerga corrida)
+variante                                              ms(best)   ms(med)     GB/s     %884
+intermediario local + dependencias reais                 4.719     5.970    583.6    66.0%
+[piso] experts estaticos (incorreto)                     4.642     5.425    593.3    67.1%
+[piso] sem sincronia (incorreto)                         3.977     4.590    692.4    78.3%
+[piso] so transporte, com sincronia                      4.132     4.924    666.5    75.4%
+[piso] so transporte, sem sincronia                      3.612     4.339    762.5    86.3%
+=== [-DKSH=2]
+# S6 (STAGE=1 LA=0 HCUP16=1 LAS=1 LAU=1 TKC=0 SDL=1 TKP=3 SHW=0 KSH=2): motor de intermediario local, 64 SMs donos + 18 auxiliares; pesos sinteticos 997.7 MiB; livre 17.25 GiB
+# conferencia: argmax 15878; 4 repeticoes (2 com atrasos aleatorios antes de cada arrive): 0 divergentes; sem sincronia diverge: sim (o teste enxerga corrida)
+variante                                              ms(best)   ms(med)     GB/s     %884
+intermediario local + dependencias reais                 4.595     4.657    599.4    67.8%
+[piso] experts estaticos (incorreto)                     4.524     4.545    608.7    68.9%
+[piso] sem sincronia (incorreto)                         3.914     3.946    703.6    79.6%
+[piso] so transporte, com sincronia                      4.115     4.170    669.2    75.7%
+[piso] so transporte, sem sincronia                      3.561     3.586    773.2    87.5%
+=== [-DLAS=3]
+# S6 (STAGE=1 LA=0 HCUP16=1 LAS=3 LAU=1 TKC=0 SDL=1 TKP=3 SHW=0 KSH=0): motor de intermediario local, 64 SMs donos + 18 auxiliares; pesos sinteticos 997.7 MiB; livre 17.74 GiB
+# conferencia: argmax 15878; 4 repeticoes (2 com atrasos aleatorios antes de cada arrive): 0 divergentes; sem sincronia diverge: sim (o teste enxerga corrida)
+variante                                              ms(best)   ms(med)     GB/s     %884
+intermediario local + dependencias reais                 4.704     4.859    585.4    66.2%
+[piso] experts estaticos (incorreto)                     4.650     4.739    592.2    67.0%
+[piso] sem sincronia (incorreto)                         4.023     4.095    684.5    77.4%
+[piso] so transporte, com sincronia                      4.204     4.256    655.1    74.1%
+[piso] so transporte, sem sincronia                      3.630     3.666    758.6    85.8%

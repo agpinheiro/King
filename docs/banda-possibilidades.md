@@ -465,3 +465,83 @@ Limites do probe: pesos sintéticos; ganhos das norms = 1; conv1d do GDN, RoPE e
 posições f32; conferência por determinismo (saída idêntica com atrasos aleatórios antes de cada
 arrive, e divergente sem sincronia) + auto-teste das peças por colunas contra o host (1,6e-6), sem
 referência escalar do forward inteiro.
+
+## 13. S6, segunda rodada (f4-local2, 2026-12-05): alvo de 70%, não atingido
+
+Mesmo probe (`tools/probe/s6_local.cu`), cada mudança atrás de um `-D`. Resultados em
+`tools/probe/results/s6_ablacao.txt` (tabela) e `s6_local2.txt` (configuração padrão, com fases).
+
+**Resultado: ~69% de 884 com dependências reais** (4,49–4,53 ms nas medições A/B, 68,7–69,4%; 68,1%
+no lote final de ablação, em que a base também caiu de 64,7% para 63,4% — deriva da máquina de ~1
+ponto entre lotes). Ganho sobre a seção 12: **+4,5 a +4,7 pontos**. Portão de 70% não atingido.
+
+### Ablação (lote final; a coluna "sem ela" desliga só aquela mudança)
+
+| mudança | flag | sem ela | contribuição |
+|---|---|---|---|
+| todas ligadas (padrão) | — | **68,1%** (4,574 ms) | — |
+| hc_up em 512 threads (¼ de bloco Q6_K por thread, lido de smem) | `HCUP16` | 66,9% | +1,2 |
+| lookahead por cp.async na região do hc_down, depois do arrive de E1 (q/k, q, router) | `LAS` | 67,1% | +1,0 |
+| lookahead do hc_up seguinte na região do hc_up, depois do arrive de E2 | `LAU` | 66,0% | +2,1 |
+| hc_down da próxima camada pré-carregado na espera de E6, não entre router e top-k | `SDL` | 67,6% | +0,5 |
+| top-k com reduções de warp (`topk8r`) + softmax em 8 lanes | `TKP` | 67,0% | +1,1 |
+| nenhuma (motor da seção 12) | — | 63,4% | soma medida: +4,7 |
+
+Pisos do padrão: experts estáticos 69,2%; sem sincronia 78,9%; só transporte com sincronia 76,3%;
+só transporte sem sincronia 87,8%.
+
+Tentado e pior (mesmo lote): segunda fatia de lookahead da etapa seguinte na região do hc_up
+(`LAU=2`, 66,6%); shared expert espalhado nos 64 donos, com as linhas atrás do top-k (`SHW=1`,
+66,1%); linhas k do GDN nos 16 SMs do shared (`KSH=1`, 66,0%); linhas k/v novas da atenção nesses
+SMs (`KSH=2`, 67,8%, dentro do ruído); linhas do shared adiantadas em smem (`LAS=3`, 66.2%); top-k por
+contagem de posto em 16 warps (removido: 21–26 µs por camada contra ~3).
+
+### Fases (padrão; GDN 99,5 µs, atenção 105,2 µs, ideal 65,8/66,4; cabeça 500 contra 472)
+
+| GDN, µs | seção 12 | agora |
+|---|---|---|
+| janela do HC ×2 (conta em smem + E1/E2 + difusão) | 22,6 | 26,7 (inclui a emissão do lookahead) |
+| esperas de fim de etapa (z, y) | 5,5 | 6,9 |
+| linhas q/k | 10,4 | 7,6 |
+| linhas v/z (+staging) | 17,6 | 16,6 |
+| estado S, ssm_out, grupo, rms | 17,9 | 17,2 |
+| router → experts prontos para começar | 14,8 | 4,7 |
+| experts (gate/up + down) | 20,0 | 20,8 |
+
+O ganho veio quase todo do trecho router → top-k (−10 µs): o staging do HC seguinte saiu dali
+(a emissão de cp.async bloqueia os threads até ~7 µs com a DRAM disputada) e foi para as janelas.
+As janelas não encolheram: receberam os bytes.
+
+### O que esta rodada mostrou
+
+1. **Carregadores separados não são o gargalo; smem é.** cp.async já é o carregador sem prender
+   registradores nem warps. O que cabe numa janela é o smem livre naquele instante: 36 KB depois
+   do hc_down e 27 KB depois do hc_up, por SM. Um anel maior não tem onde morar com o HC em smem.
+2. **A conta do HC é o piso da janela.** hc_up em 16 warps cortou só ~0,2 µs da fase (4,2 → 4,0):
+   2,7 µs são hc_up + escrita + arrive e 1,5 µs é ler P do L2. hc_down segue em 3,8–4,0 µs.
+3. **As etapas são limitadas por latência de conta por warp, não só por DRAM.** Um tile K-quant
+   leva ~7 µs por warp com 8 ou 16 warps ativos (q/k com metade dos tiles: 7,3 → 6,5 µs). As
+   linhas Q8_0 com x em f32 rendem ~510 GB/s equivalentes; por isso a atenção é a camada pior.
+4. **Especialização só vale para SMs realmente ociosos na mesma fase.** Tirar o shared dos 16 SMs
+   dedicados e espalhar nos donos piorou 2 pontos; dar linhas k aos SMs do shared também piorou.
+5. **Top-k: latência de cadeia serial num warp (~3,8 µs).** Reduções de warp cortam 1,3 µs; o piso
+   com experts estáticos fica só ~1 ponto acima, então não há mais o que esconder ali.
+6. Lookahead em registradores: o SASS tem o mesmo número de STL (53) e LDL (97 contra 96) com e
+   sem `LA`; não é derramamento. Causa em aberto.
+
+### Recomendação
+
+Não integrar: ~69% no probe, abaixo do portão de 70%, e sem margem para a perda do probe ao modelo
+(o S4 perdeu ~15 pontos; aqui a cola já está no probe — combine, norms, difusão, top-k — então a
+perda esperada é menor, mas conv1d, RoPE, PLE, KV real e ganhos das norms entram todos como conta
+por warp, que é o recurso que o item 3 mostra estar no limite). Sem plano de integração.
+
+O que ainda pode render, em ordem: (a) x em int8 para as linhas Q8_0 (q, gate, attn_out, ssm_out,
+shared), que são as limitadas por conta — muda a aritmética e pede conferência de PPL; (b) 32 warps
+por SM em vez de 16, se a latência por warp for mesmo o limite (cabe em ≤63 registradores por
+thread só para Q8_0/Q4_K); (c) HC fora de smem para abrir ~62 KB de lookahead por SM — medido pior
+na seção 12 (`STAGE=0`), teria de vir junto com (b).
+
+Limites: os mesmos da seção 12 (pesos sintéticos, norms com ganho 1, sem conv1d/RoPE/PLE, KV de 64
+posições, conferência por determinismo + auto-teste das peças contra o host, agora incluindo o ¼
+de bloco Q6_K e a peça de 8 colunas). Ruído entre lotes de ~1 ponto; dentro do lote, ~0,3.

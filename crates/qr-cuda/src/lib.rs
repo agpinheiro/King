@@ -286,7 +286,8 @@ mod tests {
     #[test]
     fn graph_replays_with_new_data() {
         let _dev = Device::new().unwrap();
-        let f = Module::load(cubin::VEC_ADD).unwrap().function("vec_add").unwrap();
+        let m = Module::load(cubin::VEC_ADD).unwrap();
+        let f = m.function("vec_add").unwrap();
         let n = 256u32;
         let (da, db, dc) = (DevBuf::new(1024).unwrap(), DevBuf::new(1024).unwrap(), DevBuf::new(1024).unwrap());
         let s = Stream::new().unwrap();

@@ -1,0 +1,26 @@
+# S4: motor desacoplado (anel de 64 KB em smem, 4 carregadores + 1 mestre + 11 consumidores por SM, lote 8 chunks); livre 22.79 GiB
+variante                                      ms(best)   ms(med)     GB/s     %884  y vs referencia
+# sono na espera ocupada: 0 ns
+# --- x int8: 2523.9 MiB lidos + 60.0 MiB escritos por token (minimo a 884 GB/s: 3.065 ms); desbalanceamento max entre SMs 28.4 KB; referencia: 74720 palavras de y nao escritas (lacunas do layout)
+FIFO + dependencias reais                        7.064     7.098    383.6    43.4%  0 divergentes
+[piso] experts estaticos (incorreto)             6.890     6.903    393.2    44.5%  -
+[piso] sem sincronia (incorreto)                 3.188     3.205    850.0    96.1%  -
+[piso] sem sincronia, so conta (sem DRAM)        1.523     1.526   1779.4   201.3%  -
+[piso] sem sincronia, so transporte              2.989     3.010    906.4   102.5%  -
+[piso] sincronia, so conta (sem DRAM)            5.538     5.731    489.3    55.3%  -
+# linha do tempo: FIFO + dependencias reais (lancamento 7.199 ms = 42.6% de 884); us por nivel, media sobre as camadas
+# nivel            MiB   a 884 |   conta    skew   barr1  x-mont   barr2   copia     fim |   total
+# hc_down         2.16    2.56 |    1.38    0.59    0.60    0.03    0.01    2.65    0.68 |    5.93
+# hc_up           1.64    1.95 |    2.63    0.77    0.67    0.05    0.01   11.95    0.88 |   16.97
+# qkv+ba         17.26   20.47 |   19.10    2.05    0.52    0.08    0.01    1.99    0.13 |   23.88
+# estado          3.02    3.58 |    1.26    0.38    0.59    0.04    0.01   11.34    0.64 |   14.26
+# ssm_out         8.50   10.08 |    7.81    2.13    0.61    3.48    1.21    1.77    0.48 |   17.48
+# hc_down2        2.16    2.56 |    1.53    0.67    0.50    0.05    0.02    2.54    0.71 |    6.02
+# hc_up2          1.64    1.95 |    2.44    1.53    0.45    0.05    0.01   10.74    0.83 |   16.05
+# router+shgu     4.12    4.89 |    9.58    2.43    0.53    0.04    0.01    6.39    0.38 |   19.35
+# exp_gate_up     8.50   10.08 |   11.22    0.71    0.71    0.07    0.02   20.01    1.13 |   33.87
+# shdn+exp_dn     5.56    6.60 |    3.28    1.97    0.44    3.55    1.04    1.83    0.55 |   12.66
+# soma/camada            64.71 |   60.23   13.22    5.63    7.44    2.36   71.20    6.40 |  166.48
+# KB ja no anel na liberacao do nivel (media dos SMs e camadas): hc_down 84.3 hc_up 89.5 qkv+ba 60.8 estado 58.5 ssm_out 63.0 hc_down2 68.0 hc_up2 79.1 exp_gate_up 63.0 shdn+exp_dn 36.0
+# top-k pronto 13.13 us depois do x do nivel 7 (max dos SMs, media das camadas)
+# esperas por camada (us, media dos SMs): carregador por anel cheio 347.62, por top-k 62.60 (soma dos 4, /4 = tempo de DRAM parada); consumidor por x 125.97, por dado 23.52 (media por warp)

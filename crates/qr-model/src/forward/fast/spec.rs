@@ -121,11 +121,10 @@ impl<'g> Model<'g> {
         self.hcm.moe_route_t(s, sp.logits_r.ptr, sp.ids.ptr, sp.wts.ptr, t).map_err(e)?;
         let (g, d) = (&lw.exp_gu, &lw.exp_down);
         fw.fast.batch_y(s, g.ty, g.buf.ptr, sp.ids.ptr, t * N_USED, sp.a.ptr, N_EMBD, N_USED, sp.gu.ptr, g.rows, g.cols).map_err(e)?;
-        self.hcm.swiglu_gu(s, sp.gu.ptr, sp.sw.ptr, N_FF, t * N_USED).map_err(e)?;
-        fw.fast.batch_y(s, d.ty, d.buf.ptr, sp.ids.ptr, t * N_USED, sp.sw.ptr, N_FF, 1, sp.ed.ptr, d.rows, d.cols).map_err(e)?;
+        fw.fast.batch_y_sw(s, d.ty, d.buf.ptr, sp.ids.ptr, t * N_USED, sp.gu.ptr, 2 * N_FF, 1, sp.ed.ptr, d.rows, d.cols, true).map_err(e)?;
         self.gt(fw, &lw.sh_gu, sp.a.ptr, N_EMBD, sp.sgu.ptr, t)?;
-        self.hcm.swiglu_gu(s, sp.sgu.ptr, sp.ssw.ptr, N_FF, t).map_err(e)?;
-        self.gt(fw, &lw.sh_down, sp.ssw.ptr, N_FF, sp.sh.ptr, t)?;
+        let m = &lw.sh_down;
+        fw.fast.gemv_t_sw(s, m.ty, m.buf.ptr, sp.sgu.ptr, 2 * N_FF, sp.sh.ptr, m.rows, m.cols, t, true).map_err(e)?;
         self.hcm.dot_t(s, &lw.sh_gate_inp, sp.a.ptr, sp.sgate.ptr, N_EMBD, t).map_err(e)?;
         let next = if il + 1 < N_LAYER { &fw.layers[il + 1].hc[0].norm } else { &fw.head_hc.norm };
         if il + 1 != self.ple_il { self.hcm.moe_post_norm_t(s, sp.ed.ptr, sp.wts.ptr, sp.sh.ptr, sp.sgate.ptr, 1, sp.r.ptr, sp.inj.ptr, next.ptr, sp.xn.ptr, t).map_err(e)?; }

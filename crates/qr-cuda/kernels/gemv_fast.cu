@@ -24,7 +24,8 @@ __device__ __forceinline__ float hsigm(float x) { return 1.0f / (1.0f + expf(-x)
 //   x = li (260 f32 crus do hc_down): usa silu(li[i]/4) para i < 256 e escreve inject = li[256..260]/4;
 //   as linhas estao permutadas (linha e*4+s = linha original s*2048+e), entao os 4 streams de um `e` caem em 4 lanes
 //   vizinhas e a epilogue faz a[e] = 1/4 * sum_s hxn[s,e] * sigmoid(gate) sem escrever o gate.
-template <int TY, bool I8, int WO = 0, int PO = 0, bool HU = false, int NT = 1>
+// SW (matriz down do MoE): x e a linha [gate(cols) | up(cols)] do gate-up e o x montado e silu(gate) * up (fusao do swiglu).
+template <int TY, bool I8, int WO = 0, int PO = 0, bool HU = false, int NT = 1, bool SW = false>
 __device__ __forceinline__ void body(const u8* __restrict__ w, const int* __restrict__ ids, const float* __restrict__ x,
                                      long long x_stride, float* __restrict__ y, int rows, int U, int J, long long mat_bytes,
                                      const float* __restrict__ hxn = nullptr, float* __restrict__ ha = nullptr, float* __restrict__ hinj = nullptr, int ydiv = 1) {
@@ -83,13 +84,21 @@ __device__ __forceinline__ void body(const u8* __restrict__ w, const int* __rest
         constexpr int V = 8;
         const int n4 = cols / 4, bd = W * 32;
         for (int i0 = threadIdx.x; i0 < n4; i0 += V * bd) {
-            float4 v[V];
+            float4 v[V], u[V];
 #pragma unroll
-            for (int j = 0; j < V; j++) { int i = i0 + j * bd; v[j] = i < n4 ? ((const float4*)xg)[i] : make_float4(0.f, 0.f, 0.f, 0.f); }
+            for (int j = 0; j < V; j++) {
+                int i = i0 + j * bd;
+                v[j] = i < n4 ? ((const float4*)xg)[i] : make_float4(0.f, 0.f, 0.f, 0.f);
+                if (SW) u[j] = i < n4 ? ((const float4*)(xg + cols))[i] : make_float4(0.f, 0.f, 0.f, 0.f);
+            }
 #pragma unroll
             for (int j = 0; j < V; j++) {
                 int i = i0 + j * bd;
                 if (i < n4) {
+                    if (SW) {
+                        v[j].x = v[j].x * hsigm(v[j].x) * u[j].x; v[j].y = v[j].y * hsigm(v[j].y) * u[j].y;
+                        v[j].z = v[j].z * hsigm(v[j].z) * u[j].z; v[j].w = v[j].w * hsigm(v[j].w) * u[j].w;
+                    }
                     if (HU) {
                         v[j].x *= 0.25f; v[j].x *= hsigm(v[j].x); v[j].y *= 0.25f; v[j].y *= hsigm(v[j].y);
                         v[j].z *= 0.25f; v[j].z *= hsigm(v[j].z); v[j].w *= 0.25f; v[j].w *= hsigm(v[j].w);
@@ -107,6 +116,7 @@ __device__ __forceinline__ void body(const u8* __restrict__ w, const int* __rest
             int sb = sb0 + j * W;
             float t = sb < nsb ? xg[sb * 32 + lane] : 0.f;
             if (HU) { t = t * 0.25f; t = t * hsigm(t); }
+            if (SW) t = sb < nsb ? t * hsigm(t) * xg[cols + sb * 32 + lane] : 0.f;
             vv[j] = t;
         }
         if (I8) {
@@ -228,6 +238,13 @@ GEMV(iq4_xs, 23, true, 8)
 #define GEMVN(NAME, TY, I8, SUF, N)                                                                                          extern "C" __global__ void __launch_bounds__(C<TY>::W * 32) gemv_fast##SUF##_##NAME##_n##N(                                    const u8* w, const int* ids, const float* x, long long x_stride, float* y, int rows, int U, int J, long long mat_bytes, int ydiv) {         body<TY, I8, 0, 0, false, N>(w, ids, x, x_stride, y, rows, U, J, mat_bytes);                                        }
 #define GEMVNS(N) GEMVN(f32, 0, false, , N) GEMVN(q8_0, 8, false, , N) GEMVN(q4_k, 12, false, , N) GEMVN(q5_k, 13, false, , N) GEMVN(q6_k, 14, false, , N) GEMVN(iq4_xs, 23, false, , N) GEMVN(q8_0, 8, true, 8, N) GEMVN(q4_k, 12, true, 8, N) GEMVN(q5_k, 13, true, 8, N) GEMVN(q6_k, 14, true, 8, N) GEMVN(iq4_xs, 23, true, 8, N)
 GEMVNS(2) GEMVNS(3) GEMVNS(4)
+
+// Down do MoE com o swiglu no staging de x (SW): `_sw` (1 coluna, ids/ydiv como o GEMV normal) e `_sw_n{2,3,4}`.
+#define GEMVSW(NAME, TY, I8, SUF)                                                                                            extern "C" __global__ void __launch_bounds__(C<TY>::W * 32) gemv_fast##SUF##_##NAME##_sw(                                       const u8* w, const int* ids, const float* x, long long x_stride, float* y, int rows, int U, int J, long long mat_bytes, int ydiv) {         body<TY, I8, 0, 0, false, 1, true>(w, ids, x, x_stride, y, rows, U, J, mat_bytes, nullptr, nullptr, nullptr, ydiv);                  }
+#define GEMVSWN(NAME, TY, I8, SUF, N)                                                                                        extern "C" __global__ void __launch_bounds__(C<TY>::W * 32) gemv_fast##SUF##_##NAME##_sw_n##N(                                  const u8* w, const int* ids, const float* x, long long x_stride, float* y, int rows, int U, int J, long long mat_bytes, int ydiv) {         body<TY, I8, 0, 0, false, N, true>(w, ids, x, x_stride, y, rows, U, J, mat_bytes);                                                  }
+#define GEMVSWS(NAME, TY, I8, SUF) GEMVSW(NAME, TY, I8, SUF) GEMVSWN(NAME, TY, I8, SUF, 2) GEMVSWN(NAME, TY, I8, SUF, 3) GEMVSWN(NAME, TY, I8, SUF, 4)
+GEMVSWS(q8_0, 8, false, ) GEMVSWS(q4_k, 12, false, ) GEMVSWS(q5_k, 13, false, ) GEMVSWS(q6_k, 14, false, ) GEMVSWS(iq4_xs, 23, false, )
+GEMVSWS(q8_0, 8, true, 8) GEMVSWS(q4_k, 12, true, 8) GEMVSWS(q5_k, 13, true, 8) GEMVSWS(q6_k, 14, true, 8) GEMVSWS(iq4_xs, 23, true, 8)
 
 extern "C" __global__ void __launch_bounds__(C<14>::W * 32) gemv_fast_q6_k_hcup(
     const u8* w, const int* ids, const float* x, long long x_stride, float* y, int rows, int U, int J, long long mat_bytes,

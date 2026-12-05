@@ -139,8 +139,9 @@ impl Fast {
         !(matches!(ty, GgmlType::Q8_0 | GgmlType::Q6K) && f32_ok)
     }
 
-    fn func(&self, ty: GgmlType, int8: bool, nt: usize) -> qr_cuda::Result<Function> {
+    fn func(&self, ty: GgmlType, int8: bool, nt: usize, sw: bool) -> qr_cuda::Result<Function> {
         let n = match ty {
+            GgmlType::F32 if sw => return Err(bad("gemv_fast: F32 sem variante swiglu".into())),
             GgmlType::F32 if nt > 1 => return self.m.function(&format!("gemv_fast_f32_n{nt}")),
             GgmlType::F32 => return self.m.function("gemv_fast_f32"),
             GgmlType::Q8_0 => "q8_0",
@@ -150,8 +151,9 @@ impl Fast {
             GgmlType::IQ4XS => "iq4_xs",
             _ => return Err(bad(format!("gemv_fast: {ty:?} sem kernel"))),
         };
-        if nt > 1 { return self.m.function(&format!("gemv_fast{}_{n}_n{nt}", if int8 { "8" } else { "" })); }
-        self.m.function(&format!("gemv_fast{}_{n}{}", if int8 { "8" } else { "" }, self.wp_suffix(ty)))
+        let sfx = if sw { "_sw" } else { "" };
+        if nt > 1 { return self.m.function(&format!("gemv_fast{}_{n}{sfx}_n{nt}", if int8 { "8" } else { "" })); }
+        self.m.function(&format!("gemv_fast{}_{n}{sfx}{}", if int8 { "8" } else { "" }, if sw { String::new() } else { self.wp_suffix(ty) }))
     }
 
     /// Varredura (W,P) so para Q8_0: `QR_WP=w,p` escolhe a variante `_w{w}p{p}` (ver SWEEP em gemv_fast.cu).
@@ -202,6 +204,11 @@ impl Fast {
     /// `nt` colunas de x (`x + t*x_stride`, f32) contra a mesma matriz: `y[t*rows + r]`. Cada coluna faz a mesma conta e no
     /// mesmo modo (f32/int8) do `gemv` de uma coluna; colunas que nao cabem juntas na smem viram varios lancamentos.
     pub fn gemv_t(&self, s: &Stream, ty: GgmlType, w: u64, x: u64, x_stride: usize, y: u64, rows: usize, cols: usize, nt: usize) -> qr_cuda::Result<()> {
+        self.gemv_t_sw(s, ty, w, x, x_stride, y, rows, cols, nt, false)
+    }
+
+    /// `gemv_t` com `sw`: x e a linha `[gate(cols) | up(cols)]` de cada coluna e o kernel monta `silu(gate)*up` (swiglu fundido).
+    pub fn gemv_t_sw(&self, s: &Stream, ty: GgmlType, w: u64, x: u64, x_stride: usize, y: u64, rows: usize, cols: usize, nt: usize, sw: bool) -> qr_cuda::Result<()> {
         let int8 = self.use_int8(ty, rows, cols);
         let (nw, p) = cfg(ty);
         let mut c0 = 0;
@@ -209,13 +216,13 @@ impl Fast {
             let mut n = (nt - c0).min(4);
             while n > 1 && smem_nt(ty, cols, int8, n, nw, p) > smem_limit() { n -= 1; }
             let (xx, yy) = (x + (c0 * x_stride * 4) as u64, y + (c0 * rows * 4) as u64);
-            if n == 1 { self.batch(s, ty, w, 0, 1, xx, 0, yy, rows, cols)?; } else { self.launch_cols(s, ty, w, xx, x_stride, yy, rows, cols, n)?; }
+            if n == 1 { self.batch_y_sw(s, ty, w, 0, 1, xx, 0, 1, yy, rows, cols, sw)?; } else { self.launch_cols(s, ty, w, xx, x_stride, yy, rows, cols, n, sw)?; }
             c0 += n;
         }
         Ok(())
     }
 
-    fn launch_cols(&self, s: &Stream, ty: GgmlType, w: u64, x: u64, x_stride: usize, y: u64, rows: usize, cols: usize, nt: usize) -> qr_cuda::Result<()> {
+    fn launch_cols(&self, s: &Stream, ty: GgmlType, w: u64, x: u64, x_stride: usize, y: u64, rows: usize, cols: usize, nt: usize, sw: bool) -> qr_cuda::Result<()> {
         let (uel, _, _) = unit(ty).ok_or_else(|| bad(format!("gemv_fast: {ty:?} sem kernel")))?;
         let u = cols / uel;
         let rpj = if u >= 32 { 1 } else { 32 / u };
@@ -225,7 +232,7 @@ impl Fast {
         let target = std::env::var("QR_TB").ok().and_then(|v| v.parse().ok()).unwrap_or(TARGET_BLOCKS);
         let jpw: usize = std::env::var("QR_J").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| jobs.div_ceil(nw * target).clamp(1, 16));
         let smem = smem_nt(ty, cols, int8, nt, nw, p);
-        let func = self.func(ty, int8, nt)?;
+        let func = self.func(ty, int8, nt, sw)?;
         if smem > 48 * 1024 { func.set_max_dynamic_smem(smem as u32)?; }
         let (mut wp, mut ids, mut x, mut y, mut j_, mut yd) = (w, 0u64, x, y, jpw as i32, 1i32);
         let (mut xs, mut rows_, mut u_, mut mb) = (x_stride as i64, rows as i32, u as i32, packed_len(ty, rows, cols) as i64);
@@ -245,6 +252,12 @@ impl Fast {
     /// Como `batch`, com a matriz j lendo o x `j / ydiv` (varios experts por token: `ydiv = N_USED`).
     pub fn batch_y(&self, s: &Stream, ty: GgmlType, w: u64, ids: u64, nmat: usize, x: u64, x_stride: usize, ydiv: usize, y: u64,
                    rows: usize, cols: usize) -> qr_cuda::Result<()> {
+        self.batch_y_sw(s, ty, w, ids, nmat, x, x_stride, ydiv, y, rows, cols, false)
+    }
+
+    /// `batch_y` com `sw` (ver `gemv_t_sw`): `x_stride` e o stride das linhas `[gate | up]` (2*cols).
+    pub fn batch_y_sw(&self, s: &Stream, ty: GgmlType, w: u64, ids: u64, nmat: usize, x: u64, x_stride: usize, ydiv: usize, y: u64,
+                      rows: usize, cols: usize, sw: bool) -> qr_cuda::Result<()> {
         let (uel, _, _) = unit(ty).ok_or_else(|| bad(format!("gemv_fast: {ty:?} sem kernel")))?;
         if cols % uel != 0 { return Err(bad(format!("gemv_fast {ty:?}: cols {cols} nao e multiplo de {uel}"))); }
         let u = cols / uel;
@@ -263,7 +276,7 @@ impl Fast {
             .unwrap_or_else(|| if ids != 0 { 4 } else { (jobs * nmat).div_ceil(nw * target).clamp(1, 16) });
         let smem = smem_nt(ty, cols, int8, 1, nw, p);
         if smem > smem_limit() { return Err(bad(format!("gemv_fast {ty:?}: smem {smem} B passa de {} B", smem_limit()))); }
-        let func = self.func(ty, int8, 1)?;
+        let func = self.func(ty, int8, 1, sw)?;
         if smem > 48 * 1024 { func.set_max_dynamic_smem(smem as u32)?; }
         let (mut wp, mut ids, mut x, mut y) = (w, ids, x, y);
         let (mut j_, mut yd) = (jpw as i32, ydiv as i32);

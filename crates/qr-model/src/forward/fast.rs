@@ -224,13 +224,12 @@ impl<'g> Model<'g> {
         let (g, d) = (&lw.exp_gu, &lw.exp_down);
         self.pf(fw, 3, &[&lw.sh_gu, &lw.sh_down])?;
         fw.fast.batch(s, g.ty, g.buf.ptr, b.ids.ptr, N_USED, b.a.ptr, 0, b.gu.ptr, g.rows, g.cols).map_err(e)?;
-        self.hcm.swiglu_gu(s, b.gu.ptr, b.sw.ptr, N_FF, N_USED).map_err(e)?;
-        fw.fast.batch(s, d.ty, d.buf.ptr, b.ids.ptr, N_USED, b.sw.ptr, N_FF, b.ed.ptr, d.rows, d.cols).map_err(e)?;
+        // o down le o gate-up cru e monta silu(gate)*up no staging de x
+        fw.fast.batch_y_sw(s, d.ty, d.buf.ptr, b.ids.ptr, N_USED, b.gu.ptr, 2 * N_FF, 1, b.ed.ptr, d.rows, d.cols, true).map_err(e)?;
         let nxt = if il + 1 < N_LAYER { &fw.layers[il + 1].hc[0] } else { &fw.head_hc };
         self.pf(fw, 2, &[&nxt.down, &nxt.up])?;
         self.fmm(fw, &lw.sh_gu, b.a.ptr, b.sgu.ptr)?;
-        self.hcm.swiglu_gu(s, b.sgu.ptr, b.ssw.ptr, N_FF, 1).map_err(e)?;
-        self.fmm(fw, &lw.sh_down, b.ssw.ptr, b.sh.ptr)?;
+        fw.fast.batch_y_sw(s, lw.sh_down.ty, lw.sh_down.buf.ptr, 0, 1, b.sgu.ptr, 0, 1, b.sh.ptr, lw.sh_down.rows, lw.sh_down.cols, true).map_err(e)?;
         self.hcm.dot(s, &lw.sh_gate_inp, &b.a, &b.sgate, N_EMBD).map_err(e)?;
         self.pf_join(fw)?;
         // o proximo HC_MIX (camada seguinte ou cabeca) so ganha o norm fundido se nada mexe em R no meio (a PLE mexe)

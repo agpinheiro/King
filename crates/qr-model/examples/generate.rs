@@ -40,6 +40,7 @@ fn main() -> Result<(), String> {
     let mut mtp_acc = None::<usize>;
     let mut vtest = None::<String>;
     let mut mtp_spec = None::<String>;
+    let mut mkdiff = None::<String>;
     while let Some(k) = a.next() {
         let mut v = || a.next().ok_or(format!("{k} precisa de valor"));
         match k.as_str() {
@@ -55,6 +56,7 @@ fn main() -> Result<(), String> {
             "--dump-lp" => dump_lp = Some(v()?),
             "--chunks" => chunks = v()?.parse().map_err(|_| "--chunks")?,
             "--model" => model = v()?,
+            "--mkdiff" => mkdiff = Some(v()?),
             _ => return Err(format!("argumento desconhecido {k}")),
         }
     }
@@ -110,6 +112,41 @@ fn main() -> Result<(), String> {
         let nl: Vec<String> = all.iter().map(|v| format!("{v:.5}")).collect();
         std::fs::write("logs/ppl-ours-nll.txt", nl.join("
 ")).ok();
+        return Ok(());
+    }
+
+    if let Some(path) = mkdiff {
+        // depuracao do QR_MK=1: os primeiros `-n` tokens do arquivo pelos dois caminhos (graph, depois S4, mesmo estado
+        // inicial), com o cosseno de R depois de cada camada e o argmax de cada posicao.
+        let text = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
+        let p: Vec<u32> = tok.encode(&text, true).into_iter().take(n).collect();
+        let (mut rs, mut out_ref) = (Vec::new(), Vec::new());
+        m.set_mk(false);
+        for &t in &p {
+            let mut per = Vec::new();
+            out_ref.push(m.decode_hook(t, &mut |_, s, r| { per.push(qr_model::download(s, r, 8192).map_err(|e| e.to_string())?); Ok(()) })?);
+            rs.push(per);
+        }
+        m.reset()?;
+        m.set_mk(true);
+        let (mut agree, mut worst) = (0usize, vec![(1f64, 0usize); 40]);
+        for (i, &t) in p.iter().enumerate() {
+            let mut cs = Vec::new();
+            let o = m.decode_hook(t, &mut |il, s, r| {
+                let v = qr_model::download(s, r, 8192).map_err(|e| e.to_string())?;
+                let (mut ab, mut aa, mut bb) = (0f64, 0f64, 0f64);
+                for (x, y) in v.iter().zip(&rs[i][il]) { ab += *x as f64 * *y as f64; aa += *x as f64 * *x as f64; bb += *y as f64 * *y as f64; }
+                cs.push(ab / (aa * bb).sqrt());
+                Ok(())
+            })?;
+            if o == out_ref[i] { agree += 1; }
+            for (il, c) in cs.iter().enumerate() { if !(*c >= worst[il].0) { worst[il] = (*c, i); } }
+            if i < 4 || o != out_ref[i] {
+                println!("pos {i}: argmax S4 {o} graph {}  cos por camada: {}", out_ref[i], cs.iter().map(|c| format!("{c:.5}")).collect::<Vec<_>>().join(" "));
+            }
+        }
+        println!("argmax igual em {agree}/{} posicoes", p.len());
+        println!("pior cosseno por camada (posicao): {}", worst.iter().enumerate().map(|(il, (c, i))| format!("{il}:{c:.5}@{i}")).collect::<Vec<_>>().join(" "));
         return Ok(());
     }
 
@@ -336,12 +373,15 @@ fn main() -> Result<(), String> {
             ids.push(next);
         }
         std::fs::write("logs/bench-ids.txt", ids.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(" ")).ok();
+        // o mesmo no formato do --check: confere outro caminho (QR_MK=1) token a token contra este greedy
+        let js = |v: &[u32]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(", ");
+        std::fs::write(std::env::var("QR_BENCH_JSON").unwrap_or("logs/bench-greedy.json".into()), format!("{{\"prompt_ids\": [{}], \"generated_ids\": [{}]}}", js(&p), js(&ids))).ok();
         let wall = t0.elapsed().as_secs_f64();
         let tm = m.timing.get();
         let us = |a: f64, b: f64| (a - b) / nb as f64 * 1e6;
         per.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let mean = wall / nb as f64 * 1e6;
-        println!("caminho: {}  tokens {nb}  prompt {}", if m.is_fast() { "rapido (gemv_fast, graph sem QR_NO_GRAPH=1)" } else { "F2 (QR_SLOW=1)" }, p.len());
+        println!("caminho: {}  tokens {nb}  prompt {}", if m.is_mk() { "S4 (QR_MK=1: motor desacoplado, atencao densa)" } else if m.is_fast() { "rapido (gemv_fast, graph sem QR_NO_GRAPH=1)" } else { "F2 (QR_SLOW=1)" }, p.len());
         println!("{:.1} t/s  | {mean:.0} us/token (mediana {:.0}, p95 {:.0}, min {:.0})", nb as f64 / wall, per[nb / 2], per[nb * 95 / 100], per[0]);
         println!("host por token: prep (PLE hash+gather+area) {:.1} us, lancamento {:.1} us, espera do id {:.1} us", us(tm.prep, tm0.prep), us(tm.launch, tm0.launch), us(tm.wait, tm0.wait));
         if tm.crit_n > tm0.crit_n { println!("caminho critico do host (id visto -> B lancado): {:.1} us/token em {} tokens", (tm.crit - tm0.crit) / (tm.crit_n - tm0.crit_n) as f64 * 1e6, tm.crit_n - tm0.crit_n); }

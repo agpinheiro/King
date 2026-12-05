@@ -404,6 +404,10 @@ impl<'g> Model<'g> {
     }
 
     pub fn is_fast(&self) -> bool { self.fast.is_some() }
+    /// O decode vai pelo motor S4 (`QR_MK=1`)?
+    pub fn is_mk(&self) -> bool { self.fast.as_ref().is_some_and(|f| f.is_mk()) }
+    /// Liga/desliga o caminho S4 (os dois caminhos dividem pesos e estado); so entre tokens, sem graph pendente.
+    pub fn set_mk(&mut self, on: bool) { if let Some(f) = self.fast.as_mut() { f.set_mk(on); } }
 
     /// Como `decode`, chamando `hook(il, stream, R)` depois de cada camada (R = `[4][2048]` f32 ja escrito).
     pub fn decode_hook(&mut self, tok: u32, hook: &mut dyn FnMut(usize, &Stream, &DevBuf) -> Res<()>) -> Res<u32> {

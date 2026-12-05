@@ -545,3 +545,153 @@ na seção 12 (`STAGE=0`), teria de vir junto com (b).
 Limites: os mesmos da seção 12 (pesos sintéticos, norms com ganho 1, sem conv1d/RoPE/PLE, KV de 64
 posições, conferência por determinismo + auto-teste das peças contra o host, agora incluindo o ¼
 de bloco Q6_K e a peça de 8 colunas). Ruído entre lotes de ~1 ponto; dentro do lote, ~0,3.
+
+## 14. S6, terceira rodada (f4-local3, 2026-12-05): fidelidade, x em int8 e 32 warps
+
+Ainda só no probe (`tools/probe/s6_local.cu`). Três perguntas: quanto o probe perde quando faz a
+conta do forward real (`-DFID`, máscara), quanto rende x em int8 nas peças Q8_0 (`-DX8`) e se 32
+warps por SM aliviam o limite de conta (`-DNWP=32`, com e sem `-DLAH=1`). Resultados em
+`tools/probe/results/s6_fidelidade.txt` (lotes e cada variante), `s6_local3.txt` (fases),
+`s6_x8_erro.txt` (erro numérico) e `s6_graph_ref.txt` (graph no modelo real, mesma sessão).
+
+**Resultado: 69,9% → 66,7% de 884 com fidelidade completa (4,455 → 4,761 ms); com x em int8 nas
+peças Q8_0, 69,8% (4,554 ms).** O graph no modelo real, na mesma sessão: 6658 µs/token (mediana
+6557), 150,2 t/s, 47,0%. 32 warps por SM: 43,0% — refutado.
+
+### Fidelidade (lote 1: 3 passadas intercaladas, média do best; lote 2: 2 passadas)
+
+| peça | flag | ms | % de 884 | custo |
+|---|---|---|---|---|
+| probe da seção 13 | — | 4,455 | **69,9%** | — |
+| ganhos reais das norms (HC ×4 streams, ssm_norm, q/k, dt/ssm_a) | `FID=1` | 4,465 | 69,8% | +10 µs (ruído) |
+| conv1d do GDN (kernel 4 sobre q/k/v, estado por SM lido e regravado) | `FID=2` | 4,443 | 70,4% | −12 µs (ruído) |
+| atenção real: rms_norm × ganho, IMROPE em 64 dims, KV f16 de 1024 posições, softmax do bloco, V | `FID=4` | 4,558 | 68,3% | +103 µs (10 µs por camada de atenção) |
+| idem com 512 posições | `FID=4 NPOS=512` | 4,497 | 69,0% | +42 µs |
+| PLE na camada 1 (key/value BF16, 40 MiB; gate; conv dilatada; histórico) | `FID=8` | 4,518 | 70,0% | +63 µs sozinha; +130 a +165 µs junto das outras |
+| tudo | `FID=15` | 4,761 | **66,7%** | +306 µs (lote 2: +269 µs, 67,2%) |
+
+O % de cada linha usa os bytes daquela configuração (a fidelidade acrescenta 52,7 MiB: 2615,9 MiB
+lidos + 63,1 escritos, mínimo 3,178 ms); para comparar custo, use os ms. Pisos com `FID=15`:
+experts estáticos 66,9%; sem sincronia 74,4%; só transporte com sincronia 73,5%; sem, 84,8%.
+
+Lote 2, combinações (custo sobre o padrão do mesmo lote, 4,463 ms): `FID=3` −10 µs; `FID=5` +99;
+`FID=6` +98; `FID=7` +104; `FID=11` +120; `FID=13` +249; `FID=14` +234; `FID=15` +269. Ou seja:
+ganhos e conv1d não custam nada mensurável; a atenção custa ~100 µs e é aditiva; a PLE custa o
+dobro quando há qualquer outra peça ligada (causa não isolada — é uma camada só, 40 MiB cujo ideal
+de DRAM são 47 µs).
+
+Fases com `FID=15` contra o padrão (µs por camada): GDN 98,0 → 103,9 (hc_down do misturador
++1,8 com a carga dos ganhos; linhas q/k +1,6 com a carga do conv; ssm_out +0,9; gate/up dos
+experts +2,1); atenção 104,7 → 118,9 (norma q + scores 1,7 → 7,1; softmax + V 2,1 → 8,0; linhas
+q + k/v +2,1; experts +1,7). A atenção densa em 1024 posições é conta: 20 MiB de KV por token são
+só 23 µs de DRAM.
+
+O que continua fora do probe, com a estimativa:
+
+- **Indexer/QSA: não implementado, de propósito.** O caminho rápido real não o roda abaixo de
+  ~2k tokens (`forward/fast.rs`: a seleção é tudo e a atenção é densa), que é o regime do bench
+  (`--ctx 1024`). Custo no modelo nesse regime: zero. Acima de 2k ele entra com k_proj + q_proj
+  BF16 (~25 MiB por token, ~1%) e a atenção deixa de ser densa; não medido.
+- Ida ao host por token (hash + gather da PLE, lançamento): o graph mede 42 µs de caminho crítico.
+  No S6 o id é conhecido antes do lançamento, então é um lançamento por token, não dois.
+- hc_up da cabeça é Q8_0 no GGUF e Q6_K no probe (+0,5 MiB, <1 µs). Embedding do token: um gather.
+- O probe usa o KV cheio (1024 posições) em todo token; o bench de 300 tokens lê em média ~160
+  (3,28 MiB contra 20). O probe é pessimista em até ~60 µs aqui.
+
+**Estimativa para o modelo: ~4,8 ms por token (~208 t/s, 65–66% de 884) em f32; ~4,6 ms (~217
+t/s, 68–69%) com x em int8.** Contra 6,66 ms do graph na mesma sessão: 1,39× e 1,45×. A perda
+probe → modelo medida aqui é de ~3 pontos, não os ~15 do S4, porque a cola já estava no probe.
+
+### x em int8 nas peças Q8_0 (`X8=1`)
+
+Linhas (q, k/v novas, gate, beta/alpha, gate/up do shared) e colunas (ssm_out, attn_out, down do
+shared) com dp4a; x quantizado em blocos de 32 com escala amax/127, a mesma imagem que as linhas
+K-quant já usam.
+
+| | f32 | int8 | ganho |
+|---|---|---|---|
+| fidelidade completa | 4,761 ms, 66,7% | 4,554 ms, **69,8%** | −207 µs, +3,1 pontos |
+| probe da seção 13 | 4,455 ms, 69,9% | 4,290 ms, 72,6% | −165 µs, +2,7 pontos |
+
+Fases (`FID=15`): atenção 118,9 → 109,1 µs (linhas q + k/v 19,1 → 14,4; gate 15,7 → 12,7;
+attn_out 11,4 → 10,8); GDN 103,9 → 99,9 (ssm_out 9,3 → 7,5; q/k + beta/alpha 9,0 → 7,7; gate/up
+dos experts 16,5 → 14,4, que não mudaram de conta — é DRAM devolvida).
+
+Erro contra o caminho f32 (`X8=2`: só a camada L usa int8, entradas idênticas até ali; erro rms
+relativo da saída da subcamada, média das camadas / pior camada / maior erro de um elemento em
+relação ao rms):
+
+| saída | linhas e colunas | só linhas | só colunas |
+|---|---|---|---|
+| y do GDN | 0,81% / 0,90% / 3,6% | 0,05% / 0,16% / 0,6% | 0,80% / 0,90% / 3,7% |
+| y da atenção | 0,69% / 0,77% / 2,8% | 0,52% / 0,62% / 2,2% | 0,45% / 0,47% / 1,7% |
+| z do MoE (só o shared muda) | 1,04% / 1,27% / 4,9% | 0,72% / 0,98% / 3,8% | 0,73% / 0,89% / 3,7% |
+
+A quantização do próprio x tem erro rms de 0,60% (max|x|/rms 4,8 em média). O produto unitário
+int8 é bit a bit o f32 aplicado ao x quantizado (auto-teste). Risco: baixo para as linhas — é o
+mesmo erro de ativação que as linhas K-quant, a maior parte dos bytes, já carregam no caminho
+rápido que dá PPL 5,3253, e o ggml em CPU quantiza a ativação em todo matmul quantizado. As
+colunas são novas: quantizam um intermediário local (64 valores por SM, um bloco de 32 por escala),
+não o x difundido. O erro é do mesmo tamanho no probe, mas com x sintético de cauda curta; uma
+ativação real com outlier perde resolução no bloco inteiro. Só a PPL decide; a conferência fica
+para a integração, com as colunas atrás de um flag próprio.
+
+Achado lateral: as escalas sintéticas das linhas Q8_0 estavam com passo errado desde a seção 12
+(metade das lanes com escala aleatória; a saída saturava no `san`). Não afeta tempo; afetava os
+valores e escondia o erro do int8. Corrigido, o argmax de conferência do probe mudou.
+
+### 32 warps por SM (`NWP=32`) e HC fora da smem (`LAH=1`, `STAGE=0`)
+
+| variante (todas com `FID=15`) | ms | % de 884 |
+|---|---|---|
+| 16 warps, HC em smem (padrão) | 4,761 | 66,7% |
+| 32 warps | 7,382 | 43,0% |
+| 32 warps + x em int8 | 7,246 | 43,9% |
+| 32 warps + HC fora da smem, 62 KB de lookahead | 7,739 | 41,1% |
+| 16 warps + HC fora da smem, 62 KB de lookahead | 4,950 | 64,2% |
+
+Com 1024 threads o teto é de 64 registradores por thread e o ptxas derrama (528 B de escrita e
+1628 B de leitura de pilha, contra ~100 B com 128 registradores). Fases: linhas q/k 9,0 → 17,6 µs,
+hc_down 5,6 → 10,4, esperas 19 → 42 µs por camada, cabeça 482 → 618 µs. O produto de um tile
+K-quant precisa de mais de 64 registradores; dobrar os warps dobra o tempo por warp e as
+barreiras. HC fora da smem piora nos dois casos (−2,5 pontos com 16 warps): a janela do HC passa a
+esperar DRAM. As hipóteses (b) e (c) da seção 13 estão refutadas.
+
+### O que esta rodada mostrou
+
+1. A perda do probe para a conta real é pequena (~3 pontos) e quase toda da atenção densa e da PLE.
+2. O limite de conta existe e é das peças Q8_0 com x em f32: int8 devolve 3 pontos. Mais warps
+   não é o remédio; menos conta por warp é.
+3. Com fidelidade e int8 o probe volta ao patamar da seção 13 (~70%). O piso sem sincronia sobe
+   para 80,3%: a distância até ele (10 pontos) é espera, não conta.
+
+### Recomendação e plano de integração (portão: ≥60% com fidelidade — atingido, 66,7%)
+
+Integrar o S6 em f32 primeiro, int8 depois, atrás de `QR_MK=2`; o graph continua padrão até o S6
+passar nos portões. Não integrado nesta rodada.
+
+1. **Empacotamento na carga.** As linhas usam o layout do `gemv_fast`; as peças por colunas
+   (ssm_out, attn_out, down dos experts e do shared, hc_down) e o HC por SM são um empacotamento
+   novo. Medir quanto custa em VRAM manter os dois (livre depois da carga hoje: 3074 MiB) antes de
+   escrever o kernel; se não couber, S6 e graph passam a ser excludentes por processo, e isso
+   decide o item 6. Portão: carga com ≥1,5 GiB livres em `--ctx 1024`.
+2. **`kernels/s6.cu` a partir do probe, em f32**, lendo os bytes reais; um lançamento por token
+   (embedding e gather da PLE no host antes do lançamento, como hoje). Atenção densa, ctx ≤ 2048,
+   como o S4.
+3. **Correção, em ordem:** R depois de cada camada contra `QR_SLOW` num prompt fixo; determinismo
+   com atrasos aleatórios (`M_PERT`) num build de teste; top-1 em 300 tokens não pior que o do
+   graph contra `QR_SLOW` (S4: 278/300, referência 272/300); PPL dentro de ±0,13 de 5,3253;
+   `cargo test`.
+4. **Velocidade:** `generate --bench 300 --ctx 1024`, graph e S6 na mesma sessão. Seguir se
+   ≤5,2 ms (≥60%); parar e voltar ao probe se >6,0 ms.
+5. **x em int8** como flags separados (linhas; colunas), cada um com o portão de PPL do item 3.
+6. **MTP.** Fase A: S6 só no decode não especulativo; rascunho e verificação continuam no graph
+   (exige os dois empacotamentos na VRAM — item 1). Fase B: o passo de rascunho (blk.40 + cabeça
+   nextn) é uma camada de atenção + uma cabeça, que o motor já sabe fazer; a verificação de
+   T = 1 + n tokens pede T colunas por leitura de peso, ou seja, T vezes a conta por warp — o
+   recurso que está no limite. Medir T = 2 e 3 no probe antes de construir. Enquanto a fase B não
+   existir, o S6 só vale para geração sem MTP, e a comparação justa é contra o graph com MTP.
+
+Limites: pesos sintéticos (formatos e bytes do GGUF, valores não); ruído de ~0,3 ponto dentro do
+lote e ~1 entre lotes; custo da PLE combinada não isolado; indexer e ctx > 2048 fora; erro do int8
+medido com x sintético; T colunas e VRAM dos dois empacotamentos não medidos.

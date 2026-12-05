@@ -1,0 +1,145 @@
+=== [-DFID=15] fidelidade completa, f32
+# FID=15 (1 ganhos, 2 conv1d, 4 atencao real, 8 PLE) NPOS=1024 X8=0 NWP=16 LAH=0
+# S6 (STAGE=1 LA=0 HCUP16=1 LAS=1 LAU=1 TKC=0 SDL=1 TKP=3 SHW=0 KSH=0): motor de intermediario local, 64 SMs donos + 18 auxiliares; pesos sinteticos 1041.4 MiB; livre 22.79 GiB
+# Q8_0 linhas: f32 0.0324165 int8 0.0324165
+# Q8_0 linhas: f32 0.405596 int8 0.405596
+# Q8_0 linhas: f32 0.816885 int8 0.816885
+# auto-teste das pecas por colunas (Q8_0 de 32, Q4_K de 64) contra o host: erro relativo max 8.20e-06 OK
+# bytes por token: 2615.9 MiB lidos + 63.1 MiB escritos (minimo a 884 GB/s: 3.178 ms). Camada GDN 55.49 MiB, atencao 55.99 MiB, cabeca 401.7 MiB
+# bytes por SM e por camada GDN (KB): dono HC 61.3 x2, misturador 436.2 (+32.0 escritos), MoE 241.0 | shared 229.0 | so router 25.0; cabeca 4968
+# conferencia: argmax 209564; 4 repeticoes (2 com atrasos aleatorios antes de cada arrive): 0 divergentes; sem sincronia diverge: sim (o teste enxerga corrida)
+variante                                              ms(best)   ms(med)     GB/s     %884
+intermediario local + dependencias reais                 4.772     4.863    588.7    66.6%
+[piso] experts estaticos (incorreto)                     4.747     4.776    591.7    66.9%
+[piso] sem sincronia (incorreto)                         4.271     4.304    657.7    74.4%
+[piso] so transporte, com sincronia                      4.325     4.362    649.5    73.5%
+[piso] so transporte, sem sincronia                      3.747     3.761    749.7    84.8%
+# linha do tempo (lancamento 4.850 ms = 65.5% de 884): us por etapa, media dos 64 SMs donos; nas esperas de grade: atraso do ultimo SM (skew) + barreira
+# --- camada GDN (ideal de DRAM 65.82 us)
+# etapa                                       media     skew barreira
+# espera E6 (z) [grade]                        4.37     2.70     1.68
+# combine + hc_down (smem) + RED li            5.61
+# espera E1 [grade]                            2.07     1.82     0.24
+# lo + hc_up (smem) + a                        4.18
+# espera E2 [grade]                            2.04     0.69     1.35
+# difusao de a + imagens x                     0.79
+# linhas q/k (+beta/alpha)                     9.00
+# linhas v/z (+staging HC)                    16.06
+# espera q/k [grupo]                           0.79
+# estado S + regra delta                       6.14
+# colunas ssm_out                              9.31
+# espera rms [par] + RED y                     1.44
+# espera E4 (y) [grade]                        1.94     1.41     0.53
+# combine + hc_down (smem) + RED li            3.94
+# espera E1' [grade]                           1.63     0.79     0.84
+# lo + hc_up (smem) + f                        4.02
+# espera E2' [grade]                           1.86     0.65     1.21
+# difusao de f + imagens x                     0.83
+# linhas do router                             1.45
+# staging HC seguinte                          0.08
+# espera E5 + top-k [grade]                    3.27     1.12     2.15
+# linhas gate/up do expert + h                16.46
+# colunas down + RED z                         6.61
+# soma/camada                                103.90  (trabalho 84.49 + esperas 19.41)
+# --- camada de atencao (ideal de DRAM 66.41 us)
+# etapa                                       media     skew barreira
+# espera E6 (z) [grade]                        4.49     2.56     1.93
+# combine + hc_down (smem) + RED li            3.78
+# espera E1 [grade]                            2.03     1.36     0.67
+# lo + hc_up (smem) + a                        4.29
+# espera E2 [grade]                            1.84     0.78     1.07
+# difusao de a + imagens x                     0.82
+# linhas q + k/v novas                        19.09
+# linhas do gate (+staging HC)                15.65
+# espera q [grupo] + kv [grade]                0.92
+# norma q + scores K                           7.07
+# espera scores [grupo] + softmax + V          8.00
+# colunas attn_out + RED y                    11.43
+# espera E4 (y) [grade]                        1.49     0.67     0.82
+# combine + hc_down (smem) + RED li            3.72
+# espera E1' [grade]                           1.36     0.99     0.36
+# lo + hc_up (smem) + f                        4.31
+# espera E2' [grade]                           1.58     0.85     0.72
+# difusao de f + imagens x                     0.92
+# linhas do router                             1.43
+# staging HC seguinte                          0.09
+# espera E5 + top-k [grade]                    2.97     0.94     2.04
+# linhas gate/up do expert + h                15.48
+# colunas down + RED z                         6.16
+# soma/camada                                118.91  (trabalho 94.23 + esperas 24.68)
+# dentro de 'lo + hc_up + a' (mistura 0): ler P do L2 + lo 1.47 us; hc_up + a + escrita + arrive 2.74 us
+# E5, us depois da difusao de f, media/max por classe (donos | shared | sobra): router pronto 1.44/2.26 | 1.18/1.45 | 0.91/0.95; staging ou linhas do shared emitidos 1.53/2.60 | 7.85/9.53 | 1.09/1.24; top-k pronto (donos) 4.73
+# cabeca: janela HC 17.92 us; linhas do output + argmax local 483.75 us (ideal de DRAM 471.92)
+
+=== [-DFID=15 -DX8=1] fidelidade completa, x em int8 nas linhas e colunas Q8_0
+# FID=15 (1 ganhos, 2 conv1d, 4 atencao real, 8 PLE) NPOS=1024 X8=1 NWP=16 LAH=0
+# S6 (STAGE=1 LA=0 HCUP16=1 LAS=1 LAU=1 TKC=0 SDL=1 TKP=3 SHW=0 KSH=0): motor de intermediario local, 64 SMs donos + 18 auxiliares; pesos sinteticos 1041.4 MiB; livre 22.79 GiB
+# Q8_0 linhas: f32 0.0324165 int8 0.0324165
+# Q8_0 linhas: f32 0.405596 int8 0.405596
+# Q8_0 linhas: f32 0.816885 int8 0.816885
+# auto-teste das pecas por colunas (Q8_0 de 32, Q4_K de 64) contra o host: erro relativo max 8.20e-06 OK
+# bytes por token: 2615.9 MiB lidos + 63.1 MiB escritos (minimo a 884 GB/s: 3.178 ms). Camada GDN 55.49 MiB, atencao 55.99 MiB, cabeca 401.7 MiB
+# bytes por SM e por camada GDN (KB): dono HC 61.3 x2, misturador 436.2 (+32.0 escritos), MoE 241.0 | shared 229.0 | so router 25.0; cabeca 4968
+# conferencia: argmax 209564; 4 repeticoes (2 com atrasos aleatorios antes de cada arrive): 0 divergentes; sem sincronia diverge: sim (o teste enxerga corrida)
+variante                                              ms(best)   ms(med)     GB/s     %884
+intermediario local + dependencias reais                 4.559     4.661    616.2    69.7%
+[piso] experts estaticos (incorreto)                     4.570     4.606    614.7    69.5%
+[piso] sem sincronia (incorreto)                         3.957     4.009    710.0    80.3%
+[piso] so transporte, com sincronia                      4.293     4.339    654.4    74.0%
+[piso] so transporte, sem sincronia                      3.739     3.763    751.4    85.0%
+# linha do tempo (lancamento 4.636 ms = 68.6% de 884): us por etapa, media dos 64 SMs donos; nas esperas de grade: atraso do ultimo SM (skew) + barreira
+# --- camada GDN (ideal de DRAM 65.82 us)
+# etapa                                       media     skew barreira
+# espera E6 (z) [grade]                        4.80     3.09     1.71
+# combine + hc_down (smem) + RED li            5.60
+# espera E1 [grade]                            2.18     1.66     0.52
+# lo + hc_up (smem) + a                        4.11
+# espera E2 [grade]                            1.87     0.42     1.45
+# difusao de a + imagens x                     1.00
+# linhas q/k (+beta/alpha)                     7.73
+# linhas v/z (+staging HC)                    15.70
+# espera q/k [grupo]                           0.85
+# estado S + regra delta                       7.16
+# colunas ssm_out                              7.51
+# espera rms [par] + RED y                     1.43
+# espera E4 (y) [grade]                        2.40     1.87     0.53
+# combine + hc_down (smem) + RED li            3.86
+# espera E1' [grade]                           1.66     0.84     0.82
+# lo + hc_up (smem) + f                        4.00
+# espera E2' [grade]                           1.85     0.55     1.30
+# difusao de f + imagens x                     1.13
+# linhas do router                             1.33
+# staging HC seguinte                          0.07
+# espera E5 + top-k [grade]                    3.42     0.98     2.44
+# linhas gate/up do expert + h                14.44
+# colunas down + RED z                         5.81
+# soma/camada                                 99.90  (trabalho 79.45 + esperas 20.45)
+# --- camada de atencao (ideal de DRAM 66.41 us)
+# etapa                                       media     skew barreira
+# espera E6 (z) [grade]                        4.85     3.14     1.70
+# combine + hc_down (smem) + RED li            3.67
+# espera E1 [grade]                            2.12     1.80     0.32
+# lo + hc_up (smem) + a                        4.36
+# espera E2 [grade]                            1.84     0.64     1.20
+# difusao de a + imagens x                     1.02
+# linhas q + k/v novas                        14.44
+# linhas do gate (+staging HC)                12.66
+# espera q [grupo] + kv [grade]                1.28
+# norma q + scores K                           6.65
+# espera scores [grupo] + softmax + V          8.04
+# colunas attn_out + RED y                    10.83
+# espera E4 (y) [grade]                        1.63     1.01     0.61
+# combine + hc_down (smem) + RED li            3.79
+# espera E1' [grade]                           1.49     0.82     0.67
+# lo + hc_up (smem) + f                        4.19
+# espera E2' [grade]                           1.65     0.88     0.78
+# difusao de f + imagens x                     1.04
+# linhas do router                             1.42
+# staging HC seguinte                          0.08
+# espera E5 + top-k [grade]                    3.10     0.68     2.42
+# linhas gate/up do expert + h                13.53
+# colunas down + RED z                         5.38
+# soma/camada                                109.06  (trabalho 83.07 + esperas 25.99)
+# dentro de 'lo + hc_up + a' (mistura 0): ler P do L2 + lo 1.57 us; hc_up + a + escrita + arrive 2.61 us
+# E5, us depois da difusao de f, media/max por classe (donos | shared | sobra): router pronto 1.35/2.11 | 0.84/1.01 | 0.77/0.90; staging ou linhas do shared emitidos 1.42/2.32 | 5.45/6.15 | 0.86/0.98; top-k pronto (donos) 4.76
+# cabeca: janela HC 17.58 us; linhas do output + argmax local 484.60 us (ideal de DRAM 471.92)

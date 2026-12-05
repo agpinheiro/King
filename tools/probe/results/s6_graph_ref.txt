@@ -1,0 +1,19 @@
+# graph no modelo real, mesma sessao: generate --bench 300 --ctx 1024 (2a execucao; a 1a aquece a PLE)
+VRAM livre 23332 MiB de 24575 MiB; precisa de 20275 MiB (pesos 18655 MiB + KV/estado + 1,5 GiB)
+carga: 17.8 s; livre depois 3074 MiB
+caminho: rapido (gemv_fast, graph sem QR_NO_GRAPH=1)  tokens 300  prompt 17
+150.2 t/s  | 6658 us/token (mediana 6557, p95 7256, min 6272)
+host por token: prep (PLE hash+gather+area) 40.3 us, lancamento 0.7 us, espera do id 6612.7 us
+caminho critico do host (id visto -> B lancado): 42.1 us/token em 299 tokens
+  GDN denso (qkv_gate, ssm_out, beta_alpha, conv)        757.73 MiB
+  experts roteados (8 de 256)                            520.00 MiB
+  output                                                 397.85 MiB
+  hyper-connections                                      310.69 MiB
+  atencao q/k/v/o                                        276.25 MiB
+  shared expert                                          127.81 MiB
+  roteador (F32)                                          80.00 MiB
+  PLE (key/value/conv/norms)                              40.72 MiB
+  pequenos (norms, ssm_a, dt)                              0.04 MiB
+  estado GDN (r+w)                                       125.62 MiB
+  KV f16 (lido)                                            3.28 MiB
+bytes por token 2640.0 MiB = 2.768 GB; GB/s efetivos 415.8 = 47.0% de 884 (meta 840)

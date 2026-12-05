@@ -44,6 +44,39 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
+name = "king-cuda"
+version = "0.1.0"
+
+[[package]]
+name = "king-gguf"
+version = "0.1.0"
+dependencies = [
+ "memmap2",
+]
+
+[[package]]
+name = "king-model"
+version = "0.1.0"
+dependencies = [
+ "king-cuda",
+ "king-gguf",
+ "king-quant",
+ "king-tok",
+]
+
+[[package]]
+name = "king-quant"
+version = "0.1.0"
+
+[[package]]
+name = "king-tok"
+version = "0.1.0"
+dependencies = [
+ "fancy-regex",
+ "serde_json",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -71,39 +104,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
-]
-
-[[package]]
-name = "qr-cuda"
-version = "0.1.0"
-
-[[package]]
-name = "qr-gguf"
-version = "0.1.0"
-dependencies = [
- "memmap2",
-]
-
-[[package]]
-name = "qr-model"
-version = "0.1.0"
-dependencies = [
- "qr-cuda",
- "qr-gguf",
- "qr-quant",
- "qr-tok",
-]
-
-[[package]]
-name = "qr-quant"
-version = "0.1.0"
-
-[[package]]
-name = "qr-tok"
-version = "0.1.0"
-dependencies = [
- "fancy-regex",
- "serde_json",
 ]
 
 [[package]]

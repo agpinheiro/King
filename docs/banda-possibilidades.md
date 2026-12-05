@@ -158,8 +158,8 @@ sempre bufferizados no chip (smem ~8 MB + registradores ~20 MB).
 4. Se C ≈ B ou o lookahead não sobrepuser de jeito nenhum: 95% fica fora. Ficar com graph,
    fusões e MTP (meta ~80%).
 
-Arquivos: `PLAN.md` (fases e números), `logs/mk/` (linhas do tempo r1–r4), `crates/qr-cuda/kernels/mk4.cu` e
-`crates/qr-model/examples/mk4_bench.rs` (r4 e esqueleto), `logs/gemv-bench-f3.txt` (GEMV isolado).
+Arquivos: `PLAN.md` (fases e números), `logs/mk/` (linhas do tempo r1–r4), `crates/king-cuda/kernels/mk4.cu` e
+`crates/king-model/examples/mk4_bench.rs` (r4 e esqueleto), `logs/gemv-bench-f3.txt` (GEMV isolado).
 
 ## 6. E dataflow execution?
 
@@ -682,7 +682,7 @@ passar nos portões. Não integrado nesta rodada.
    com atrasos aleatórios (`M_PERT`) num build de teste; top-1 em 300 tokens não pior que o do
    graph contra `QR_SLOW` (S4: 278/300, referência 272/300); PPL dentro de ±0,13 de 5,3253;
    `cargo test`.
-4. **Velocidade:** `generate --bench 300 --ctx 1024`, graph e S6 na mesma sessão. Seguir se
+4. **Velocidade:** `king --bench 300 --ctx 1024`, graph e S6 na mesma sessão. Seguir se
    ≤5,2 ms (≥60%); parar e voltar ao probe se >6,0 ms.
 5. **x em int8** como flags separados (linhas; colunas), cada um com o portão de PPL do item 3.
 6. **MTP.** Fase A: S6 só no decode não especulativo; rascunho e verificação continuam no graph

@@ -1,9 +1,9 @@
 #!/bin/bash
 # nsys do bench (graph, node trace) + quebra por kernel. uso: tools/prof.sh [tokens=30] ; pega o lock da GPU
-cd /e/DEV/QwenRunner
+cd /e/DEV/King
 NS="/c/Program Files/NVIDIA Corporation/Nsight Systems 2025.6.3/target-windows-x64/nsys.exe"
 until mkdir logs/gpu.lock 2>/dev/null; do sleep 5; done
-"$NS" profile --trace=cuda --cuda-graph-trace=node --force-overwrite true -o logs/f4a-prof ./target/release/examples/generate.exe --bench ${1:-30} --ctx 1024 > logs/f4a-prof.out 2>&1
+"$NS" profile --trace=cuda --cuda-graph-trace=node --force-overwrite true -o logs/f4a-prof ./target/release/examples/king.exe --bench ${1:-30} --ctx 1024 > logs/f4a-prof.out 2>&1
 rmdir logs/gpu.lock
 rm -f logs/f4a-prof.sqlite
 "$NS" export --type sqlite --force-overwrite true -o logs/f4a-prof.sqlite logs/f4a-prof.nsys-rep > /dev/null 2>&1

@@ -1,4 +1,4 @@
-// golden.exe - reference-data tool for QwenRunner (phase F1).
+// golden.exe - reference-data tool for King (phase F1).
 // Links against the public llama.cpp C API only. See README.md.
 #include "llama.h"
 #include "ggml.h"

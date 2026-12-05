@@ -1,6 +1,6 @@
 #!/bin/bash
 # uso: tools/prof2.sh EXE NOME -> nsys (graph, node trace) de 40 tokens; tabela por kernel em logs/prof-NOME.txt; pega o lock
-cd /e/DEV/QwenRunner
+cd /e/DEV/King
 NS="/c/Program Files/NVIDIA Corporation/Nsight Systems 2025.6.3/target-windows-x64/nsys.exe"
 until mkdir logs/gpu.lock 2>/dev/null; do sleep 5; done
 trap 'rmdir logs/gpu.lock 2>/dev/null' EXIT

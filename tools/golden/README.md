@@ -20,9 +20,9 @@ Check `nvidia-smi` for >= 1.5 GiB free after load; the model needs ~17-18 GiB + 
 
 ```
 :: (a) dump: prompt batch + decode steps 0 and 1, 64-token prompt
-golden.exe dump -f prompt64.txt -o E:\DEV\QwenRunner\golden\ref64 -n 4 --dump-steps prompt,0,1 > E:\DEV\QwenRunner\logs\golden-dump.log 2>&1
+golden.exe dump -f prompt64.txt -o E:\DEV\King\golden\ref64 -n 4 --dump-steps prompt,0,1 > E:\DEV\King\logs\golden-dump.log 2>&1
 :: (b) 1000 greedy tokens
-golden.exe greedy -f prompt.txt -o E:\DEV\QwenRunner\golden\greedy1000 -n 1000 > E:\DEV\QwenRunner\logs\golden-greedy.log 2>&1
+golden.exe greedy -f prompt.txt -o E:\DEV\King\golden\greedy1000 -n 1000 > E:\DEV\King\logs\golden-greedy.log 2>&1
 :: reproducibility gate: run (a) twice into two dirs, then
 python -I compare.py ref64\step_prompt ref64b\step_prompt --cos-min 1.0     (and fc /b for bit-exactness)
 ```

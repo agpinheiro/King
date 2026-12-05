@@ -1,6 +1,8 @@
-# QwenRunner
+# King
 
-Runner Rust + CUDA para Qwen4-35B-A3B (`qwen4exp`) numa RTX 3090, batch 1. Plano e metas em
+Runner Rust + CUDA para Qwen4-35B-A3B (`qwen4exp`) numa RTX 3090, batch 1. Binário `king`;
+motor **King Engine** = S6 (`QR_MK=2`, `kernels/s6.cu`, `forward/fast/s6.rs`). Variáveis de
+ambiente mantêm o prefixo `QR_`. Plano e metas em
 `PLAN.md`; o forward passo a passo em `docs/qwen4exp-forward.md`.
 
 Requisitos: overhead baixíssimo e **≥840 GB/s efetivos no decode** (95% do teto real de 884 GB/s

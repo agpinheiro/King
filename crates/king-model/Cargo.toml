@@ -1,0 +1,10 @@
+[package]
+name = "king-model"
+version = "0.1.0"
+edition.workspace = true
+
+[dependencies]
+king-cuda = { path = "../king-cuda" }
+king-gguf = { path = "../king-gguf" }
+king-quant = { path = "../king-quant" }
+king-tok = { path = "../king-tok" }

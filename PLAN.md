@@ -1,4 +1,4 @@
-# QwenRunner — plano
+# King — plano
 
 Runner próprio, Rust + CUDA, só para **Qwen4-35B-A3B (arch `qwen4exp`) numa RTX 3090**, batch 1.
 Não é um framework: um modelo, uma placa, um caminho de decode.
@@ -123,7 +123,7 @@ dequant ingênuo, tudo f32. Compara camada a camada com F1.
 tokens idêntico ao llama.cpp (ou a divergência explicada pelo q8_1 das ativações do llama.cpp).
 ✅ 2026-12-04, portão revisto: top-1 ≥ 99% em sequência longa não é alcançável sem aritmética
 bit-exata no roteador (256 experts, empates no 8º lugar; nossas duas variantes f32/Q8_1 divergem
-entre si tanto quanto do llama.cpp). Valeu **paridade de PPL e KLD** (`generate --ppl`, ctx 1024):
+entre si tanto quanto do llama.cpp). Valeu **paridade de PPL e KLD** (`king --ppl`, ctx 1024):
 warpeace 1,2781 vs 1,2801; texto novo (não memorizado, 10k tokens) 5,328 vs 5,294 (+0,65%,
 stderr 2,5%); KLD médio vs llama.cpp 0,009, igual ao piso do próprio llama.cpp batched vs batch-1
 (0,007); mesmo top-1 em 99,3%. Armadilha: o `llama-perplexity` lê o arquivo em modo texto (CRLF→LF).

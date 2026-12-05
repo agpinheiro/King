@@ -276,3 +276,34 @@ Pedir mais do que o joelho só cria fila, e toda leitura pequena (flags, x) espe
   da DRAM, o que sobra ~1,75 µs por nível para sincronia, x e top-k. Plausível, não provado, e é
   uma reescrita.
 - 95% com dependências: ele não promete.
+
+## 9. Motor desacoplado com FIFO em smem (f4-fifo, S4, 2026-12-05)
+
+Código em `tools/probe/s4_fifo.cu`; resultados em `tools/probe/results/s4_*.txt`.
+
+**Desenho:**
+- 4 warps carregadores no joelho, 1 mestre e 11 consumidores por SM.
+- Anel de 64 KB em smem, com consumo dinâmico.
+- x distribuído: cada SM monta uma parte e todos copiam.
+- O top-k escolhe de fato os experts e o estado alimenta a cadeia.
+- Bit a bit correto na cadeia real de 403 níveis.
+
+**Resultado: 58,5% de 884 com dependências reais (portão de 85% falhou) [medido].**
+
+| variante | % de 884 |
+|---|---|
+| graph atual (referência) | 47,4 |
+| síncrono por nível + x distribuído | 49,9 |
+| **FIFO + dependências reais** | **58,5** (59,5–61,1 numa variante anterior) |
+| sincronia + conta, sem DRAM | 80,2 (é o teto desta estrutura de sincronia) |
+| sem sincronia | 95,1 |
+
+**Limite:** a sincronia por nível é aditiva. São ~5,7 µs × 403 ≈ 2,3 ms: barreira 1, montagem do x,
+barreira 2, cópia para smem e a cauda. Cada etapa é uma ida e volta à memória global sob
+streaming, de 0,5 a 1,3 µs. O anel de 64 KB quase não dá lookahead real, porque os 11 consumidores
+seguram o anel inteiro. Teto estimado desta estrutura: 68–71%.
+
+**Para passar de ~70%** é preciso **menos pontos de sincronia**, não sincronia mais barata. Caminhos:
+- fusão split-K dos níveis encadeados (seção 4, B4);
+- remover a barreira 2 por tags;
+- lookahead além da smem.

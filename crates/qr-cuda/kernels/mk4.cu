@@ -14,7 +14,11 @@ typedef unsigned int u32;
 #define LOADAHEAD 6
 #define NREG 16
 #define TIMEOUT_CYC 700000000ll  // ~0.4 s: deadlock vira erro, nao TDR
-enum { M_NOSTREAM = 1, M_NOX = 2, M_NOLOOK = 4, M_TL = 8, M_LDG = 16, M_NOEVL = 32, M_NOBAR = 64 };
+// sonda A2 (f4-probe): NOFENCE = arrive/espera relaxed (sem release/acquire, incorreto, so o limite); CTRL = o warp 0 nao le pesos
+// (a thread que faz o arrive nao tem carga pendente); CPA = lookahead por cp.async para smem em vez de registradores;
+// LATE = o lookahead sai DEPOIS do arrive (durante a espera da barreira), nao antes.
+enum { M_NOSTREAM = 1, M_NOX = 2, M_NOLOOK = 4, M_TL = 8, M_LDG = 16, M_NOEVL = 32, M_NOBAR = 64, M_NOFENCE = 128, M_CTRL = 256, M_CPA = 512, M_LATE = 1024, M_CPA2 = 2048 };  // CPA2: lookahead cp.async de DOIS niveis (s+1 e s+2 em voo), 2 buffers por warp
+#define LACH 4  // chunks de 512 B por warp no lookahead cp.async (smem: 16 x LACH x 512 B apos o WS)
 enum { SF_TOPK = 1 };
 
 struct Seg { u64 ptr; u32 tiles, tb, pool_eb, pool_rs; int j; u32 wr; };  // 32 B; pool_eb != 0: ptr += ids[j] % pool_rs * pool_eb
@@ -29,6 +33,9 @@ struct WS { u64 base[NSEG]; u32 o0[NSEG], o1[NSEG]; int n, pad[3]; };
 
 __device__ __forceinline__ u32 ld_acq(const u32* p) { u32 v; asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory"); return v; }
 __device__ __forceinline__ void red_rel(u32* p) { asm volatile("red.release.gpu.global.add.u32 [%0], 1;" :: "l"(p) : "memory"); }
+__device__ __forceinline__ u32 ld_rlx(const u32* p) { u32 v; asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory"); return v; }
+__device__ __forceinline__ void red_rlx(u32* p) { asm volatile("red.relaxed.gpu.global.add.u32 [%0], 1;" :: "l"(p) : "memory"); }
+__device__ __forceinline__ void cp16(void* dst, const void* src) { asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"((u32)__cvta_generic_to_shared(dst)), "l"(src)); }
 __device__ __forceinline__ void pf_l2(const void* p, bool last) {
     if (last) asm volatile("prefetch.global.L2::evict_last [%0];" :: "l"(p));
     else asm volatile("prefetch.global.L2 [%0];" :: "l"(p));
@@ -86,6 +93,23 @@ __device__ __forceinline__ int fill(uint4* R, int nb, const WS* w, Cur& cu, int 
     return nb;
 }
 
+// lookahead por cp.async: pede ate LACH chunks da fatia para a smem do warp; devolve a mascara (por lane) dos chunks pedidos
+__device__ __forceinline__ u32 fill_cpa(unsigned char* la, const WS* w, Cur& cu, int lane) {
+    int m = cu.m; u32 off = cu.off, msk = 0; bool alive = true;
+#pragma unroll
+    for (int c = 0; c < LACH; c++) {
+        while (alive && m < w->n && off >= w->o1[m]) { ++m; if (m < w->n) off = w->o0[m]; }
+        if (alive && m < w->n && w->base[m]) {
+            const u32 o = off + lane * 16;
+            if (o + 16 <= w->o1[m]) { cp16(la + c * 512 + lane * 16, (const void*)(w->base[m] + o)); msk |= 1u << c; }
+            off += 512;
+        } else alive = false;
+    }
+    cu.m = m; cu.off = off;
+    asm volatile("cp.async.commit_group;");
+    return msk;
+}
+
 __device__ __forceinline__ bool err_set(const Cfg4& C) { return *(volatile int*)C.err != 0; }
 
 extern "C" __global__ void __launch_bounds__(512, 1) mk4_run(Cfg4 C) {
@@ -94,7 +118,9 @@ extern "C" __global__ void __launch_bounds__(512, 1) mk4_run(Cfg4 C) {
     WS* wsc = (WS*)(smem + RING * sizeof(Stage)) + (threadIdx.x >> 5);
     WS* wsp = wsc + 16;
     int* ids = (int*)(smem + RING * sizeof(Stage) + 32 * sizeof(WS));
-    const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31, nblk = gridDim.x, nw = nblk * 16, g = wid * gridDim.x + blockIdx.x;  // fatias vizinhas em SMs diferentes: estagios pequenos usam todas as SMs
+    const int ctrl = (C.mode & M_CTRL) ? 1 : 0;  // warp 0 so sincroniza
+    unsigned char* la = smem + RING * sizeof(Stage) + 32 * sizeof(WS) + 64 + (threadIdx.x >> 5) * (2 * LACH * 512);
+    const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31, nblk = gridDim.x, nw = nblk * (16 - ctrl), g = ctrl ? (wid ? (wid - 1) * gridDim.x + blockIdx.x : nw) : wid * gridDim.x + blockIdx.x;  // fatias vizinhas em SMs diferentes: estagios pequenos usam todas as SMs
     const int nst = C.nst, mode = C.mode;
     const u32 base_t = (C.epoch - 1) * (u32)nst * nblk;
     for (int i = tid; i < LOADAHEAD * 26; i += 512) if (i / 26 < nst) ((uint4*)ring)[i] = ((const uint4*)(C.st + i / 26))[i % 26];
@@ -105,9 +131,17 @@ extern "C" __global__ void __launch_bounds__(512, 1) mk4_run(Cfg4 C) {
     int nb = 0;
     u32 acc = 0;
     int pfq = 2;  // proximo estagio ainda sem prefetch L2
-    const bool nostream = mode & M_NOSTREAM;
+    const bool cpa2 = mode & M_CPA2, nostream = mode & M_NOSTREAM, cpa = (mode & M_CPA) || cpa2, late = mode & M_LATE, nofence = mode & M_NOFENCE;
+    u32 lmsk = 0, qmsk[2] = {0, 0};
+    Cur qcu[2];
+    qcu[0] = qcu[1] = cu;
     plan(ring[0], g, nw, wsc, ids, false); cu = cur0(wsc);
-    if (!nostream && !(mode & M_NOLOOK)) nb = (mode & M_LDG) ? fill<false>(R, 0, wsc, cu, lane) : fill<true>(R, 0, wsc, cu, lane);
+    if (cpa2 && !nostream) {  // prologo: grupos dos estagios 0 e 1
+        qcu[0] = cu; qmsk[0] = fill_cpa(la, wsc, qcu[0], lane);
+        if (nst > 1) { plan(ring[1], g, nw, wsp, ids, false); qcu[1] = cur0(wsp); qmsk[1] = fill_cpa(la + LACH * 512, wsp, qcu[1], lane); }
+        else asm volatile("cp.async.commit_group;");
+    } else
+    if (!nostream && !(mode & M_NOLOOK)) { if (cpa) lmsk = fill_cpa(la, wsc, cu, lane); else nb = (mode & M_LDG) ? fill<false>(R, 0, wsc, cu, lane) : fill<true>(R, 0, wsc, cu, lane); }
 
     for (int s = 0; s < nst; s++) {
         const Stage& D = ring[s % RING];
@@ -150,6 +184,21 @@ extern "C" __global__ void __launch_bounds__(512, 1) mk4_run(Cfg4 C) {
             if (!nostream) plan(D, g, nw, wsc, ids, true);
         }
         if (!nostream) {
+            if (cpa2) {
+                plan(ring[s % RING], g, nw, wsc, ids, false); cu = qcu[s & 1]; nb = 0;
+                asm volatile("cp.async.wait_group 1;" ::: "memory");  // restam em voo so os chunks de s+1
+                __syncwarp();
+                const unsigned char* lb = la + (s & 1) * (LACH * 512);
+#pragma unroll
+                for (int c = 0; c < LACH; c++) if (qmsk[s & 1] >> c & 1) { const uint4 v = *(const uint4*)(lb + c * 512 + lane * 16); acc ^= v.x ^ v.y ^ v.z ^ v.w; }
+                __syncwarp();
+            } else if (cpa) {  // chunks do lookahead: espera so aqui, depois da barreira
+                asm volatile("cp.async.wait_group 0;" ::: "memory");
+                __syncwarp();
+#pragma unroll
+                for (int c = 0; c < LACH; c++) if (lmsk >> c & 1) { const uint4 v = *(const uint4*)(la + c * 512 + lane * 16); acc ^= v.x ^ v.y ^ v.z ^ v.w; }
+                lmsk = 0;
+            }
             for (;;) {
                 nb = (mode & M_LDG) ? fill<false>(R, nb, wsc, cu, lane) : fill<true>(R, nb, wsc, cu, lane);
                 if (nb == 0) break;
@@ -165,11 +214,19 @@ extern "C" __global__ void __launch_bounds__(512, 1) mk4_run(Cfg4 C) {
         }
         const u32 sx = __reduce_xor_sync(0xffffffffu, acc);
         if (lane == 0) yc[g & 8191] = (float)(sx & 0xffff) * 1e-3f - 30.f;
+        auto look = [&]() {
+        if (cpa2) {
+            if (!nostream && s + 2 < nst) {  // grupo do estagio s+2 no buffer que o estagio s acabou de consumir
+                plan(ring[(s + 2) % RING], g, nw, wsp, ids, false);
+                qcu[s & 1] = cur0(wsp);
+                qmsk[s & 1] = fill_cpa(la + (s & 1) * (LACH * 512), wsp, qcu[s & 1], lane);
+            } else asm volatile("cp.async.commit_group;");
+        } else
         if (!nostream && s + 1 < nst) {
             plan(ring[(s + 1) % RING], g, nw, wsc, ids, false);
             cu = cur0(wsc);
             nb = 0;
-            if (!(mode & M_NOLOOK)) nb = (mode & M_LDG) ? fill<false>(R, 0, wsc, cu, lane) : fill<true>(R, 0, wsc, cu, lane);
+            if (!(mode & M_NOLOOK)) { if (cpa) lmsk = fill_cpa(la, wsc, cu, lane); else nb = (mode & M_LDG) ? fill<false>(R, 0, wsc, cu, lane) : fill<true>(R, 0, wsc, cu, lane); }
             // prefetch L2 de s+2.. dentro do orcamento de bytes
             if (pfq < s + 2) pfq = s + 2;
             u64 cum = 0;
@@ -184,14 +241,19 @@ extern "C" __global__ void __launch_bounds__(512, 1) mk4_run(Cfg4 C) {
                 cum += Q.bytes; pfq++;
             }
         }
+        };
+        if (!late) look();
         if (wid == 0 && lane < 26 && s + LOADAHEAD < nst) ((uint4*)&ring[(s + LOADAHEAD) % RING])[lane] = dv;
         __syncthreads();
         if (tid == 0 && !(mode & M_NOBAR)) {
             if (mode & M_TL) C.tl[((long long)blockIdx.x * nst + s) * 2] = gt();
-            red_rel(C.ctr);
+            if (nofence) red_rlx(C.ctr); else red_rel(C.ctr);
+        }
+        if (late) look();  // o lookahead sai com o arrive ja feito: a espera da barreira cobre a latencia das cargas
+        if (tid == 0 && !(mode & M_NOBAR)) {
             const u32 target = base_t + (u32)(s + 1) * nblk;
             const long long t0 = clock64();
-            while ((int)(ld_acq(C.ctr) - target) < 0) {
+            while ((int)((nofence ? ld_rlx(C.ctr) : ld_acq(C.ctr)) - target) < 0) {
                 if (err_set(C)) break;
                 if (clock64() - t0 > TIMEOUT_CYC) { atomicCAS(C.err, 0, 1000 + s); C.err[1] = blockIdx.x; break; }
             }

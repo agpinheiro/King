@@ -1,0 +1,6 @@
+<|im_start|>system
+Reasoning effort is set to off.<|im_end|>
+<|im_start|>user
+Explique em poucas frases por que a largura de banda da memoria limita a geracao de texto de um modelo de linguagem grande rodando numa unica GPU.<|im_end|>
+<|im_start|>assistant
+<think></think>

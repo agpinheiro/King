@@ -38,6 +38,10 @@ pub const M_PROF: i32 = 128;
 pub const M_NOSTREAM: i32 = 256;
 pub const M_XOLD: i32 = 512;
 pub const M_XGEN: i32 = 1024;
+pub const M_TL: i32 = 2048;
+pub const M_SELF: i32 = 4096;
+pub const M_PSLEEP: i32 = 8192;
+pub const M_XSTG: i32 = 16384;
 pub const FL_XP: i32 = 16;
 const XGS: usize = 24576;
 
@@ -60,7 +64,7 @@ const _: () = assert!(std::mem::size_of::<Task>() == 192);
 #[derive(Clone, Copy)]
 struct Cfg {
     cw: i32, pw: i32, ns: i32, mode: i32, poll: i32, l2_ahead: i32, t_lo: i32, t_hi: i32, xbytes: i32, t_only: i32,
-    epoch: u32, tasks: u64, done: u64, err: u64, best: u64, listen: u64, xg: u64,
+    epoch: u32, tasks: u64, done: u64, err: u64, best: u64, listen: u64, xg: u64, tl: u64,
 }
 
 /// Configuracao de execucao (papeis dos warps, anel, modo).
@@ -221,7 +225,7 @@ struct G { name: String, wi: usize, nmat: usize, nx: usize, y: u64, pro: i32, p:
 pub struct Mk {
     pub tasks: Vec<Task>, pub meta: Vec<Meta>, pub ws: Vec<WObj>, pub p: Params,
     pub nsm: usize, pub head_task: usize, pub act_base: u64, pub act_h: Vec<f32>,
-    pub d_act: DevBuf, d_tasks: DevBuf, d_done: DevBuf, d_err: DevBuf, d_best: DevBuf, d_listen: DevBuf, d_xg: DevBuf,
+    pub d_act: DevBuf, d_tasks: DevBuf, d_done: DevBuf, d_err: DevBuf, d_best: DevBuf, d_listen: DevBuf, d_xg: DevBuf, d_tl: DevBuf,
     _m: Module, f: Function, pub epoch: u32, pub read_bytes: u64, pub write_bytes: u64, pub w_bytes: u64,
 }
 
@@ -407,6 +411,8 @@ impl Mk {
         let d_listen = DevBuf::new(nt * 16)?;
         s.copy_htod(&d_listen, &listen)?;
         let d_xg = DevBuf::new(nt * XGS)?;
+        let d_tl = DevBuf::new(nsm * 640 * 32 * 8)?;
+        s.memset(&d_tl, 0)?;
         s.copy_htod(&d_tasks, &tasks)?;
         let d_done = DevBuf::new(tasks.len() * 128)?;
         let (d_err, d_best) = (DevBuf::new(16 + 82 * 16 * 16 * 4)?, DevBuf::new(16)?);
@@ -415,11 +421,11 @@ impl Mk {
         let f = m.function("mk_run")?;
         f.set_max_dynamic_smem(SMEM_MAX as u32)?;
         s.sync()?;
-        Ok(Mk { tasks, meta, ws, p, nsm, head_task, act_base: base, act_h: act.h, d_act, d_tasks, d_done, d_err, d_best, d_listen, d_xg, _m: m, f, epoch: 0, read_bytes, write_bytes, w_bytes })
+        Ok(Mk { tasks, meta, ws, p, nsm, head_task, act_base: base, act_h: act.h, d_act, d_tasks, d_done, d_err, d_best, d_listen, d_xg, d_tl, _m: m, f, epoch: 0, read_bytes, write_bytes, w_bytes })
     }
 
     /// VRAM alocada pelo prototipo (pesos + ativacoes/estado + tarefas).
-    pub fn vram_bytes(&self) -> usize { self.w_bytes as usize + self.d_act.bytes + self.d_tasks.bytes + self.d_done.bytes + self.d_listen.bytes + self.d_xg.bytes }
+    pub fn vram_bytes(&self) -> usize { self.w_bytes as usize + self.d_act.bytes + self.d_tasks.bytes + self.d_done.bytes + self.d_listen.bytes + self.d_xg.bytes + self.d_tl.bytes }
 
     /// Zera contadores e restaura o estado inicial (ativacoes, GDN S, conv).
     pub fn reset(&mut self, s: &Stream) -> qr_cuda::Result<()> {
@@ -431,7 +437,7 @@ impl Mk {
 
     fn cfg(&self, rc: &Rc, t_lo: i32, t_hi: i32, t_only: i32) -> Cfg {
         Cfg { cw: rc.cw, pw: rc.pw, ns: rc.ns, mode: rc.mode, poll: rc.poll, l2_ahead: rc.l2_ahead, t_lo, t_hi, xbytes: rc.xbytes, t_only,
-              epoch: self.epoch, tasks: self.d_tasks.ptr, done: self.d_done.ptr, err: self.d_err.ptr, best: self.d_best.ptr, listen: self.d_listen.ptr, xg: self.d_xg.ptr }
+              epoch: self.epoch, tasks: self.d_tasks.ptr, done: self.d_done.ptr, err: self.d_err.ptr, best: self.d_best.ptr, listen: self.d_listen.ptr, xg: self.d_xg.ptr, tl: self.d_tl.ptr }
     }
     fn launch(&self, s: &Stream, rc: &Rc, t_lo: i32, t_hi: i32, t_only: i32) -> qr_cuda::Result<()> {
         assert!(rc.ok(), "Rc invalido: {rc:?}");
@@ -470,6 +476,13 @@ impl Mk {
         let mut v = vec![0i32; self.d_err.bytes / 4];
         s.copy_dtoh(&mut v, &self.d_err)?; s.sync()?;
         Ok((0..self.tasks.len()).map(|t| [v[8000 + 8 * t], v[8001 + 8 * t], v[8002 + 8 * t], v[8003 + 8 * t], v[8004 + 8 * t], v[8005 + 8 * t], v[8006 + 8 * t], v[8007 + 8 * t]]).collect())
+    }
+    pub fn clear_tl(&self, s: &Stream) -> qr_cuda::Result<()> { s.memset(&self.d_tl, 0) }
+    /// Linha do tempo (M_TL): [sm][640][16] globaltimer ns do ultimo token.
+    pub fn timeline(&self, s: &Stream) -> qr_cuda::Result<Vec<u64>> {
+        let mut v = vec![0u64; self.d_tl.bytes / 8];
+        s.copy_dtoh(&mut v, &self.d_tl)?; s.sync()?;
+        Ok(v)
     }
     pub fn err_code(&self, s: &Stream) -> qr_cuda::Result<i32> {
         Ok(self.err_info(s)?[0])

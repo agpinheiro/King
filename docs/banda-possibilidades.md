@@ -187,3 +187,49 @@ que depende ficam prontas, sem barreira global.
 um expert, e out_proj → hc_down), comparando contra a mesma cadeia com barreira. O portão é o
 custo exposto por dependência cair de ~3,7 µs para ≲1 µs. Se cair, o dataflow por fatia vira a
 base do megakernel r5. Isso combina com o A1/A2 da seção 4 (medir C e o fence).
+
+## 7. Resultados das medições A1, A2 e A3 (2026-12-05)
+
+Dados em `tools/probe/results/`. Rótulos como acima.
+
+**A1: velocidade de cálculo C com os pesos já no chip [medido].**
+- Com x em int8+dp4a, **C ≥ 2 × 884 em todos os formatos**:
+  - IQ4_XS: 2,07×, a classe de bytes dominante e a mais apertada;
+  - Q4_K: 4,9×;
+  - Q5_K: 5,1×;
+  - Q8_0: 8,1×.
+- Com x em f32, o IQ4_XS cai para 1,30×.
+- O cálculo não fecha a porta, desde que o x seja int8 nos formatos de 4 bits.
+
+**A2: por que o lookahead não ajudava [medido no esqueleto].**
+- **Não é o fence.** Sem fence o resultado praticamente não muda.
+- **É a ordem.** Pedir os pesos do próximo nível **antes** do arrive põe o arrive e o poll numa fila
+  atrás de dezenas de cargas pendentes (head-of-line [inferido]). Pedir **depois** do arrive (LATE)
+  derruba δ de ~2,5 para **0,35–1,0 µs**.
+- No SASS, o release vira MEMBAR.ALL.GPU + ERRBAR + RED.
+- Os "3,7 µs" eram um artefato de ordenação, não um piso do hardware.
+- **Porém** a referência sem barreira do mesmo esqueleto só chega a ~52% de 884. Mesmo a melhor
+  variante fica abaixo de 60%.
+
+**A3: dataflow por fatia, sem barreira [medido].**
+- δ ≈ **5 µs por dependência, igual à barreira**. O dataflow ganha no máximo 0,5 µs.
+- A cadeia longa com cálculo real (403 níveis) dá 41–44% de 884.
+- **O piso do mesmo código sem nenhuma sincronização é só 66–72%.**
+- Limites do protótipo:
+  - x em f32, não int8;
+  - linhas divididas por contagem, não por bytes;
+  - sem split-K de verdade entre gate_up e down;
+  - níveis pequenos com ~3 linhas por SM.
+
+**Leitura.**
+- O gargalo deixou de ser a sincronização (A2 mostra como torná-la barata) e passou a ser **o
+  pipeline por nível**. Quando cada nível tem 1,6–7 MB divididos entre 1.312 warps, cada warp faz
+  2 a 4 cargas, espera a latência inteira, calcula e só então pede o nível seguinte.
+- Streaming contínuo dá 96–98%; os mesmos bytes picados em 400 níveis dão 52–72% mesmo sem
+  sincronia.
+
+**O próximo portão, se insistirmos:** um motor de streaming que mantenha **≥ 2 níveis de pesos em
+voo** de forma contínua, com a ordem LATE, x int8 e divisão por bytes. Ele precisa dar **≥ 85% na
+cadeia longa sem sincronia**. Sem esse piso nada acima dele chega a 85%. A profundidade 2 via
+cp.async no esqueleto ainda não melhorou sobre a profundidade 1, e isso é o que precisa ser
+entendido primeiro.

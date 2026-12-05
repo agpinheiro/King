@@ -44,6 +44,8 @@ impl<'a> TokenEmbd<'a> {
         if sh[0] as usize != N_EMBD { return Err(format!("token_embd shape {sh:?}")); }
         Ok(Self { data, ty, row: ty.row_bytes(N_EMBD), n_vocab: sh[1] as usize })
     }
+    /// Tabela inteira (Q5_K) e o numero de linhas: o caminho rapido a sobe para a GPU.
+    pub fn raw(&self) -> Option<(&'a [u8], usize)> { (self.ty == Q::Q5K).then_some((self.data, self.n_vocab)) }
     pub fn embed(&self, tok: u32) -> Res<Vec<f32>> {
         let t = tok as usize;
         if t >= self.n_vocab { return Err(format!("token {tok} >= vocab {}", self.n_vocab)); }

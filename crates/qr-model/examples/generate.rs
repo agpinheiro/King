@@ -139,11 +139,15 @@ fn main() -> Result<(), String> {
         for &t in &p { next = m.decode(t)?; } // aquece (o 1o token captura o graph)
         let (tm0, t0) = (m.timing.get(), Instant::now());
         let mut per = Vec::with_capacity(nb);
-        for _ in 0..nb {
+        let chain = !std::env::var("QR_NO_CHAIN").is_ok_and(|v| v == "1");
+        let mut ids = Vec::with_capacity(nb);
+        for i in 0..nb {
             let t = Instant::now();
-            next = m.decode(next)?;
+            next = m.decode_chain(next, chain && i + 1 < nb)?;
             per.push(t.elapsed().as_secs_f64() * 1e6);
+            ids.push(next);
         }
+        std::fs::write("logs/bench-ids.txt", ids.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(" ")).ok();
         let wall = t0.elapsed().as_secs_f64();
         let tm = m.timing.get();
         let us = |a: f64, b: f64| (a - b) / nb as f64 * 1e6;
@@ -151,7 +155,8 @@ fn main() -> Result<(), String> {
         let mean = wall / nb as f64 * 1e6;
         println!("caminho: {}  tokens {nb}  prompt {}", if m.is_fast() { "rapido (gemv_fast, graph sem QR_NO_GRAPH=1)" } else { "F2 (QR_SLOW=1)" }, p.len());
         println!("{:.1} t/s  | {mean:.0} us/token (mediana {:.0}, p95 {:.0}, min {:.0})", nb as f64 / wall, per[nb / 2], per[nb * 95 / 100], per[0]);
-        println!("host por token: prep (embedding+PLE+area) {:.1} us, lancamento {:.1} us, espera (sync) {:.1} us", us(tm.prep, tm0.prep), us(tm.launch, tm0.launch), us(tm.wait, tm0.wait));
+        println!("host por token: prep (PLE hash+gather+area) {:.1} us, lancamento {:.1} us, espera do id {:.1} us", us(tm.prep, tm0.prep), us(tm.launch, tm0.launch), us(tm.wait, tm0.wait));
+        if tm.crit_n > tm0.crit_n { println!("caminho critico do host (id visto -> B lancado): {:.1} us/token em {} tokens", (tm.crit - tm0.crit) / (tm.crit_n - tm0.crit_n) as f64 * 1e6, tm.crit_n - tm0.crit_n); }
         let rows = token_bytes(&g, p.len() + nb / 2)?;
         let total: u64 = rows.iter().map(|r| r.1).sum();
         for (n, b) in &rows { println!("  {n:52} {:8.2} MiB", *b as f64 / 1048576.0); }
@@ -175,7 +180,7 @@ fn main() -> Result<(), String> {
         if next == EOS { break; }
         print!("{}", dec.push(&tok, next));
         std::io::stdout().flush().ok();
-        next = m.decode(next)?;
+        next = m.decode_chain(next, gen_ < n)?;
     }
     println!("{}", dec.finish());
     eprintln!("geracao: {gen_} tokens em {:.2} s ({:.1} t/s)", t0.elapsed().as_secs_f64(), gen_ as f64 / t0.elapsed().as_secs_f64());

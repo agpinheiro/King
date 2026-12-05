@@ -59,7 +59,7 @@ struct Bufs {
 
 /// Tempo de parede do host por fase, somado sobre `tokens` chamadas do caminho rapido (segundos).
 #[derive(Clone, Copy, Default, Debug)]
-pub struct Timing { pub prep: f64, pub launch: f64, pub wait: f64, pub tokens: u64 }
+pub struct Timing { pub prep: f64, pub launch: f64, pub wait: f64, pub tokens: u64, pub crit: f64, pub crit_n: u64 }
 
 fn f32buf(n: usize) -> Res<DevBuf> { DevBuf::new(n * 4).map_err(e) }
 
@@ -86,7 +86,7 @@ pub struct Model<'g> {
     pub mode: Mode,
     pub s: Stream,
     dev: Device,
-    gemv: Gemv, hcm: HcMoe, gdn_k: GdnKernels, attn: Attn, _fm: Module, argmax: Function,
+    gemv: Gemv, hcm: HcMoe, gdn_k: GdnKernels, attn: Attn, _fm: Module, argmax: Function, argmax_mb: Function, embed: Function, wait_flag: Function,
     te: TokenEmbd<'g>, hash: PleHash, table: PleTable<'g>, ple: PleGpu, ple_il: usize,
     resident: Option<Vec<LayerW>>,
     head_hc: Hc, head_out: Option<Mat>,
@@ -126,7 +126,7 @@ impl<'g> Model<'g> {
         let s = Stream::new().map_err(e)?;
         let fm = Module::load(cubin::FORWARD).map_err(e)?;
         let mut m = Self {
-            g, mode, argmax: fm.function("argmax_f32").map_err(e)?, _fm: fm,
+            g, mode, argmax: fm.function("argmax_f32").map_err(e)?, argmax_mb: fm.function("argmax_mb").map_err(e)?, embed: fm.function("embed_q5k").map_err(e)?, wait_flag: fm.function("wait_flag").map_err(e)?, _fm: fm,
             gemv: Gemv::new().map_err(e)?, hcm: HcMoe::new().map_err(e)?, gdn_k: GdnKernels::new().map_err(e)?,
             attn: Attn::new().map_err(e)?,
             te: TokenEmbd::new(g)?, hash: PleHash::new(&hp)?, table: PleTable::new(g)?,
@@ -387,7 +387,15 @@ impl<'g> Model<'g> {
 
     /// Um passo: consome `tok` na posicao `tokens.len()` e devolve o argmax dos logits (id do proximo token).
     pub fn decode(&mut self, tok: u32) -> Res<u32> {
-        if self.fast.is_some() { return self.decode_fast(tok, None); }
+        if self.fast.is_some() { return self.decode_fast(tok, None, false); }
+        self.decode_hook(tok, &mut |_, _, _| Ok(()))
+    }
+
+    /// Como `decode`; `more` = o proximo `decode_chain` sera com o id devolvido aqui (greedy). No caminho com graph a camada
+    /// 0 do proximo token ja e lancada antes do host saber o id, e o host (PLE) trabalha enquanto ela roda.
+    /// Quem passa `more = true` tem que chamar de novo, com esse id, antes de qualquer `reset`.
+    pub fn decode_chain(&mut self, tok: u32, more: bool) -> Res<u32> {
+        if self.fast.is_some() { return self.decode_fast(tok, None, more); }
         self.decode_hook(tok, &mut |_, _, _| Ok(()))
     }
 
@@ -395,7 +403,7 @@ impl<'g> Model<'g> {
 
     /// Como `decode`, chamando `hook(il, stream, R)` depois de cada camada (R = `[4][2048]` f32 ja escrito).
     pub fn decode_hook(&mut self, tok: u32, hook: &mut dyn FnMut(usize, &Stream, &DevBuf) -> Res<()>) -> Res<u32> {
-        if self.fast.is_some() { return self.decode_fast(tok, Some(hook)); }
+        if self.fast.is_some() { return self.decode_fast(tok, Some(hook), false); }
         let pos = self.tokens.len();
         if pos >= crate::attn::MAX_CELLS { return Err(format!("posicao {pos}: o kernel de atencao da F2 so cobre {} celulas", crate::attn::MAX_CELLS)); }
         let emb = self.ple_embd(tok)?;
@@ -417,6 +425,7 @@ impl<'g> Model<'g> {
 
     /// Nova sequencia: zera estados GDN, historico do PLE e a lista de tokens (o KV e lido so ate a posicao atual).
     pub fn reset(&mut self) -> Res<()> {
+        if self.fast.as_ref().is_some_and(|f| f.pending()) { return Err("reset com a camada 0 do proximo token ja lancada (decode_chain sem seguimento)".into()); }
         for st in self.gdn.iter().flatten() { self.s.memset(&st.conv, 0).map_err(e)?; self.s.memset(&st.s, 0).map_err(e)?; }
         self.ple.reset(&self.s)?;
         self.tokens.clear();

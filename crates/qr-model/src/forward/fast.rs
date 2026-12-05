@@ -6,7 +6,7 @@ use super::*;
 use crate::gemv_fast::{self as ff, Fast};
 use qr_cuda::{Graph, PinnedBuf};
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::time::Instant;
 
 /// Matriz repacked: `rows x cols` (ou `n` experts de `rows x cols` consecutivos).
@@ -23,16 +23,37 @@ struct FLayer {
     exp_gu: FMat, exp_down: FMat,
 }
 
-// Area pinned: [r: 8192 f32][ple_embd: 2048 f32][pos: u32][id: i32]
-const OFF_EMB: usize = R_LEN * 4;
-const OFF_POS: usize = OFF_EMB + 2048 * 4;
+// Area pinned: [ple_embd: 2048 f32][token de entrada: i32][pos: u32][id escolhido: i32 (-1 = ainda nao chegou)]
+const OFF_EMB: usize = 0;
+const OFF_TIN: usize = 2048 * 4;
+const OFF_POS: usize = OFF_TIN + 4;
 const OFF_TOK: usize = OFF_POS + 4;
-const STAGE_BYTES: usize = OFF_TOK + 4;
+/// Flag que o kernel `wait_flag` do graph B espera (a GPU le pela memoria mapeada).
+const OFF_FLAG: usize = OFF_TOK + 4;
+const STAGE_BYTES: usize = OFF_FLAG + 4;
+/// Blocos do argmax multi-bloco.
+const ARGMAX_G: u32 = 96;
 const QKV_ROWS: usize = 8192 + 512 + 512;
 
 pub(super) struct FastW {
     fast: Fast, layers: Vec<FLayer>, head_hc: FHc, head_out: FMat,
-    stage: PinnedBuf, graph: RefCell<Option<Graph>>, use_graph: bool,
+    stage: PinnedBuf, use_graph: bool,
+    /// `token_embd` (Q5_K) residente: a linha do token sai de `b.tok` no dispositivo.
+    tbl: DevBuf, vocab: usize,
+    /// Parciais do argmax multi-bloco e o contador do ultimo bloco.
+    pv: DevBuf, pi: DevBuf, cnt: DevBuf,
+    /// Dois graphs por token: A = embedding + camadas antes da PLE (so depende do id no dispositivo), B = o resto.
+    graphs: RefCell<Option<(Graph, Graph)>>,
+    /// O A do proximo token ja foi lancado (o host nao sabia o id ainda); `last_id` = o id que ele usa.
+    pending: Cell<bool>, last_id: Cell<u32>, seen: Cell<Option<Instant>>,
+}
+impl FastW {
+    pub(super) fn pending(&self) -> bool { self.pending.get() }
+    /// Libera o `wait_flag` do graph B: o `ple_embd` na area ja esta escrito.
+    fn release(&self) {
+        // SAFETY: area pinned com STAGE_BYTES; OFF_FLAG alinhado a 4.
+        unsafe { self.stage.as_ptr().add(OFF_FLAG).cast::<u32>().write_volatile(1) }
+    }
 }
 
 type Hook<'a> = &'a mut dyn FnMut(usize, &Stream, &DevBuf) -> Res<()>;
@@ -102,9 +123,15 @@ impl<'g> Model<'g> {
         let head_hc = FHc { norm: self.f32t("output_hc_norm.weight", R_LEN)?, down: self.fmat(&["output_hc_down.weight"])?, up: self.fmat(&["output_hc_up.weight"])? };
         let head_out = self.fmat(&["output.weight"])?;
         if head_out.cols != N_EMBD || head_out.rows != self.b.logits.bytes / 4 { return Err(format!("output.weight {}x{}", head_out.rows, head_out.cols)); }
+        let (raw, vocab) = self.te.raw().ok_or("token_embd nao e Q5_K")?;
+        let cnt = DevBuf::new(4).map_err(e)?;
+        self.s.memset(&cnt, 0).map_err(e)?;
         Ok(FastW {
             fast: Fast::new().map_err(e)?, layers, head_hc, head_out, stage: PinnedBuf::new(STAGE_BYTES).map_err(e)?,
-            graph: RefCell::new(None), use_graph: !std::env::var("QR_NO_GRAPH").is_ok_and(|v| v == "1"),
+            use_graph: !std::env::var("QR_NO_GRAPH").is_ok_and(|v| v == "1"),
+            tbl: upload(&self.s, raw).map_err(e)?, vocab, pv: DevBuf::new(ARGMAX_G as usize * 4).map_err(e)?,
+            pi: DevBuf::new(ARGMAX_G as usize * 4).map_err(e)?, cnt,
+            graphs: RefCell::new(None), pending: Cell::new(false), last_id: Cell::new(0), seen: Cell::new(None),
         })
     }
 
@@ -159,78 +186,144 @@ impl<'g> Model<'g> {
         self.hcm.hc_post(s, &b.ffn, &b.r, &b.inj, &b.r).map_err(e)
     }
 
-    /// HC final -> output.weight -> argmax -> id na area pinned.
+    /// HC final -> output.weight -> argmax (multi-bloco; tambem soma 1 em `pos`) -> id na area pinned.
     fn fhead(&self, fw: &FastW) -> Res<()> {
         let (s, b) = (&self.s, &self.b);
         self.fhc_mix(fw, &fw.head_hc, true)?;
         self.fmm(fw, &fw.head_out, b.c.ptr, b.logits.ptr)?;
-        let (mut x, mut n, mut o) = (b.logits.ptr, (b.logits.bytes / 4) as i32, b.tok.ptr);
-        // SAFETY: argmax_f32(const float*, int, int*).
-        unsafe { s.launch(self.argmax, Launch { grid: (1, 1, 1), block: (1024, 1, 1), smem: 0 }, &mut [arg!(x), arg!(n), arg!(o)]).map_err(e)?; }
+        let (mut x, mut n, mut pv, mut pi, mut cnt, mut o, mut pp) = (b.logits.ptr, (b.logits.bytes / 4) as i32, fw.pv.ptr, fw.pi.ptr, fw.cnt.ptr, b.tok.ptr, b.pos.ptr);
+        // SAFETY: argmax_mb(const float*, int, float*, int*, unsigned*, int*, unsigned*).
+        unsafe { s.launch(self.argmax_mb, Launch { grid: (ARGMAX_G, 1, 1), block: (1024, 1, 1), smem: 0 }, &mut [arg!(x), arg!(n), arg!(pv), arg!(pi), arg!(cnt), arg!(o), arg!(pp)]).map_err(e)?; }
         // SAFETY: area pinned com STAGE_BYTES; OFF_TOK alinhado a 4.
         let id = unsafe { std::slice::from_raw_parts_mut(fw.stage.as_ptr().add(OFF_TOK).cast::<i32>(), 1) };
         s.copy_dtoh(id, &b.tok).map_err(e)
     }
 
-    /// O token inteiro: copias da area pinned, camadas (PLE antes da `ple_il`), cabeca.
-    fn fenqueue(&self, fw: &FastW, mut hook: Option<Hook>) -> Res<()> {
+    /// Parte A do token: embedding (da linha `b.tok`, no dispositivo) nas 4 streams e as camadas antes da PLE.
+    fn fenqueue_a(&self, fw: &FastW, hook: &mut Option<Hook>) -> Res<()> {
         let (s, b) = (&self.s, &self.b);
-        // SAFETY: area pinned com STAGE_BYTES; offsets alinhados a 4.
-        unsafe {
-            let p = fw.stage.as_ptr();
-            s.copy_htod(&b.r, std::slice::from_raw_parts(p.cast::<f32>(), R_LEN)).map_err(e)?;
-            s.copy_htod(&self.ple.emb, std::slice::from_raw_parts(p.add(OFF_EMB).cast::<f32>(), 2048)).map_err(e)?;
-            s.copy_htod(&b.pos, std::slice::from_raw_parts(p.add(OFF_POS).cast::<u32>(), 1)).map_err(e)?;
+        let (mut t, mut tp, mut v, mut r) = (fw.tbl.ptr, b.tok.ptr, fw.vocab as i32, b.r.ptr);
+        // SAFETY: embed_q5k(const uchar*, const int*, int, float*); grid 8 x 256 = 2048 elementos.
+        unsafe { s.launch(self.embed, Launch { grid: (8, 1, 1), block: (256, 1, 1), smem: 0 }, &mut [arg!(t), arg!(tp), arg!(v), arg!(r)]).map_err(e)?; }
+        for il in 0..self.ple_il {
+            self.flayer(fw, il)?;
+            if let Some(h) = hook.as_mut() { h(il, s, &b.r)?; }
         }
-        for il in 0..N_LAYER {
-            if il == self.ple_il { self.ple.step_dev(s, &b.r)?; }
+        Ok(())
+    }
+
+    /// Parte B: `ple_embd` (da area pinned, ja calculado pelo host), PLE, camadas restantes e cabeca.
+    fn fenqueue_b(&self, fw: &FastW, hook: &mut Option<Hook>) -> Res<()> {
+        let (s, b) = (&self.s, &self.b);
+        let mut fp = fw.stage.dev_ptr + OFF_FLAG as u64;
+        // SAFETY: wait_flag(volatile unsigned*) sobre a flag da area pinned mapeada.
+        unsafe { s.launch(self.wait_flag, Launch { grid: (1, 1, 1), block: (1, 1, 1), smem: 0 }, &mut [arg!(fp)]).map_err(e)?; }
+        // SAFETY: area pinned com STAGE_BYTES; offsets alinhados a 4.
+        unsafe { s.copy_htod(&self.ple.emb, std::slice::from_raw_parts(fw.stage.as_ptr().add(OFF_EMB).cast::<f32>(), 2048)).map_err(e)?; }
+        self.ple.step_dev(s, &b.r)?;
+        for il in self.ple_il..N_LAYER {
             self.flayer(fw, il)?;
             if let Some(h) = hook.as_mut() { h(il, s, &b.r)?; }
         }
         self.fhead(fw)
     }
 
-    /// Um passo no caminho rapido. Sem `hook` e com graph ligado: 1o token direto (carrega os modulos), depois captura
-    /// uma vez e so relanca. Com `hook`: sempre direto, chamando-o depois de cada camada.
-    pub(super) fn decode_fast(&mut self, tok: u32, hook: Option<Hook>) -> Res<u32> {
+    /// Um passo no caminho rapido. Com graph (sem `hook`, depois do 1o token, que roda direto e captura A e B): o host
+    /// escreve o `ple_embd` na area e lanca B; com `more` ainda lanca o A do proximo token (so depende do id no
+    /// dispositivo) antes de esperar o id, e o proximo `decode_fast` encontra A em andamento (`pending`).
+    pub(super) fn decode_fast(&mut self, tok: u32, mut hook: Option<Hook>, more: bool) -> Res<u32> {
         let t0 = Instant::now();
         let pos = self.tokens.len();
         let cap = crate::attn::MAX_CELLS.min(self.kv.iter().flatten().next().map_or(usize::MAX, |k| k.max_ctx));
         if pos >= cap { return Err(format!("posicao {pos}: o cache/kernel de atencao cobre {cap} celulas")); }
-        let (emb, init) = (self.ple_embd(tok)?, self.te.hc_init(tok)?);
-        self.tokens.push(tok);
         let fw = self.fast.as_ref().unwrap();
-        // SAFETY: area pinned com STAGE_BYTES; a anterior ja foi lida (sync a cada token).
+        let pend = fw.pending.get();
+        if pend && fw.last_id.get() != tok { return Err(format!("decode_chain: o token {tok} nao e o id {} que o A lancado usa", fw.last_id.get())); }
+        let emb = self.ple_embd(tok)?;
+        self.tokens.push(tok);
+        let p = fw.stage.as_ptr();
+        // SAFETY: area pinned com STAGE_BYTES; a anterior ja foi lida (o id chegou) e nenhuma copia pendente a le.
         unsafe {
-            let p = fw.stage.as_ptr();
-            std::ptr::copy_nonoverlapping(init.as_ptr(), p.cast::<f32>(), R_LEN);
             std::ptr::copy_nonoverlapping(emb.as_ptr(), p.add(OFF_EMB).cast::<f32>(), 2048);
-            p.add(OFF_POS).cast::<u32>().write(pos as u32);
+            p.add(OFF_TOK).cast::<i32>().write_volatile(-1);
+            if !pend {
+                p.add(OFF_TIN).cast::<i32>().write(tok as i32);
+                p.add(OFF_POS).cast::<u32>().write(pos as u32);
+            }
         }
         let t1 = Instant::now();
-        if hook.is_none() && fw.use_graph {
-            if fw.graph.borrow().is_none() {
-                self.fenqueue(fw, None)?;
-                self.s.sync().map_err(e)?;
-                self.s.begin_capture().map_err(e)?;
-                let r = self.fenqueue(fw, None);
-                let g = self.s.end_capture().map_err(e);
-                r?;
-                *fw.graph.borrow_mut() = Some(g?);
+        let s = &self.s;
+        let ready = fw.graphs.borrow().is_some();
+        let id;
+        if ready && hook.is_none() {
+            let gr = fw.graphs.borrow();
+            let (ga, gb) = gr.as_ref().unwrap();
+            if !pend { self.upload_in(fw)?; ga.launch(s).map_err(e)?; gb.launch(s).map_err(e)?; }
+            fw.release(); // B (ja lancado) pode seguir: o ple_embd esta na area
+            let t2 = Instant::now();
+            if let Some(sn) = fw.seen.take() { let mut tm = self.timing.get(); tm.crit += (t2 - sn).as_secs_f64(); tm.crit_n += 1; self.timing.set(tm); }
+            if more {
+                // o proximo token inteiro (A e B) vai para o stream agora; seu B fica parado no wait_flag ate o proximo decode
+                ga.launch(s).map_err(e)?; gb.launch(s).map_err(e)?;
+                fw.pending.set(true);
+                // SAFETY: OFF_TOK alinhado; o DtoH do graph B escreve ali.
+                let idp = unsafe { p.add(OFF_TOK).cast::<i32>() };
+                let w = Instant::now();
+                id = loop {
+                    let v = unsafe { idp.read_volatile() };
+                    if v != -1 { break v; }
+                    if w.elapsed().as_secs() >= 10 { return Err("timeout esperando o id do graph".into()); }
+                    std::hint::spin_loop();
+                };
+                fw.seen.set(Some(Instant::now()));
+                fw.last_id.set(id as u32);
             } else {
-                fw.graph.borrow().as_ref().unwrap().launch(&self.s).map_err(e)?;
+                fw.pending.set(false);
+                s.sync().map_err(e)?;
+                // SAFETY: idem; o DtoH terminou no sync.
+                id = unsafe { p.add(OFF_TOK).cast::<i32>().read() };
             }
-        } else {
-            self.fenqueue(fw, hook)?;
+            let t3 = Instant::now();
+            let mut tm = self.timing.get();
+            tm.prep += (t1 - t0).as_secs_f64(); tm.launch += (t2 - t1).as_secs_f64(); tm.wait += (t3 - t2).as_secs_f64(); tm.tokens += 1;
+            self.timing.set(tm);
+            return Ok(id as u32);
         }
+        // Direto (1o token, hook ou QR_NO_GRAPH): A e B em sequencia, sync, e capturar se for o caso.
+        self.upload_in(fw)?;
+        fw.release();
+        self.fenqueue_a(fw, &mut hook)?;
+        self.fenqueue_b(fw, &mut hook)?;
         let t2 = Instant::now();
-        self.s.sync().map_err(e)?;
+        s.sync().map_err(e)?;
+        if hook.is_none() && fw.use_graph {
+            s.begin_capture().map_err(e)?;
+            let ra = self.fenqueue_a(fw, &mut hook);
+            let ga = s.end_capture().map_err(e);
+            ra?;
+            s.begin_capture().map_err(e)?;
+            let rb = self.fenqueue_b(fw, &mut hook);
+            let gb = s.end_capture().map_err(e);
+            rb?;
+            *fw.graphs.borrow_mut() = Some((ga?, gb?));
+        }
         let t3 = Instant::now();
         let mut tm = self.timing.get();
         tm.prep += (t1 - t0).as_secs_f64(); tm.launch += (t2 - t1).as_secs_f64(); tm.wait += (t3 - t2).as_secs_f64(); tm.tokens += 1;
         self.timing.set(tm);
         // SAFETY: idem; o DtoH terminou no sync.
-        Ok(unsafe { fw.stage.as_ptr().add(OFF_TOK).cast::<i32>().read() } as u32)
+        Ok(unsafe { p.add(OFF_TOK).cast::<i32>().read() } as u32)
+    }
+
+    /// Token de entrada e posicao da area pinned para o dispositivo (fora do graph: so quando o host os conhece primeiro).
+    fn upload_in(&self, fw: &FastW) -> Res<()> {
+        // SAFETY: area pinned com STAGE_BYTES; offsets alinhados a 4.
+        unsafe {
+            let p = fw.stage.as_ptr();
+            self.s.copy_htod(&self.b.tok, std::slice::from_raw_parts(p.add(OFF_TIN).cast::<i32>(), 1)).map_err(e)?;
+            self.s.copy_htod(&self.b.pos, std::slice::from_raw_parts(p.add(OFF_POS).cast::<u32>(), 1)).map_err(e)?;
+        }
+        Ok(())
     }
 }
 
@@ -268,4 +361,57 @@ pub fn token_bytes(g: &Gguf, pos: usize) -> Res<Vec<(&'static str, u64)>> {
     acc[9].1 = n_gdn * 2 * ((S_LEN + CONV_STATE_LEN) as u64) * 4;
     acc[10].1 = (N_LAYER as u64 - n_gdn) * (pos as u64 + 1) * 2 * (N_KV * HEAD_DIM) as u64 * 2;
     Ok(acc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qr_cuda::{cubin, Device, Module};
+
+    fn rng(s: &mut u64) -> u64 { *s ^= *s << 13; *s ^= *s >> 7; *s ^= *s << 17; *s }
+
+    /// `embed_q5k` sai bit a bit igual ao `dequant_row` da CPU (3 tokens de uma tabela sintetica) e `argmax_mb` acha o
+    /// mesmo indice que a CPU, inclusive com empates (menor indice) e em chamadas repetidas (o contador volta a zero).
+    #[test]
+    fn embed_and_argmax_match_cpu() {
+        let _dev = Device::new().unwrap();
+        let (m, s) = (Module::load(cubin::FORWARD).unwrap(), Stream::new().unwrap());
+        let (embed, amax) = (m.function("embed_q5k").unwrap(), m.function("argmax_mb").unwrap());
+        let mut st = 0x9e3779b97f4a7c15u64;
+        let vocab = 3usize;
+        let mut tbl = vec![0u8; vocab * 8 * 176];
+        for b in tbl.chunks_exact_mut(176) {
+            for x in b.iter_mut() { *x = rng(&mut st) as u8; }
+            b[0..2].copy_from_slice(&f32_to_f16(0.01 + (rng(&mut st) % 100) as f32 * 1e-4).to_le_bytes());
+            b[2..4].copy_from_slice(&f32_to_f16(0.02 + (rng(&mut st) % 100) as f32 * 1e-4).to_le_bytes());
+        }
+        let (dt, dr, dtok) = (upload(&s, &tbl).unwrap(), DevBuf::new(R_LEN * 4).unwrap(), DevBuf::new(4).unwrap());
+        for tok in [2i32, 0, 1] {
+            s.copy_htod(&dtok, &[tok]).unwrap();
+            let (mut t, mut tp, mut v, mut r) = (dt.ptr, dtok.ptr, vocab as i32, dr.ptr);
+            unsafe { s.launch(embed, Launch { grid: (8, 1, 1), block: (256, 1, 1), smem: 0 }, &mut [arg!(t), arg!(tp), arg!(v), arg!(r)]).unwrap(); }
+            let got = crate::download(&s, &dr, R_LEN).unwrap();
+            let mut want = vec![0f32; N_EMBD];
+            qr_quant::dequant_row(qr_quant::GgmlType::Q5K, &tbl[tok as usize * 8 * 176..(tok as usize + 1) * 8 * 176], &mut want).unwrap();
+            for sidx in 0..4 { assert!(got[sidx * N_EMBD..(sidx + 1) * N_EMBD].iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()), "tok {tok} stream {sidx}"); }
+        }
+        let n = 248320usize;
+        let (dx, pv, pi, cnt, out, pos) = (DevBuf::new(n * 4).unwrap(), DevBuf::new(ARGMAX_G as usize * 4).unwrap(), DevBuf::new(ARGMAX_G as usize * 4).unwrap(), DevBuf::new(4).unwrap(), DevBuf::new(4).unwrap(), DevBuf::new(4).unwrap());
+        s.memset(&cnt, 0).unwrap();
+        s.copy_htod(&pos, &[7u32]).unwrap();
+        for round in 0..4u32 {
+            let mut x: Vec<f32> = (0..n).map(|_| (rng(&mut st) % 1000) as f32).collect(); // muitos empates
+            if round == 3 { x[n - 1] = 5000.0; }
+            s.copy_htod(&dx, &x).unwrap();
+            let (mut a, mut nn, mut b, mut c, mut d, mut o, mut p) = (dx.ptr, n as i32, pv.ptr, pi.ptr, cnt.ptr, out.ptr, pos.ptr);
+            unsafe { s.launch(amax, Launch { grid: (ARGMAX_G, 1, 1), block: (1024, 1, 1), smem: 0 }, &mut [arg!(a), arg!(nn), arg!(b), arg!(c), arg!(d), arg!(o), arg!(p)]).unwrap(); }
+            let mut id = [0i32];
+            s.copy_dtoh(&mut id, &out).unwrap();
+            let mx = x.iter().cloned().fold(f32::MIN, f32::max);
+            assert_eq!(id[0] as usize, x.iter().position(|&v| v == mx).unwrap(), "round {round}");
+        }
+        let mut p = [0u32];
+        s.copy_dtoh(&mut p, &pos).unwrap();
+        assert_eq!(p[0], 11);
+    }
 }

@@ -7,7 +7,7 @@ rows = db.execute("select start, end, shortName, gridX*gridY*gridZ, graphNodeId 
 memcpy = db.execute("select start, end from CUPTI_ACTIVITY_KIND_MEMCPY order by start").fetchall()
 ks = [(s, e, names[n], g) for s, e, n, g, _ in rows]
 # fronteira de token = kernel argmax_f32
-idx = [i for i, k in enumerate(ks) if k[2] == "argmax_f32"]
+idx = [i for i, k in enumerate(ks) if k[2] == "argmax_mb"]
 toks = [(idx[j - 1] + 1, idx[j]) for j in range(1, len(idx))]
 toks = toks[-n_avg:]
 cls = collections.defaultdict(lambda: [0.0, 0])

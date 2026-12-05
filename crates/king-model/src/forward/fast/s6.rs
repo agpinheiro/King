@@ -142,7 +142,7 @@ impl<'g> Model<'g> {
         f.set_max_dynamic_smem(SMEM as u32).map_err(e)?;
         s.sync().map_err(e)?;
         let free = self.free_vram()?;
-        let flags = ev("QR_S6_X8R") as i32 | (ev("QR_S6_X8C") as i32) << 1 | (ev("QR_S6_PERT") as i32) << 2;
+        let flags = ev("QR_S6_X8R") as i32 | (ev("QR_S6_X8C") as i32) << 1 | (ev("QR_S6_PERT") as i32) << 2 | (ev("QR_S6_GU2") as i32) << 3;
         eprintln!("S6 (QR_MK=2): copias por colunas {} MiB; VRAM livre {} MiB; flags {flags} (1 = linhas Q8_0 em int8, 2 = colunas, 4 = atrasos)",
                   cols.iter().map(|b| b.bytes).sum::<usize>() >> 20, free >> 20);
         if free < MIN_FREE { return Err(format!("S6: sobram {} MiB de VRAM (tinha {} antes das copias por colunas); o minimo e 1536", free >> 20, free0 >> 20)); }

@@ -307,3 +307,62 @@ seguram o anel inteiro. Teto estimado desta estrutura: 68–71%.
 - fusão split-K dos níveis encadeados (seção 4, B4);
 - remover a barreira 2 por tags;
 - lookahead além da smem.
+
+## 10. Menos níveis por token (f4-merge, S5, 2026-12-05)
+
+`tools/probe/s5_merge.cu` é o S4 com o mapa segmento → nível configurável (`-DFUSE=10|9|7`) e pisos
+novos. Resultados em `tools/probe/results/s5_fuse*.txt`. Tudo **medido** na 3090, x int8, melhor de
+N lançamentos, 0 divergentes contra a referência nível a nível do mesmo layout.
+
+| variante | níveis/token | ms | % de 884 |
+|---|---|---|---|
+| S4 como estava | 403 | 5,24 | 58,5 |
+| FUSE=10: S4 + leitura do top-k em 2 loads `float4` (era 8 escalares em série) | 403 | 5,07 | 60,5 |
+| FUSE=9: `exp_gate_up` usa o x do nível do router (é o forward real, §3.7) | 363 | 5,04 | 60,8 |
+| FUSE=7: **teto emulado** do split-K (ssm_out e os downs no nível do produtor, sem parciais) | 283 | 4,84 | 63,3 |
+
+O FUSE=7 não é um motor correto do modelo: ele dá aos GEMVs encadeados o x do nível anterior, que é o
+que um split-K perfeito (sem tráfego de parciais e sem desbalanceamento) entregaria. É teto, não
+resultado.
+
+Pisos (incorretos, só tempo), % de 884:
+
+| piso | FUSE=10 | FUSE=9 | FUSE=7 |
+|---|---|---|---|
+| experts estáticos (sem espera do top-k) | 62,9 | 62,5 | 66,4 |
+| sem barreira 2 | 63,8 | 64,6 | 66,2 |
+| sem barreira 2 + experts estáticos | 66,4 | 66,9 | **69,3** |
+| 1 barreira por nível, sem transporte de x | 79,5 | 79,3 | 79,5 |
+| idem + experts estáticos | 82,5 | 82,4 | 82,9 |
+| sincronia + conta, sem DRAM | 80,2 | 76,0 | 90,9 |
+| sem sincronia | 96,1 | 96,1 | 95,8 |
+
+Sincronia por camada (µs, FUSE=9 → FUSE=7; ideal de DRAM 64,7): conta 63,7 → 66,9, skew 9,2 → 10,0,
+barreira 1 5,2 → 4,2, montagem do x 10,6 → 9,8, barreira 2 11,6 → 8,4, cópia 12,1 → 9,8, cauda
+3,4 → 2,8, total 115,7 → 111,9. Por nível: barreira 1 ~0,6, montagem 1,3–1,9 (0,15 quando o x é
+grande e já veio espalhado), barreira 2 0,9–2,3, cópia 0,8–1,7, cauda 0,3–0,6.
+
+**Portão de 70%: não passou.** Melhor medido com dependências reais e aritmética fiel: 60,8%.
+
+O que limita, pelos pisos:
+
+1. **Cortar níveis rende pouco.** 403 → 283 níveis vale +2,8 pontos, e o piso de "1 barreira por
+   nível, sem x" dá 79,5% com 283 ou com 403 níveis. O custo não é o número de barreiras; é o
+   **transporte do x pela memória global** (montagem + barreira 2 + cópia ≈ 28–34 µs por camada, 3
+   idas e voltas por nível) e o fato de que o tempo do nível é DRAM restante + conta: a pré-carga
+   do anel não vira crédito.
+2. **A espera do top-k** vale 2–3 pontos (8,9 µs por camada entre liberar o x do nível do router e
+   ter os ids; os 4 carregadores param). O split-K do router dentro do hc_up2 (router é F32,
+   256 parciais por SM) removeria isso; o piso "experts estáticos" já mede o ganho máximo.
+3. **Somando tudo o que os candidatos 1–3 poderiam dar** (teto emulado de split-K + sem barreira 2
+   + sem espera do top-k) o piso é 69,3%, ainda abaixo do portão e sem o custo dos parciais.
+4. Teto de qualquer motor síncrono por nível, mesmo com x de graça: 79,5–82,9%. Os 85% pedem outra
+   estrutura (x produzido no SM que consome, ou dependência por fatia e não por nível).
+
+Tentado e sem ganho (medido): liberar o anel quando o tile está em registradores (`-DEARLY=1`,
+60,8%); profundidade dos carregadores; montar x pequeno no próprio SM (`XLOC=8`).
+
+Não feito: split-K real com parciais (o piso 3 mostra que não fecha o portão; as unidades de coluna
+são grossas, 256 elementos nos K-quants, 16–64 unidades para 82 SMs, e o hc_up 8192×256 daria
+2,7 MB de parciais); por isso também não houve comparação fp32 contra a cadeia não fundida — nenhuma
+variante correta mudou a aritmética.

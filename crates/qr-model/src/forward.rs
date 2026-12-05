@@ -87,6 +87,9 @@ pub struct Model<'g> {
     b: Bufs,
     /// Menor memoria livre da GPU vista durante o forward (amostrada com os pesos da camada vivos).
     pub min_free: Cell<usize>,
+    /// Diagnostico (so Streaming): experts escolhidos na ultima camada.
+    pub topk: std::rc::Rc<Cell<[i32; N_USED]>>,
+    pub router: std::rc::Rc<Cell<[f32; N_EXPERT]>>,
 }
 
 /// Bytes de VRAM dos pesos do tronco no modo Resident (aproximado: inclui o indexer, que nao sobe).
@@ -113,7 +116,7 @@ impl<'g> Model<'g> {
             resident: None,
             head_hc: Self::load_hc_head(g, &s)?, head_out: None,
             gdn: (0..N_LAYER).map(|_| None).collect(), kv: (0..N_LAYER).map(|_| None).collect(),
-            tokens: vec![], b: Bufs::new()?, hp, dev, s, min_free: Cell::new(usize::MAX),
+            tokens: vec![], b: Bufs::new()?, hp, dev, s, min_free: Cell::new(usize::MAX), topk: Default::default(), router: std::rc::Rc::new(Cell::new([0.0; N_EXPERT])),
         };
         for il in 0..N_LAYER {
             if m.hp.recurrent_layers[il] { m.gdn[il] = Some(GdnState::new(&m.s).map_err(e)?); }
@@ -305,6 +308,11 @@ impl<'g> Model<'g> {
                 let mut ids = [0i32; N_USED];
                 s.copy_dtoh(&mut ids, &b.ids).map_err(e)?;
                 s.sync().map_err(e)?;
+                self.topk.set(ids);
+                let mut lg = [0f32; N_EXPERT];
+                s.copy_dtoh(&mut lg, &b.logits_r).map_err(e)?;
+                s.sync().map_err(e)?;
+                self.router.set(lg);
                 s.copy_htod(&b.ids, &(0..N_USED as i32).collect::<Vec<_>>()).map_err(e)?;
                 owned = self.load_experts(il, &ids)?;
                 &owned
@@ -468,15 +476,34 @@ mod tests {
         for (si, step) in ["step_0", "step_1"].iter().enumerate() {
             eprintln!("--- {step}: token {} pos {}", gen_[si], m.tokens.len());
             let mut rows: Vec<(usize, f64, f32)> = vec![];
+            let mut flips = vec![];
+            let topk = m.topk.clone();
+            let router = m.router.clone();
+            let mut gaps = vec![];
             let t0 = Instant::now();
             let got = m.decode_hook(gen_[si], &mut |il, st, r| {
                 let mine = download(st, r, R_LEN).map_err(e)?;
                 let want = gd(step, &format!("l_last-{il}"));
                 let (mx, c) = compare(&mine, &want[want.len() - R_LEN..]);
                 rows.push((il, c, mx));
+                let (mut a, mut b) = (topk.get(), gd(step, &format!("ffn_moe_topk-{il}")).iter().map(|&v| v as i32).collect::<Vec<_>>());
+                a.sort(); b.sort();
+                if a[..] != b[..] { flips.push(il); }
+                let (mg, gg) = (router.get(), gd(step, &format!("ffn_moe_logits-{il}")));
+                let mut sorted = gg.clone();
+                sorted.sort_by(|x, y| y.total_cmp(x));
+                gaps.push((il, sorted[7] - sorted[8], mg.iter().zip(&gg).fold(0f32, |a, (x, y)| a.max((x - y).abs())), a[..] != b[..]));
                 Ok(())
             }).unwrap();
             let dt = t0.elapsed();
+            eprintln!("top-8 diferente do golden nas camadas {flips:?}");
+            eprintln!("roteador: gap golden 8o-9o logit vs max|logit meu - golden| (camadas com flip e as 6 de menor gap):");
+            let mut by_gap = gaps.clone();
+            by_gap.sort_by(|x, y| x.1.total_cmp(&y.1));
+            for (il, gap, d, fl) in gaps.iter().filter(|g| g.3).chain(by_gap.iter().filter(|g| !g.3).take(6)) {
+                eprintln!("  il {il:2} gap {gap:.2e} max|dlogit| {d:.2e} {}", if *fl { "FLIP" } else { "" });
+            }
+            eprintln!("  mediana do gap {:.2e}, mediana de max|dlogit| {:.2e}", by_gap[20].1, { let mut v: Vec<f32> = gaps.iter().map(|g| g.2).collect(); v.sort_by(|a, b| a.total_cmp(b)); v[20] });
             eprintln!(" il   cos        max-abs");
             for (il, c, mx) in &rows { eprintln!("{il:3}  {c:.7}  {mx:.3e}"); }
             let (wi, wc, _) = rows.iter().fold(rows[0], |b, r| if r.1 < b.1 { *r } else { b });
@@ -495,6 +522,101 @@ mod tests {
             assert_eq!(got, gen_[si + 1], "{step}: argmax != generated_ids");
             // 0.999 do briefing nao fecha: o erro cresce suave (sem salto) por causa da ativacao f32 vs Q8_1 do llama.cpp
             assert!(rows[39].1 >= 0.998, "{step}: cos l_last-39 {}", rows[39].1);
+        }
+    }
+
+    /// Diagnostico: do ZERO (sem injetar estado do golden), o prompt token a token contra as linhas do step_prompt.
+    /// `cargo test -p qr-model forward::tests::scratch -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn scratch_prompt_matches_golden() {
+        if golden("step_prompt", "l_last-0").is_none() || !std::path::Path::new(MODEL).exists() { eprintln!("SKIP"); return; }
+        let meta = std::fs::read_to_string(format!("{GOLDEN}/meta.json")).unwrap();
+        let prompt = ids(&meta, "prompt_ids");
+        let np = prompt.len();
+        let gg = Gguf::open(MODEL).unwrap();
+        let mut m = Model::new(&gg, Mode::Streaming, 64).unwrap();
+        let gold: Vec<Vec<f32>> = (0..N_LAYER).map(|il| gd("step_prompt", &format!("l_last-{il}"))).collect();
+        let mut cos = vec![vec![f64::NAN; N_LAYER]; np];
+        let mut mx = vec![vec![0f32; N_LAYER]; np];
+        let mut gmax = vec![0f32; N_LAYER];
+        let gtop: Vec<Vec<f32>> = (0..N_LAYER).map(|il| gd("step_prompt", &format!("ffn_moe_topk-{il}"))).collect();
+        let topk = m.topk.clone();
+        let mut flips = vec![vec![false; N_LAYER]; np];
+        for (p, &tok) in prompt.iter().enumerate() {
+            m.decode_hook(tok, &mut |il, st, r| {
+                let rows = gold[il].len() / R_LEN;
+                let mut mine = topk.get(); mine.sort();
+                let nt = gtop[il].len() / N_USED;
+                if p + nt >= np {
+                    let row = p + nt - np;
+                    let mut gt: Vec<i32> = gtop[il][row * N_USED..(row + 1) * N_USED].iter().map(|&v| v as i32).collect();
+                    gt.sort();
+                    flips[p][il] = gt != mine;
+                }
+                if p + rows >= np {
+                    let row = p + rows - np;
+                    let want = &gold[il][row * R_LEN..(row + 1) * R_LEN];
+                    let (d, c) = compare(&download(st, r, R_LEN).map_err(e)?, want);
+                    cos[p][il] = c; mx[p][il] = d;
+                    gmax[il] = gmax[il].max(want.iter().fold(0f32, |a, v| a.max(v.abs())));
+                }
+                Ok(())
+            }).unwrap();
+        }
+        eprintln!("il  worst-cos  (pos)   gold max|R|   max-abs-diff-worst");
+        for il in 0..N_LAYER {
+            let (wp, wc) = (0..np).filter(|&p| !cos[p][il].is_nan()).map(|p| (p, cos[p][il])).fold((0, 2.0), |b, x| if x.1 < b.1 { x } else { b });
+            let wd = (0..np).fold(0f32, |a, p| a.max(mx[p][il]));
+            eprintln!("{il:2}  {wc:.7} ({wp:2})  {:10.2}   {wd:.3e}", gmax[il]);
+        }
+        let nflip: usize = flips.iter().flatten().filter(|&&f| f).count();
+        eprintln!("top-8 diferente do golden em {nflip} de {} (pos, camada)", np * N_LAYER);
+        for p in 0..np {
+            let fl: Vec<usize> = (0..N_LAYER).filter(|&il| flips[p][il]).collect();
+            if !fl.is_empty() { eprintln!("  pos {p}: camadas com top-8 diferente {fl:?}"); }
+        }
+        for il in [0, 1, 2, 3, 10, 25, 39] {
+            eprint!("cos vs pos, layer {il}:");
+            for p in 0..np { if !cos[p][il].is_nan() { eprint!(" {p}:{:.5}", cos[p][il]); } }
+            eprintln!();
+        }
+        for il in 24..=26 {
+            let ty = |n: &str| gg.tensor(&format!("blk.{il}.{n}.weight")).map(|t| format!("{:?}", t.info.ty)).unwrap_or("-".into());
+            eprintln!("blk.{il}: recurrent {} qkv_gate/attn_q {} / {} ssm_out/attn_out {} / {} exps g/u/d {}/{}/{} shexp {} down_inject {} up {}",
+                m.hp.recurrent_layers[il], ty("attn_qkv_gate"), ty("attn_q"), ty("ssm_out"), ty("attn_output"),
+                ty("ffn_gate_exps"), ty("ffn_up_exps"), ty("ffn_down_exps"), ty("ffn_down_shexp"),
+                ty("hc_ffn_down_inject"), ty("hc_ffn_up"));
+        }
+    }
+
+    /// Diagnostico: quanto o forward e sensivel a uma perturbacao minuscula? Roda o prompt do zero duas vezes
+    /// (f32 e com Q8_1 emulado) e compara as duas entre si e com o golden, por camada, na ultima posicao.
+    #[test]
+    #[ignore]
+    fn perturbation_sensitivity() {
+        let meta = std::fs::read_to_string(format!("{GOLDEN}/meta.json")).unwrap();
+        let prompt = ids(&meta, "prompt_ids");
+        let np = prompt.len();
+        let gg = Gguf::open(MODEL).unwrap();
+        let run = |q8: bool| -> Vec<Vec<Vec<f32>>> {
+            // SAFETY: teste single-thread (--test-threads=1); so Gemv::new le a variavel.
+            unsafe { if q8 { std::env::set_var("QR_Q8_1", "1") } else { std::env::remove_var("QR_Q8_1") } }
+            let mut m = Model::new(&gg, Mode::Streaming, 64).unwrap();
+            let mut out = vec![vec![]; np];
+            for (p, &tok) in prompt.iter().enumerate() {
+                m.decode_hook(tok, &mut |_, st, r| { out[p].push(download(st, r, R_LEN).map_err(e)?); Ok(()) }).unwrap();
+            }
+            out
+        };
+        let (a, b) = (run(false), run(true));
+        eprintln!("il  cos(f32,q8) pos54 | cos(f32,gold) | cos(q8,gold) | pior cos(f32,q8) sobre posicoes");
+        for il in 0..N_LAYER {
+            let g = gd("step_prompt", &format!("l_last-{il}"));
+            let g = &g[g.len() - R_LEN..];
+            let worst = (0..np).map(|p| compare(&a[p][il], &b[p][il]).1).fold(2.0, f64::min);
+            eprintln!("{il:2}  {:.6}  {:.6}  {:.6}  {worst:.6}", compare(&a[np - 1][il], &b[np - 1][il]).1,
+                compare(&a[np - 1][il], g).1, compare(&b[np - 1][il], g).1);
         }
     }
 }

@@ -133,3 +133,17 @@ GEMV(q6_k, 14)
 GEMV(iq4_nl, 20)
 GEMV(iq4_xs, 23)
 GEMV(bf16, 30)
+
+// Emulacao opt-in do Q8_1 do mmvq (quantize.cu): blocos de 32, d = amax/127, q = roundf(x/d), d guardado em
+// f16. Escreve y = f16(d) * q (a conta inteira do mmvq com d_w e d8 e igual a dot(w, y) em aritmetica exata).
+// Um warp por bloco de 32; n multiplo de 32.
+extern "C" __global__ void q8_1_fake(const float* x, float* y, int n) {
+    int b = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (b * 32 >= n) return;
+    float xi = x[b * 32 + lane];
+    float amax = fabsf(xi);
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    float d = amax / 127.0f;
+    float q = amax == 0.0f ? 0.0f : roundf(xi / d);
+    y[b * 32 + lane] = __half2float(__float2half(d)) * q;
+}

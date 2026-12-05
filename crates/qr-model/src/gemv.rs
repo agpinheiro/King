@@ -27,11 +27,15 @@ fn bad(msg: String) -> qr_cuda::Error {
 
 pub struct Gemv {
     m: Module,
+    /// Opt-in (`QR_Q8_1=1`): quantiza x como o mmvq do llama.cpp (Q8_1) nos pesos quantizados. Scratch para o x quantizado.
+    q8: Option<(Function, DevBuf)>,
 }
 
 impl Gemv {
     pub fn new() -> qr_cuda::Result<Self> {
-        Ok(Self { m: Module::load(cubin::GEMV)? })
+        let m = Module::load(cubin::GEMV)?;
+        let q8 = if std::env::var("QR_Q8_1").is_ok_and(|v| v == "1") { Some((m.function("q8_1_fake")?, DevBuf::new(16384 * 4)?)) } else { None };
+        Ok(Self { m, q8 })
     }
 
     fn func(&self, ty: GgmlType) -> qr_cuda::Result<Function> {
@@ -71,7 +75,18 @@ impl Gemv {
         if w.bytes < n_expert * rows * row_bytes {
             return Err(bad(format!("gemv {ty:?}: peso tem {} bytes, precisa de {}", w.bytes, n_expert * rows * row_bytes)));
         }
-        let (mut wp, mut ids, mut x, mut y) = (w.ptr, ids, x, y);
+        let mut x = x;
+        if let Some((f, scratch)) = &self.q8 {
+            if !matches!(ty, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16) {
+                let n = if x_stride != 0 { k * cols } else { cols };
+                if n > 16384 { return Err(bad(format!("q8_1: {n} elementos > scratch"))); }
+                let (mut src, mut dst, mut nn) = (x, scratch.ptr, n as i32);
+                // SAFETY: q8_1_fake(const float*, float*, int)
+                unsafe { s.launch(*f, Launch { grid: ((n / 32).div_ceil(8) as u32, 1, 1), block: (256, 1, 1), smem: 0 }, &mut [arg!(src), arg!(dst), arg!(nn)])?; }
+                x = scratch.ptr;
+            }
+        }
+        let (mut wp, mut ids, mut y) = (w.ptr, ids, y);
         let (mut xs, mut rows_, mut cols_, mut rb) = (x_stride, rows as i32, cols as i32, row_bytes as i64);
         let cfg = Launch { grid: (rows.div_ceil(4) as u32, k as u32, 1), block: (128, 1, 1), smem: 0 };
         // SAFETY: assinatura de gemv_* em gemv.cu: (w, ids, x, x_stride, y, rows, cols, row_bytes).

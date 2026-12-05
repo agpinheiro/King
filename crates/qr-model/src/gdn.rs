@@ -1,6 +1,6 @@
 //! Camada Gated DeltaNet, decode de 1 token, sem as matmuls: do qkvz/beta_alpha (saidas das projecoes)
 //! ate a entrada de `ssm_out`. Formulas em docs/qwen4exp-forward.md 3.3.
-use crate::{download, upload};
+use crate::upload;
 use qr_cuda::{DevBuf, Function, Launch, Module, Stream, arg, cubin};
 use qr_gguf::{GgmlType, Gguf};
 
@@ -83,7 +83,7 @@ pub fn gdn_decode(k: &GdnKernels, st: &Stream, w: &GdnWeights, state: &GdnState,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{GOLDEN, MODEL, compare, golden};
+    use crate::{GOLDEN, MODEL, compare, download, golden};
     use qr_cuda::Device;
 
     fn g(step: &str, name: &str, il: usize) -> Vec<f32> { golden(step, &format!("{name}-{il}")).unwrap().data }

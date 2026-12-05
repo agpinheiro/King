@@ -140,9 +140,10 @@ impl<'g> Model<'g> {
             gdn: (0..N_LAYER).map(|_| None).collect(), kv: (0..=N_LAYER).map(|_| None).collect(),
             tokens: vec![], b: Bufs::new()?, hn: f32buf(R_LEN)?, max_ctx, hp, dev, s, min_free: Cell::new(usize::MAX), fast: None, timing: Default::default(), topk: Default::default(), router: std::rc::Rc::new(Cell::new([0.0; N_EXPERT])),
         };
+        let kt = KvType::from_env()?;
         for il in 0..N_LAYER {
             if m.hp.recurrent_layers[il] { m.gdn[il] = Some(GdnState::new(&m.s).map_err(e)?); }
-            else { m.kv[il] = Some(KvCache::new(max_ctx, KvType::F16).map_err(e)?); }
+            else { m.kv[il] = Some(KvCache::new(max_ctx, kt).map_err(e)?); }
         }
         if mode == Mode::Resident && fast {
             m.fast = Some(m.load_fast()?);
@@ -248,6 +249,7 @@ impl<'g> Model<'g> {
     /// K e V (f32, `[n][2][256]`) das celulas `0..n` da camada de atencao `il`; vira f16 no cache.
     pub fn set_kv(&self, il: usize, k: &[f32], v: &[f32], n: usize) -> Res<()> {
         let kv = self.kv[il].as_ref().ok_or("camada nao e de atencao")?;
+        if kv.ty != KvType::F16 { return Err("set_kv: so KV f16".into()); }
         assert!(n <= kv.max_ctx && k.len() == n * N_KV * HEAD_DIM && v.len() == k.len());
         for (src, dst) in [(k, &kv.k), (v, &kv.v)] {
             let mut h = vec![0u16; N_KV * kv.max_ctx * HEAD_DIM];

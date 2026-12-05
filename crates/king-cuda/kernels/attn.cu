@@ -1,6 +1,8 @@
 // Full-attention layer, decode de 1 token (qwen4exp): 16 heads q, 2 heads kv, head dim 256.
-// F2 = correto antes de rapido. KV cache f16, layout [kv_head][cell][256].
+// F2 = correto antes de rapido. KV cache f16, layout [kv_head][cell][256], ou q4_0 (kvq4.cuh) com kvm != 0:
+// kvm = 1 q4_0, 3 q4_0 com rotacao de Hadamard (q e K por 256, V por blocos de 64, saida desfeita com a de 64).
 #include <cuda_fp16.h>
+#include "kvq4.cuh"
 
 #define HD 256
 #define NH 16
@@ -24,13 +26,18 @@ __device__ float block_sum(float v, float* sm) {
 __device__ void attn_prep_b(const float* qfull, const float* kraw, const float* vraw,
                                      const float* qw, const float* kw, unsigned pos, float base, float eps,
                                      __half* kc, __half* vc, unsigned max_ctx,
-                                     float* q_normed, float* q_rope, float* k_normed, const unsigned* posp) {
-    __shared__ float sm[8], y[HD];
+                                     float* q_normed, float* q_rope, float* k_normed, const unsigned* posp, int kvm) {
+    __shared__ float sm[8], y[HD], z[HD];
     if (posp) pos = *posp;                     // posicao vinda de um escalar de dispositivo (CUDA graph)
-    int b = blockIdx.x, t = threadIdx.x;
+    int b = blockIdx.x, t = threadIdx.x, lane = t & 31, warp = t >> 5;
     if (b >= NH + NKV) {                       // V: so grava no cache
         int h = b - NH - NKV;
-        vc[((size_t)h * max_ctx + pos) * HD + t] = __float2half(vraw[h * HD + t]);
+        if (!kvm) { vc[((size_t)h * max_ctx + pos) * HD + t] = __float2half(vraw[h * HD + t]); return; }
+        if (warp < 4) {                        // q4_0: um warp por bloco de rotacao de 64 (2 blocos q4_0)
+            float v[2] = {vraw[h * HD + warp * 64 + 2 * lane], vraw[h * HD + warp * 64 + 2 * lane + 1]};
+            if (kvm & 2) fwht_warp<2>(v, lane);
+            q4_warp<2>(v, lane, kv_nib(vc, max_ctx, h, pos) + 32 * warp, kv_sc(vc, max_ctx, h, pos) + 2 * warp);
+        }
         return;
     }
     bool isq = b < NH;
@@ -55,17 +62,29 @@ __device__ void attn_prep_b(const float* qfull, const float* kraw, const float* 
         sincosf(th, &s, &c);
         o = y[p] * s + y[t] * c;
     }
-    if (isq) q_rope[b * HD + t] = o;
-    else kc[((size_t)(b - NH) * max_ctx + pos) * HD + t] = __float2half(o);
+    if (!kvm) {
+        if (isq) q_rope[b * HD + t] = o;
+        else kc[((size_t)(b - NH) * max_ctx + pos) * HD + t] = __float2half(o);
+        return;
+    }
+    z[t] = o;                                  // q4_0: q e K rodados por Hadamard 256 (warp 0), K quantizado no cache
+    __syncthreads();
+    if (warp == 0) {
+        float r[8];
+        for (int i = 0; i < 8; i++) r[i] = z[lane * 8 + i];
+        if (kvm & 2) fwht_warp<8>(r, lane);
+        if (isq) for (int i = 0; i < 8; i++) q_rope[b * HD + lane * 8 + i] = r[i];
+        else q4_warp<8>(r, lane, kv_nib(kc, max_ctx, b - NH, pos), kv_sc(kc, max_ctx, b - NH, pos));
+    }
 }
 
 // Atencao causal densa de 1 token sobre n celulas. Um bloco por cabeca q, 256 threads.
 // smem dinamico: n floats (scores). pregate/gated: [16][256].
 __device__ void attn_decode_b(const float* q, const float* qfull, const __half* kc, const __half* vc,
                                        unsigned max_ctx, unsigned n, float scale,
-                                       float* pregate, float* gated, int emu, const unsigned* posp) {
+                                       float* pregate, float* gated, int emu, const unsigned* posp, int kvm) {
     extern __shared__ float sc[];
-    if (posp) n = *posp + 1;                   // idem; smem dinamica tem que cobrir o maximo (12288 celulas)
+    if (posp) n = *posp + 1;                   // idem; smem dinamica tem que cobrir o maximo (attn::MAX_CELLS)
     __shared__ float sm[8], qs[HD];
     int h = blockIdx.x, t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const __half* K = kc + (size_t)(h / (NH / NKV)) * max_ctx * HD;
@@ -74,11 +93,24 @@ __device__ void attn_decode_b(const float* q, const float* qfull, const __half* 
     // soma das linhas em f32 sobre o P sem arredondar.
     qs[t] = emu ? __half2float(__float2half(q[h * HD + t])) : q[h * HD + t];
     __syncthreads();
-    for (unsigned j = warp; j < n; j += 8) {   // um warp por chave
+    const int kvh = h / (NH / NKV);
+    if (!kvm) for (unsigned j = warp; j < n; j += 8) {   // um warp por chave
         float a = 0.f;
         for (int d = lane; d < HD; d += 32) a += qs[d] * __half2float(K[(size_t)j * HD + d]);
         for (int o = 16; o; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
         if (lane == 0) sc[j] = a * scale;
+    } else {                                   // q4_0: a lane le os bytes [4 lane, 4 lane + 4) = elementos qo + i e qo + 16 + i
+        const int qo = 32 * (lane >> 2) + 4 * (lane & 3);
+        float q8[8];
+        for (int i = 0; i < 4; i++) { q8[i] = qs[qo + i]; q8[4 + i] = qs[qo + 16 + i]; }
+        for (unsigned j = warp; j < n; j += 8) {
+            const unsigned w = ((const unsigned*)kv_nib((void*)kc, max_ctx, kvh, j))[lane];
+            float a = 0.f;
+            for (int i = 0; i < 4; i++) a += q4n(w, 8 * i) * q8[i] + q4n(w, 8 * i + 4) * q8[4 + i];
+            a *= __half2float(kv_sc((void*)kc, max_ctx, kvh, j)[lane >> 2]);
+            for (int o = 16; o; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
+            if (lane == 0) sc[j] = a * scale;
+        }
     }
     __syncthreads();
     float m = -INFINITY;
@@ -95,8 +127,19 @@ __device__ void attn_decode_b(const float* q, const float* qfull, const __half* 
     s = block_sum(s, sm);
     __syncthreads();
     float acc = 0.f;
-    for (unsigned j = 0; j < n; j++) acc += (emu ? __half2float(__float2half(sc[j])) : sc[j]) * __half2float(V[(size_t)j * HD + t]);
+    if (!kvm) for (unsigned j = 0; j < n; j++) acc += (emu ? __half2float(__float2half(sc[j])) : sc[j]) * __half2float(V[(size_t)j * HD + t]);
+    else for (unsigned j = 0; j < n; j++)
+        acc += (emu ? __half2float(__float2half(sc[j])) : sc[j]) * __half2float(kv_sc((void*)vc, max_ctx, kvh, j)[t >> 5])
+               * q4n(kv_nib((void*)vc, max_ctx, kvh, j)[16 * (t >> 5) + (t & 15)], t & 16 ? 4 : 0);
     acc /= s;
+    if (kvm & 2) {                             // desfaz a rotacao de V (blocos de 64) antes do gate
+        __syncthreads();
+        qs[t] = acc;
+        __syncthreads();
+        if (warp < 4) { float v[2] = {qs[warp * 64 + 2 * lane], qs[warp * 64 + 2 * lane + 1]}; fwht_warp<2>(v, lane); qs[warp * 64 + 2 * lane] = v[0]; qs[warp * 64 + 2 * lane + 1] = v[1]; }
+        __syncthreads();
+        acc = qs[t];
+    }
     float g = qfull[h * 2 * HD + HD + t];
     pregate[h * HD + t] = acc;
     gated[h * HD + t] = acc / (1.f + __expf(-g));
@@ -105,19 +148,19 @@ __device__ void attn_decode_b(const float* q, const float* qfull, const __half* 
 extern "C" __global__ void attn_prep(const float* qfull, const float* kraw, const float* vraw,
                                      const float* qw, const float* kw, unsigned pos, float base, float eps,
                                      __half* kc, __half* vc, unsigned max_ctx,
-                                     float* q_normed, float* q_rope, float* k_normed, const unsigned* posp) {
-    attn_prep_b(qfull, kraw, vraw, qw, kw, pos, base, eps, kc, vc, max_ctx, q_normed, q_rope, k_normed, posp); }
+                                     float* q_normed, float* q_rope, float* k_normed, const unsigned* posp, int kvm) {
+    attn_prep_b(qfull, kraw, vraw, qw, kw, pos, base, eps, kc, vc, max_ctx, q_normed, q_rope, k_normed, posp, kvm); }
 extern "C" __global__ void attn_decode(const float* q, const float* qfull, const __half* kc, const __half* vc,
                                        unsigned max_ctx, unsigned n, float scale,
-                                       float* pregate, float* gated, int emu, const unsigned* posp) {
-    attn_decode_b(q, qfull, kc, vc, max_ctx, n, scale, pregate, gated, emu, posp); }
+                                       float* pregate, float* gated, int emu, const unsigned* posp, int kvm) {
+    attn_decode_b(q, qfull, kc, vc, max_ctx, n, scale, pregate, gated, emu, posp, kvm); }
 // Token t = gridDim.y: qkv com stride 9216 (q 8192 | k 512 | v 512), posicao em posp[t], saidas por token.
 extern "C" __global__ void attn_prep_t(const float* qkv, const float* qw, const float* kw, float base, float eps,
                                        __half* kc, __half* vc, unsigned max_ctx,
-                                       float* q_normed, float* q_rope, float* k_normed, const unsigned* posp) {
+                                       float* q_normed, float* q_rope, float* k_normed, const unsigned* posp, int kvm) {
     const size_t b = blockIdx.y; const float* x = qkv + b * 9216;
-    attn_prep_b(x, x + 8192, x + 8704, qw, kw, 0, base, eps, kc, vc, max_ctx, q_normed + b * 4096, q_rope + b * 4096, k_normed + b * 512, posp + b); }
+    attn_prep_b(x, x + 8192, x + 8704, qw, kw, 0, base, eps, kc, vc, max_ctx, q_normed + b * 4096, q_rope + b * 4096, k_normed + b * 512, posp + b, kvm); }
 extern "C" __global__ void attn_decode_t(const float* q, const float* qkv, const __half* kc, const __half* vc,
-                                         unsigned max_ctx, float scale, float* pregate, float* gated, int emu, const unsigned* posp) {
+                                         unsigned max_ctx, float scale, float* pregate, float* gated, int emu, const unsigned* posp, int kvm) {
     const size_t b = blockIdx.y;
-    attn_decode_b(q + b * 4096, qkv + b * 9216, kc, vc, max_ctx, 0, scale, pregate + b * 4096, gated + b * 4096, emu, posp + b); }
+    attn_decode_b(q + b * 4096, qkv + b * 9216, kc, vc, max_ctx, 0, scale, pregate + b * 4096, gated + b * 4096, emu, posp + b, kvm); }

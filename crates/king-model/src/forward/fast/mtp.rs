@@ -28,7 +28,7 @@ impl<'g> Model<'g> {
         let enorm: Vec<f32> = t.data.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
         if enorm.len() != N_EMBD { return Err("enorm: tamanho".into()); }
         let mtp = Mtp { eh, hnorm: self.f32t(&nx("hnorm"), R_LEN)?, enorm, head, cat: f32buf(4 * 2 * N_EMBD)?, h: f32buf(R_LEN)?, hin: f32buf(R_LEN)?, tok: f32buf(1)? };
-        self.kv[N_LAYER] = Some(KvCache::new(self.max_ctx, KvType::F16).map_err(e)?);
+        self.kv[N_LAYER] = Some(KvCache::new(self.max_ctx, KvType::from_env()?).map_err(e)?);
         let fw = self.fast.as_mut().unwrap();
         fw.layers.push(layer);
         fw.mtp = Some(mtp);

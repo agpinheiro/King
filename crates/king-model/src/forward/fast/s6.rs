@@ -115,7 +115,7 @@ impl<'g> Model<'g> {
                     if il % 4 != 3 { return Err(format!("S6: camada {il} e atencao, esperada GDN")); }
                     chk(qkv, GgmlType::Q8_0, QKV_ROWS * 2176, "attn q;k;v")?;
                     let kv = self.kv[il].as_ref().ok_or(format!("camada {il}: sem KV"))?;
-                    if kv.k.bytes != N_KV * kv.max_ctx * HEAD_DIM * 2 { return Err("S6: o KV tem que ser f16".into()); }
+                    if kv.k.bytes != N_KV * kv.max_ctx * kv.ty.cell_bytes() { return Err("S6: KV com tamanho inesperado".into()); }
                     p.mw = qkv.buf.ptr; p.st = kv.k.ptr; p.cst = kv.v.ptr; p.cw = qn.ptr; p.dt = kn.ptr;
                     self.s6_ocols(&format!("blk.{il}.attn_output.weight"), |eb| eb * 2)?
                 }
@@ -138,13 +138,16 @@ impl<'g> Model<'g> {
         let tl = if ev("QR_S6_PROF") { Some(DevBuf::new(NSM * (NLAY + 1) * NST * 4).map_err(e)?) } else { None };
         for b in [&acc, &scr, &dbg, &ctr0, &err] { s.memset(b, 0).map_err(e)?; }
         let m = Module::load(king_cuda::cubin::S6).map_err(e)?;
-        let (f, fl) = (m.function("s6_run").map_err(e)?, m.function("s6_run_long").map_err(e)?);
+        let kv0 = self.kv.iter().flatten().next().ok_or("S6: sem KV")?;
+        let q4 = kv0.ty == KvType::Q4_0;   // s6_run*_q4: KV q4_0 (kvq4.cuh); F_ROT = 8 liga a rotacao de Hadamard
+        let (f, fl) = if q4 { (m.function("s6_run_q4").map_err(e)?, m.function("s6_run_long_q4").map_err(e)?) }
+                      else { (m.function("s6_run").map_err(e)?, m.function("s6_run_long").map_err(e)?) };
         for g in [&f, &fl] { g.set_max_dynamic_smem(SMEM as u32).map_err(e)?; }
         s.sync().map_err(e)?;
         let free = self.free_vram()?;
-        let flags = ev("QR_S6_X8R") as i32 | (ev("QR_S6_X8C") as i32) << 1 | (ev("QR_S6_PERT") as i32) << 2;
-        eprintln!("S6 (QR_MK=2): copias por colunas {} MiB; VRAM livre {} MiB; flags {flags} (1 = linhas Q8_0 em int8, 2 = colunas, 4 = atrasos)",
-                  cols.iter().map(|b| b.bytes).sum::<usize>() >> 20, free >> 20);
+        let flags = ev("QR_S6_X8R") as i32 | (ev("QR_S6_X8C") as i32) << 1 | (ev("QR_S6_PERT") as i32) << 2 | ((q4 && kv0.rot) as i32) << 3;
+        eprintln!("S6 (QR_MK=2): copias por colunas {} MiB; VRAM livre {} MiB; KV {:?}; flags {flags} (1 = linhas Q8_0 em int8, 2 = colunas, 4 = atrasos, 8 = rotacao)",
+                  cols.iter().map(|b| b.bytes).sum::<usize>() >> 20, free >> 20, kv0.ty);
         if free < MIN_FREE { return Err(format!("S6: sobram {} MiB de VRAM (tinha {} antes das copias por colunas); o minimo e 1536", free >> 20, free0 >> 20)); }
         Ok(S6 { _m: m, f, fl, lp: d_lp, acc, ctr0, err, scr, dbg, tl, _cols: cols, epoch: Cell::new(0), flags, eps,
                 max_ctx: self.kv.iter().flatten().next().map_or(0, |k| k.max_ctx) as u32, nht: (fw.head_out.rows / 4) as u32,

@@ -123,6 +123,12 @@ tokens idêntico ao llama.cpp (ou a divergência explicada pelo q8_1 das ativaç
 **F3 — GEMV no teto.** Um kernel por formato (IQ4_XS, Q4_K, Q5_K, Q6_K, Q8_0, BF16, F32) e por
 forma real do modelo, sobre o layout re-arrumado.
 *Portão:* cada um ≥ 860 GB/s isolado (97% do teto), saída idêntica à de F2.
+🟡 2026-12-04 (`gemv_fast`, `examples/gemv_bench.rs`, bench sem reuso de L2, GPU quieta): um launch
+com todas as cópias chega a **79–96%** de 884 — router 847, Q4_K down 822, attn_q 831, ssm_out 825,
+output 812, hc_up 815, Q5_K qkv 798, IQ4_XS experts 787, hc_down 699. Nenhuma forma passa de 860 num
+launch: o resto é rampa/cauda por launch (2–17 MiB por matriz), que só o megakernel amortiza. Ativação
+x: f32 para Q8_0/Q6_K, int8+dp4a para o resto (medido por tipo). Pendentes: J e (W,P) por forma,
+hc_down em f32 (precisa de smem dinâmica > 48 KiB pela FFI).
 
 **F4 — Megakernel.** Agenda estática, produtoras/consumidoras, flags de dependência, experts com
 prefetch pós-top-k, sampling na GPU.

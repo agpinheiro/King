@@ -5,9 +5,10 @@
 //! attn_output, down do shared expert) ganham uma copia empacotada por colunas, feita aqui a partir do GGUF (~560 MiB).
 //! Estado GDN, KV, historico da PLE e `tokens` sao os do modelo: os caminhos podem ser trocados entre tokens.
 //! A atencao e densa (como no caminho com graph; o indexer QSA nao esta implementado em nenhum dos dois) e vai ate o
-//! `--ctx` do modelo; acima de `S6_MAX_POS` o softmax e o P*V vao por `attn_long` (s6.cu). MTP/spec continuam no graph.
+//! `--ctx` do modelo; acima de `S6_MAX_POS` vai por flash-decoding por cabeca kv (s6.cu: `attn_gqa_part`). MTP/spec continuam no graph.
 //! Env: QR_S6_X8R=1 / QR_S6_X8C=1 (x em int8 nas linhas / colunas Q8_0), QR_S6_PERT=1 (atrasos aleatorios antes de cada
-//! arrive: teste de determinismo), QR_S6_PROF=1 (tempo por fase, impresso no fim).
+//! arrive: teste de determinismo), QR_S6_PROF=1 (tempo por fase, impresso no fim;
+//! QR_S6_PROF_FROM=N: so as posicoes >= N).
 use super::*;
 use king_cuda::Module;
 
@@ -19,7 +20,7 @@ const HCD: usize = 33 * TC8;
 const LW: usize = 21728;
 const NST: usize = 24;
 const SMEM: usize = 95232;
-/// Posicoes do softmax em registradores (s6.cu: MAXP); acima disso o kernel usa `attn_long`.
+/// Posicoes do softmax em registradores (s6.cu: MAXP); acima disso o kernel usa `attn_gqa_part` / `attn_gqa_comb`.
 pub(in crate::forward) const S6_MAX_POS: usize = 2048;
 const MIN_FREE: usize = 1536 << 20;
 
@@ -33,7 +34,7 @@ struct Cfg { lp: u64, acc: u64, ctr0: u64, err: u64, r: u64, logits: u64, scr: u
              emb: u64, pk: u64, pv: u64, pnk: u64, pnq: u64, pnc: u64, pcw: u64, phist: u64,
              pos: u32, max_ctx: u32, epoch: u32, nht: u32, flags: i32, ple_il: i32, eps: f32, peps: f32 }
 
-pub(super) struct S6 { _m: Module, f: Function, lp: DevBuf, acc: DevBuf, ctr0: DevBuf, err: DevBuf, scr: DevBuf, dbg: DevBuf, tl: Option<DevBuf>, _cols: Vec<DevBuf>,
+pub(super) struct S6 { _m: Module, f: Function, fl: Function, lp: DevBuf, acc: DevBuf, ctr0: DevBuf, err: DevBuf, scr: DevBuf, dbg: DevBuf, tl: Option<DevBuf>, _cols: Vec<DevBuf>,
                       epoch: Cell<u32>, flags: i32, eps: f32, max_ctx: u32, nht: u32,
                       /// QR_S6_PROF=1: soma dos trechos (ns, media dos 64 SMs trabalhadores) por (tipo de camada, carimbo) e tokens
                       prof: RefCell<(Vec<f64>, u64)> }
@@ -132,20 +133,20 @@ impl<'g> Model<'g> {
         }
         let s = &self.s;
         let d_lp = upload(s, &lp).map_err(e)?;
-        let (acc, scr, dbg) = (DevBuf::new((NLAY + 1) * LW * 4).map_err(e)?, f32buf(1024 + 16 * S6_MAX_POS.max(self.max_ctx))?, f32buf(NLAY * R_LEN)?);
+        let (acc, scr, dbg) = (DevBuf::new((NLAY + 1) * LW * 4).map_err(e)?, f32buf(1024 + 16 * S6_MAX_POS + 2 * 32 * 8 * 260)?, f32buf(NLAY * R_LEN)?);
         let (ctr0, err) = (DevBuf::new(64).map_err(e)?, DevBuf::new(16).map_err(e)?);
         let tl = if ev("QR_S6_PROF") { Some(DevBuf::new(NSM * (NLAY + 1) * NST * 4).map_err(e)?) } else { None };
         for b in [&acc, &scr, &dbg, &ctr0, &err] { s.memset(b, 0).map_err(e)?; }
         let m = Module::load(king_cuda::cubin::S6).map_err(e)?;
-        let f = m.function("s6_run").map_err(e)?;
-        f.set_max_dynamic_smem(SMEM as u32).map_err(e)?;
+        let (f, fl) = (m.function("s6_run").map_err(e)?, m.function("s6_run_long").map_err(e)?);
+        for g in [&f, &fl] { g.set_max_dynamic_smem(SMEM as u32).map_err(e)?; }
         s.sync().map_err(e)?;
         let free = self.free_vram()?;
         let flags = ev("QR_S6_X8R") as i32 | (ev("QR_S6_X8C") as i32) << 1 | (ev("QR_S6_PERT") as i32) << 2;
         eprintln!("S6 (QR_MK=2): copias por colunas {} MiB; VRAM livre {} MiB; flags {flags} (1 = linhas Q8_0 em int8, 2 = colunas, 4 = atrasos)",
                   cols.iter().map(|b| b.bytes).sum::<usize>() >> 20, free >> 20);
         if free < MIN_FREE { return Err(format!("S6: sobram {} MiB de VRAM (tinha {} antes das copias por colunas); o minimo e 1536", free >> 20, free0 >> 20)); }
-        Ok(S6 { _m: m, f, lp: d_lp, acc, ctr0, err, scr, dbg, tl, _cols: cols, epoch: Cell::new(0), flags, eps,
+        Ok(S6 { _m: m, f, fl, lp: d_lp, acc, ctr0, err, scr, dbg, tl, _cols: cols, epoch: Cell::new(0), flags, eps,
                 max_ctx: self.kv.iter().flatten().next().map_or(0, |k| k.max_ctx) as u32, nht: (fw.head_out.rows / 4) as u32,
                 prof: RefCell::new((vec![0f64; 3 * NST], 0)) })
     }
@@ -177,7 +178,7 @@ impl<'g> Model<'g> {
                           emb: p.emb.ptr, pk: p.key_w.ptr, pv: p.val_w.ptr, pnk: p.nk.ptr, pnq: p.nq.ptr, pnc: p.nc.ptr, pcw: p.conv_w.ptr, phist: p.hist.ptr,
                           pos: pos as u32, max_ctx: k.max_ctx, epoch: k.epoch.get(), nht: k.nht, flags: k.flags, ple_il: self.ple_il as i32, eps: k.eps, peps: p.eps };
         // SAFETY: s6_run(Cfg) recebe a struct por valor; `Cfg` e repr(C) e espelha a de s6.cu.
-        unsafe { s.launch_cooperative(k.f, Launch { grid: (NSM as u32, 1, 1), block: (512, 1, 1), smem: SMEM as u32 }, &mut [arg!(c)]).map_err(e)?; }
+        unsafe { s.launch_cooperative(if pos >= S6_MAX_POS { k.fl } else { k.f }, Launch { grid: (NSM as u32, 1, 1), block: (512, 1, 1), smem: SMEM as u32 }, &mut [arg!(c)]).map_err(e)?; }
         if let Some(hk) = hook.as_mut() {
             // R depois de cada camada: da area de depuracao para b.r (a ultima copia e o R que o kernel ja deixou la)
             for il in 0..NLAY {
@@ -201,7 +202,8 @@ impl<'g> Model<'g> {
             return Err(format!("S6: kernel abortou (espera sem resposta na camada {}) na posicao {pos}", er[0] - 1));
         }
         let t3 = Instant::now();
-        if let Some(tl) = &k.tl {
+        let from = std::env::var("QR_S6_PROF_FROM").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);   // so posicoes >= from
+        if let Some(tl) = k.tl.as_ref().filter(|_| pos >= from) {
             let mut st = vec![0u32; NSM * (NLAY + 1) * NST];
             s.copy_dtoh(&mut st, tl).map_err(e)?;
             s.sync().map_err(e)?;

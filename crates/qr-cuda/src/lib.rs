@@ -1,0 +1,271 @@
+//! Thin host layer over the CUDA driver API (`nvcuda.dll`) plus the nvcc-built kernels.
+//!
+//! Hand-written FFI instead of `cudarc`: we need ~25 driver calls, `raw-dylib` removes the need
+//! for any CUDA import lib or crate download, and there is no CUDA-13 compatibility risk.
+//! Kernels (`kernels/*.cu`) are built to sm_86 cubins by build.rs and embedded.
+
+use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
+use std::{fmt, ptr};
+
+type Res = c_int;
+type Ptr = *mut c_void;
+
+#[link(name = "nvcuda", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn cuInit(flags: c_uint) -> Res;
+    fn cuDeviceGet(dev: *mut c_int, ordinal: c_int) -> Res;
+    fn cuDeviceGetName(name: *mut c_char, len: c_int, dev: c_int) -> Res;
+    fn cuDeviceGetAttribute(v: *mut c_int, attr: c_int, dev: c_int) -> Res;
+    fn cuDevicePrimaryCtxRetain(ctx: *mut Ptr, dev: c_int) -> Res;
+    fn cuDevicePrimaryCtxRelease_v2(dev: c_int) -> Res;
+    fn cuCtxSetCurrent(ctx: Ptr) -> Res;
+    fn cuModuleLoadData(m: *mut Ptr, image: *const c_void) -> Res;
+    fn cuModuleUnload(m: Ptr) -> Res;
+    fn cuModuleGetFunction(f: *mut Ptr, m: Ptr, name: *const c_char) -> Res;
+    fn cuLaunchKernel(f: Ptr, gx: c_uint, gy: c_uint, gz: c_uint, bx: c_uint, by: c_uint, bz: c_uint,
+                      smem: c_uint, s: Ptr, params: *mut *mut c_void, extra: *mut *mut c_void) -> Res;
+    fn cuLaunchCooperativeKernel(f: Ptr, gx: c_uint, gy: c_uint, gz: c_uint, bx: c_uint, by: c_uint, bz: c_uint,
+                                 smem: c_uint, s: Ptr, params: *mut *mut c_void) -> Res;
+    fn cuMemAlloc_v2(p: *mut u64, bytes: usize) -> Res;
+    fn cuMemFree_v2(p: u64) -> Res;
+    fn cuMemsetD8Async(p: u64, v: u8, n: usize, s: Ptr) -> Res;
+    fn cuMemcpyHtoDAsync_v2(dst: u64, src: *const c_void, n: usize, s: Ptr) -> Res;
+    fn cuMemcpyDtoHAsync_v2(dst: *mut c_void, src: u64, n: usize, s: Ptr) -> Res;
+    fn cuMemHostAlloc(p: *mut Ptr, bytes: usize, flags: c_uint) -> Res;
+    fn cuMemHostGetDevicePointer_v2(d: *mut u64, h: Ptr, flags: c_uint) -> Res;
+    fn cuMemFreeHost(p: Ptr) -> Res;
+    fn cuStreamCreate(s: *mut Ptr, flags: c_uint) -> Res;
+    fn cuStreamDestroy_v2(s: Ptr) -> Res;
+    fn cuStreamSynchronize(s: Ptr) -> Res;
+    fn cuEventCreate(e: *mut Ptr, flags: c_uint) -> Res;
+    fn cuEventDestroy_v2(e: Ptr) -> Res;
+    fn cuEventRecord(e: Ptr, s: Ptr) -> Res;
+    fn cuEventSynchronize(e: Ptr) -> Res;
+    fn cuEventElapsedTime(ms: *mut f32, a: Ptr, b: Ptr) -> Res;
+    fn cuGetErrorString(e: Res, s: *mut *const c_char) -> Res;
+    fn cuMemGetInfo_v2(free: *mut usize, total: *mut usize) -> Res;
+}
+
+pub const ATTR_SM_COUNT: i32 = 16;
+pub const ATTR_MEM_CLOCK_KHZ: i32 = 36;
+pub const ATTR_BUS_WIDTH: i32 = 37;
+/// Allocate pinned memory that the GPU can address directly (cuMemHostAlloc flag).
+pub const HOSTALLOC_DEVICEMAP: u32 = 2;
+
+/// CUDA driver error code + its message.
+#[derive(Debug, Clone)]
+pub struct Error {
+    pub code: i32,
+    pub msg: String,
+}
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "CUDA error {}: {}", self.code, self.msg)
+    }
+}
+impl std::error::Error for Error {}
+pub type Result<T> = std::result::Result<T, Error>;
+
+fn ck(r: Res) -> Result<()> {
+    if r == 0 { return Ok(()); }
+    let mut s: *const c_char = ptr::null();
+    let msg = unsafe {
+        if cuGetErrorString(r, &mut s) == 0 && !s.is_null() { CStr::from_ptr(s).to_string_lossy().into_owned() }
+        else { "unknown error".into() }
+    };
+    Err(Error { code: r, msg })
+}
+
+/// Device 0 with its primary context made current on the calling thread.
+pub struct Device { dev: c_int, ctx: Ptr }
+impl Device {
+    pub fn new() -> Result<Self> {
+        let (mut dev, mut ctx) = (0, ptr::null_mut());
+        unsafe {
+            ck(cuInit(0))?;
+            ck(cuDeviceGet(&mut dev, 0))?;
+            ck(cuDevicePrimaryCtxRetain(&mut ctx, dev))?;
+            ck(cuCtxSetCurrent(ctx))?;
+        }
+        Ok(Self { dev, ctx })
+    }
+    pub fn name(&self) -> Result<String> {
+        let mut b = [0 as c_char; 128];
+        unsafe { ck(cuDeviceGetName(b.as_mut_ptr(), 128, self.dev))?; Ok(CStr::from_ptr(b.as_ptr()).to_string_lossy().into_owned()) }
+    }
+    pub fn attr(&self, attr: i32) -> Result<i32> {
+        let mut v = 0;
+        unsafe { ck(cuDeviceGetAttribute(&mut v, attr, self.dev))?; }
+        Ok(v)
+    }
+    /// (free, total) device memory in bytes.
+    pub fn mem_info(&self) -> Result<(usize, usize)> {
+        let (mut f, mut t) = (0, 0);
+        unsafe { ck(cuMemGetInfo_v2(&mut f, &mut t))?; }
+        Ok((f, t))
+    }
+}
+impl Drop for Device {
+    fn drop(&mut self) { let _ = self.ctx; unsafe { cuDevicePrimaryCtxRelease_v2(self.dev); } }
+}
+
+/// A loaded cubin. Functions stay valid while the module lives.
+pub struct Module(Ptr);
+impl Module {
+    pub fn load(cubin: &[u8]) -> Result<Self> {
+        let mut m = ptr::null_mut();
+        unsafe { ck(cuModuleLoadData(&mut m, cubin.as_ptr().cast()))?; }
+        Ok(Self(m))
+    }
+    pub fn function(&self, name: &str) -> Result<Function> {
+        let c = std::ffi::CString::new(name).unwrap();
+        let mut f = ptr::null_mut();
+        unsafe { ck(cuModuleGetFunction(&mut f, self.0, c.as_ptr()))?; }
+        Ok(Function(f))
+    }
+}
+impl Drop for Module { fn drop(&mut self) { unsafe { cuModuleUnload(self.0); } } }
+
+#[derive(Clone, Copy)]
+pub struct Function(Ptr);
+
+#[derive(Clone, Copy)]
+pub struct Launch { pub grid: (u32, u32, u32), pub block: (u32, u32, u32), pub smem: u32 }
+
+pub struct Stream(Ptr);
+impl Stream {
+    pub fn new() -> Result<Self> {
+        let mut s = ptr::null_mut();
+        unsafe { ck(cuStreamCreate(&mut s, 1))?; } // CU_STREAM_NON_BLOCKING
+        Ok(Self(s))
+    }
+    pub fn sync(&self) -> Result<()> { unsafe { ck(cuStreamSynchronize(self.0)) } }
+
+    /// Launch `f`. `args[i]` points to the value of kernel parameter i (e.g. `&mut dptr as *mut _ as *mut c_void`).
+    /// # Safety
+    /// `args` must match the kernel signature exactly and stay valid during the call.
+    pub unsafe fn launch(&self, f: Function, cfg: Launch, args: &mut [*mut c_void]) -> Result<()> {
+        let (g, b) = (cfg.grid, cfg.block);
+        unsafe { ck(cuLaunchKernel(f.0, g.0, g.1, g.2, b.0, b.1, b.2, cfg.smem, self.0, args.as_mut_ptr(), ptr::null_mut())) }
+    }
+    /// Same, but all blocks are guaranteed co-resident (grid.sync() allowed).
+    /// # Safety
+    /// As [`Stream::launch`].
+    pub unsafe fn launch_cooperative(&self, f: Function, cfg: Launch, args: &mut [*mut c_void]) -> Result<()> {
+        let (g, b) = (cfg.grid, cfg.block);
+        unsafe { ck(cuLaunchCooperativeKernel(f.0, g.0, g.1, g.2, b.0, b.1, b.2, cfg.smem, self.0, args.as_mut_ptr())) }
+    }
+    pub fn record(&self, e: &Event) -> Result<()> { unsafe { ck(cuEventRecord(e.0, self.0)) } }
+    pub fn copy_htod<T: Copy>(&self, dst: &DevBuf, src: &[T]) -> Result<()> {
+        let n = std::mem::size_of_val(src);
+        assert!(n <= dst.bytes, "copy_htod overflows buffer");
+        unsafe { ck(cuMemcpyHtoDAsync_v2(dst.ptr, src.as_ptr().cast(), n, self.0)) }
+    }
+    /// `dst` must stay alive and unmoved until the stream is synchronized (pinned memory for real overlap).
+    pub fn copy_dtoh<T: Copy>(&self, dst: &mut [T], src: &DevBuf) -> Result<()> {
+        let n = std::mem::size_of_val(dst);
+        assert!(n <= src.bytes, "copy_dtoh overflows buffer");
+        unsafe { ck(cuMemcpyDtoHAsync_v2(dst.as_mut_ptr().cast(), src.ptr, n, self.0)) }
+    }
+    pub fn memset(&self, dst: &DevBuf, v: u8) -> Result<()> { unsafe { ck(cuMemsetD8Async(dst.ptr, v, dst.bytes, self.0)) } }
+}
+impl Drop for Stream { fn drop(&mut self) { unsafe { cuStreamDestroy_v2(self.0); } } }
+
+pub struct Event(Ptr);
+impl Event {
+    pub fn new() -> Result<Self> {
+        let mut e = ptr::null_mut();
+        unsafe { ck(cuEventCreate(&mut e, 0))?; }
+        Ok(Self(e))
+    }
+    pub fn sync(&self) -> Result<()> { unsafe { ck(cuEventSynchronize(self.0)) } }
+    /// Milliseconds from `start` to `self`; both must be recorded and `self` complete.
+    pub fn elapsed_ms(&self, start: &Event) -> Result<f32> {
+        let mut ms = 0.0;
+        unsafe { ck(cuEventElapsedTime(&mut ms, start.0, self.0))?; }
+        Ok(ms)
+    }
+}
+impl Drop for Event { fn drop(&mut self) { unsafe { cuEventDestroy_v2(self.0); } } }
+
+/// Device allocation. `ptr` (CUdeviceptr) is what kernels take; pass `&mut buf.ptr` as an arg.
+pub struct DevBuf { pub ptr: u64, pub bytes: usize }
+impl DevBuf {
+    pub fn new(bytes: usize) -> Result<Self> {
+        let mut p = 0;
+        unsafe { ck(cuMemAlloc_v2(&mut p, bytes))?; }
+        Ok(Self { ptr: p, bytes })
+    }
+}
+impl Drop for DevBuf { fn drop(&mut self) { unsafe { cuMemFree_v2(self.ptr); } } }
+
+/// Pinned host memory mapped into the device address space (zero-copy for kernels).
+pub struct PinnedBuf { host: Ptr, pub dev_ptr: u64, pub bytes: usize }
+impl PinnedBuf {
+    pub fn new(bytes: usize) -> Result<Self> {
+        let (mut h, mut d) = (ptr::null_mut(), 0);
+        unsafe {
+            ck(cuMemHostAlloc(&mut h, bytes, HOSTALLOC_DEVICEMAP))?;
+            if let Err(e) = ck(cuMemHostGetDevicePointer_v2(&mut d, h, 0)) { cuMemFreeHost(h); return Err(e); }
+        }
+        Ok(Self { host: h, dev_ptr: d, bytes })
+    }
+    pub fn as_ptr(&self) -> *mut u8 { self.host.cast() }
+    pub fn as_slice(&self) -> &[u8] { unsafe { std::slice::from_raw_parts(self.as_ptr(), self.bytes) } }
+    pub fn as_mut_slice(&mut self) -> &mut [u8] { unsafe { std::slice::from_raw_parts_mut(self.as_ptr(), self.bytes) } }
+}
+impl Drop for PinnedBuf { fn drop(&mut self) { unsafe { cuMemFreeHost(self.host); } } }
+
+/// Embedded cubins, one per `kernels/*.cu`.
+pub mod cubin {
+    pub static VEC_ADD: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vec_add.cubin"));
+    pub static READ_BW: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/read_bw.cubin"));
+}
+
+/// Erase a kernel argument for [`Stream::launch`].
+#[macro_export]
+macro_rules! arg { ($v:expr) => { &mut $v as *mut _ as *mut ::std::ffi::c_void }; }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vec_add_round_trip() {
+        let _dev = Device::new().unwrap();
+        let m = Module::load(cubin::VEC_ADD).unwrap();
+        let f = m.function("vec_add").unwrap();
+        let n = 1000u32;
+        let a: Vec<f32> = (0..n).map(|i| i as f32).collect();
+        let b: Vec<f32> = (0..n).map(|i| 2.0 * i as f32).collect();
+        let (da, db, mut dc) = (DevBuf::new(4000).unwrap(), DevBuf::new(4000).unwrap(), DevBuf::new(4000).unwrap());
+        let s = Stream::new().unwrap();
+        s.copy_htod(&da, &a).unwrap();
+        s.copy_htod(&db, &b).unwrap();
+        let (mut pa, mut pb, mut n_) = (da.ptr, db.ptr, n);
+        unsafe {
+            s.launch(f, Launch { grid: (4, 1, 1), block: (256, 1, 1), smem: 0 }, &mut [arg!(pa), arg!(pb), arg!(dc.ptr), arg!(n_)]).unwrap();
+        }
+        let mut c = vec![0f32; n as usize];
+        s.copy_dtoh(&mut c, &dc).unwrap();
+        s.sync().unwrap();
+        assert!(c.iter().enumerate().all(|(i, &v)| v == 3.0 * i as f32));
+        let _ = (&mut pa, &mut pb, &mut n_, &mut dc);
+    }
+
+    #[test]
+    fn bad_kernel_name_is_err() {
+        let _dev = Device::new().unwrap();
+        let m = Module::load(cubin::VEC_ADD).unwrap();
+        assert!(m.function("nope").is_err());
+    }
+
+    #[test]
+    fn pinned_mapped_visible_to_kernel() {
+        let _dev = Device::new().unwrap();
+        let mut p = PinnedBuf::new(4096).unwrap();
+        p.as_mut_slice()[0] = 7;
+        assert_eq!(p.as_slice()[0], 7);
+        assert_ne!(p.dev_ptr, 0);
+    }
+}

@@ -80,7 +80,7 @@ streaming (top-k, recorrência GDN, atenção, sampling) atrás das leituras.
 
 | decisão | escolha | por quê |
 |---|---|---|
-| host | Rust, `cudarc` (driver API), kernels `.cu` compilados pelo `build.rs` com nvcc → cubin `sm_86` | sem runtime C++ no meio; controle total de launch |
+| host | Rust, FFI própria ao driver API (`nvcuda.dll` via `raw-dylib`, ~25 funções), kernels `.cu` compilados pelo `build.rs` com nvcc → cubin `sm_86` | sem runtime C++ nem crate de binding no meio; medido: launch pelo Rust custa o mesmo que pelo C e o `read_bw` chega a 887 GB/s |
 | formato | GGUF continua sendo a **fonte**; na carga os pesos são **re-arrumados** (mesmos bits quantizados, layout em tiles do kernel) | sem requantizar não há perda nova e a comparação com o llama.cpp vale; re-tiling dá leitura 100% coalescida |
 | requantização | **fora** até a fase 6 | mudar bits muda qualidade; primeiro provar a banda com os bits de hoje |
 | PLE (tabela n-gram, 160M linhas IQ4_NL, 10,7 GiB) | fica na RAM, **pinned + mapeada**; o megakernel calcula os 16 hashes e lê as 16 linhas (16 × 72 B) direto pelo PCIe enquanto a camada 0 roda | só a camada 1 usa PLE (`docs/qwen4exp-forward.md` §4), então a latência do PCIe some atrás da camada 0 e o host não entra no caminho crítico. Fallback: gather na CPU + cópia de 8 KiB, se pinar 10,7 GiB não for viável |

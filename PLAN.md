@@ -111,6 +111,9 @@ IMROPE em texto = `pos`, alinhamento (h, token) do MTP após draft rejeitado.
 (por camada: entrada hc, saída da mistura, roteador/top-k, saída da camada; logits) de um prompt
 fixo em `.npy`. Também 1.000 tokens greedy de referência.
 *Portão:* dumps reproduzíveis bit a bit entre duas execuções.
+✅ 2026-12-04: `golden/ref64` (55 tokens de prompt, KV f16, passos prompt/0/1: 5.358 + 2 × 5.390
+tensores, 4,8 GiB) — duas execuções idênticas byte a byte. `golden/greedy1000`: 1.000 tokens
+greedy em 21 s. Tudo na GPU (42/42 camadas; na CPU só a tabela PLE).
 
 **F2 — Forward correto, sem pressa.** GGUF + mmap, tokenizer, um kernel simples por operação,
 dequant ingênuo, tudo f32. Compara camada a camada com F1.

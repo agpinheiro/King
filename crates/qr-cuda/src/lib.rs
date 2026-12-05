@@ -216,10 +216,9 @@ impl PinnedBuf {
 }
 impl Drop for PinnedBuf { fn drop(&mut self) { unsafe { cuMemFreeHost(self.host); } } }
 
-/// Embedded cubins, one per `kernels/*.cu`.
+/// Embedded cubins, one per `kernels/*.cu`: `kernels/foo.cu` -> `cubin::FOO` (gerado pelo build.rs).
 pub mod cubin {
-    pub static VEC_ADD: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vec_add.cubin"));
-    pub static READ_BW: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/read_bw.cubin"));
+    include!(concat!(env!("OUT_DIR"), "/cubins.rs"));
 }
 
 /// Erase a kernel argument for [`Stream::launch`].

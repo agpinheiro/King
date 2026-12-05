@@ -37,15 +37,23 @@ fn main() {
         panic!("cl.exe not found (tried vswhere and VS 2022 default paths); install the MSVC x64 build tools")
     });
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
-    for entry in fs::read_dir("kernels").unwrap() {
-        let src = entry.unwrap().path();
+    // um .cu por arquivo -> cubin + constante em cubins.rs; .cuh em kernels/ sao headers compartilhados
+    let mut srcs: Vec<PathBuf> = fs::read_dir("kernels").unwrap().map(|e| e.unwrap().path()).collect();
+    srcs.sort();
+    let mut consts = String::new();
+    for src in srcs {
+        if src.extension().is_some_and(|e| e == "cuh") { println!("cargo:rerun-if-changed={}", src.display()); }
         if src.extension().is_none_or(|e| e != "cu") { continue; }
         println!("cargo:rerun-if-changed={}", src.display());
         let dst = out.join(src.file_stem().unwrap()).with_extension("cubin");
         let st = Command::new(&nvcc)
-            .args(["-cubin", "-arch=sm_86", "-O3", "-std=c++17", "-lineinfo", "-Xcompiler", "/Zc:preprocessor", "-ccbin"])
+            .args(["-cubin", "-arch=sm_86", "-O3", "-std=c++17", "-lineinfo", "-Xcompiler", "/Zc:preprocessor", "-Ikernels", "-ccbin"])
             .arg(&ccbin).arg("-o").arg(&dst).arg(&src)
             .status().unwrap_or_else(|e| panic!("failed to run {nvcc}: {e}"));
         if !st.success() { panic!("nvcc failed on {}", src.display()); }
+        let stem = src.file_stem().unwrap().to_str().unwrap();
+        consts += &format!("pub static {}: &[u8] = include_bytes!(r\"{}\");
+", stem.to_uppercase(), dst.display());
     }
+    fs::write(out.join("cubins.rs"), consts).unwrap();
 }

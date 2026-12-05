@@ -85,6 +85,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "qr-model"
+version = "0.1.0"
+dependencies = [
+ "qr-cuda",
+ "qr-gguf",
+ "qr-quant",
+ "qr-tok",
+]
+
+[[package]]
 name = "qr-quant"
 version = "0.1.0"
 

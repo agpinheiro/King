@@ -89,6 +89,12 @@ typedef unsigned long long u64;
 #ifndef NWP
 #define NWP 16    // warps por SM
 #endif
+#ifndef DNR
+#define DNR 0     // 1: down dos experts lido no lugar, do layout por linhas do gemv_fast (tile Q4_K de 16 linhas x 2 unidades), sem copia por colunas
+#endif
+#ifndef DNLD
+#define DNLD __ldcg   // carga do down no lugar: as linhas sao lidas por 2 a 8 SMs, entao nao e streaming
+#endif
 #ifndef LAH
 #define LAH 0     // com STAGE=0 (HC direto da DRAM) a smem inteira do HC vira lookahead da etapa seguinte (11 tiles Q5_K / 28 Q8_0)
 #endif
@@ -117,7 +123,7 @@ static_assert(!LAH || STAGE == 0, "LAH = HC fora da smem");
 enum { KG = KSH & 1, KA = (KSH >> 1) & 1 };
 #define TIMEOUT_CYC 600000000ll
 
-struct Cfg { const u8* set[4]; const u8* head; const u8* pool; u32* acc; u32* ctr0; int* err; u32* tl; u32* out; int mode; float* scr; const u8* ple; int x8l; };
+struct Cfg { const u8* set[4]; const u8* head; const u8* pool; const u8* pool2; u32* acc; u32* ctr0; int* err; u32* tl; u32* out; int mode; float* scr; const u8* ple; int x8l; };
 
 __device__ __forceinline__ u64 gt() { u64 g; asm volatile("mov.u64 %0, %globaltimer;" : "=l"(g)); return g; }
 __device__ __forceinline__ u32 ld_acq(const u32* p) { u32 v; asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory"); return v; }
@@ -258,6 +264,19 @@ __device__ __forceinline__ float c4dot(const u8* tp, int lane, const int* xq, co
     const float d = hlo(h.x), mn = hhi(h.x);
     return d * (float)(h.y & 63) * ds[0] * (float)i1 - mn * (float)((h.y >> 8) & 63) * ds[1]
          + d * (float)((h.y >> 16) & 63) * ds[2] * (float)i2 - mn * (float)((h.y >> 24) & 63) * ds[3];
+}
+// 64 colunas (par de sub-blocos j da unidade u) de uma linha Q4_K lida no lugar do tile por linhas do gemv_fast:
+//  slot = linha * 2 + u; chunk 0 = cabecalho (d, dmin, 12 B de escalas), chunks 1 + 2j e 2 + 2j = 32 B de nibbles
+__device__ __forceinline__ float c4dot_r(const u8* tile, int slot, int j, const int* xq, const float* ds, bool comp) {
+    const uint4 h = DNLD((const uint4*)tile + slot), a = DNLD((const uint4*)(tile + (1 + 2 * j) * 512) + slot), b = DNLD((const uint4*)(tile + (2 + 2 * j) * 512) + slot);
+    const u32 c[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w}; const u32 hw[4] = {h.x, h.y, h.z, h.w};
+    if (!comp) return (float)((a.x ^ b.w ^ h.x) & 1);
+    int i1 = 0, i2 = 0;
+#pragma unroll
+    for (int w = 0; w < 8; w++) { i1 = dp4a_us(c[w] & 0x0F0F0F0Fu, xq[w], i1); i2 = dp4a_us((c[w] >> 4) & 0x0F0F0F0Fu, xq[8 + w], i2); }
+    float s1, m1, s2, m2; scale_min(2 * j, hw + 1, s1, m1); scale_min(2 * j + 1, hw + 1, s2, m2);
+    const float d = hlo(h.x), mn = hhi(h.x);
+    return d * s1 * ds[0] * (float)i1 - mn * m1 * ds[1] + d * s2 * ds[2] * (float)i2 - mn * m2 * ds[3];
 }
 // top-8 dos 256 logits (S5), com os valores
 __device__ __forceinline__ void topk8(const float* yp, int* ids, float* vals, int lane) {
@@ -691,6 +710,9 @@ extern "C" __global__ void __launch_bounds__(NT, 1) s6_run(Cfg C) {
                         if (lane == 0) { hds[wid * 2] = d; hds[wid * 2 + 1] = d * (float)qs; }
                     }
                     __syncthreads(); ST(21);
+                    if (DNR) { const u8* dw = C.pool2 + (size_t)ids[eb >> 3] * (128 * 4608);
+                        for (int t = wid; t < 64; t += NWP) { const int tile = 2 * t + (lane >> 4), row = lane & 15; red_u32(Z + tile * 16 + row, fx(san(c4dot_r(dw + (size_t)tile * 4608, row * 2 + ((eb >> 2) & 1), eb & 3, hq8, hds, comp)))); } }
+                    else
                     for (int t = wid; t < 64; t += NWP) red_u32(Z + t * 32 + lane, fx(san(c4dot(ew + 32 * T23 + (size_t)t * TC4, lane, hq8, hds, comp))));
                 } else if (sh) {
                     const float sg = nosel ? 0.5f : sig(__ldcg(LG + 256));
@@ -755,13 +777,14 @@ int main(int argc, char** argv) {
     const u64 pleb = F8 ? (u64)NWK * (PLR + PLS) + 8192 : 16, scrb = (u64)(1024 + 16 * NPOS) * 4;
     const u64 headb = (u64)NWK * HCB + (u64)NHT * T14 + (u64)NWK * 512, poolb = 256ull * EXPB, accb = (u64)(NLAY + 1) * LW * 4;
     const u64 total = 3 * setb[0] + setb[1] + headb + poolb + accb + pleb + scrb;
-    printf("# FID=%d (1 ganhos, 2 conv1d, 4 atencao real, 8 PLE) NPOS=%d X8=%d NWP=%d LAH=%d\n", FID, NPOS, X8, NWP, LAH);
+    printf("# FID=%d (1 ganhos, 2 conv1d, 4 atencao real, 8 PLE) NPOS=%d X8=%d NWP=%d LAH=%d DNR=%d\n", FID, NPOS, X8, NWP, LAH, DNR);
     printf("# S6 (STAGE=%d LA=%d HCUP16=%d LAS=%d LAU=%d TKC=%d SDL=%d TKP=%d SHW=%d KSH=%d): motor de intermediario local, 64 SMs donos + 18 auxiliares; pesos sinteticos %.1f MiB; livre %.2f GiB\n", STAGE, LA, HCUP16, LAS, LAU, TKC, SDL, TKP, SHW, KSH, total / 1048576.0, fr / 1073741824.0);
     if (fr < total + (1700ull << 20)) { printf("memoria livre insuficiente\n"); return 2; }
     u8 *dset[4], *dhead, *dpool; u32 *dacc, *dctr, *dtl, *dout; int* derr;
     for (int s = 0; s < 4; s++) { CK(cudaMalloc(&dset[s], setb[s == 3])); fillpool<<<1024, 256>>>(dset[s], setb[s == 3], 1000 * (s + 1)); }
     CK(cudaMalloc(&dhead, headb)); fillpool<<<1024, 256>>>(dhead, headb, 7777);
     CK(cudaMalloc(&dpool, poolb)); fillpool<<<1024, 256>>>(dpool, poolb, 31);
+    u8* dpool2 = nullptr; const u64 pool2b = DNR ? 256ull * 128 * 4608 : 16; CK(cudaMalloc(&dpool2, pool2b)); fillpool<<<1024, 256>>>(dpool2, pool2b, 57);
     u8* dple; float* dscr; CK(cudaMalloc(&dple, pleb)); CK(cudaMalloc(&dscr, scrb)); CK(cudaMemset(dscr, 0, scrb));
     if (F8) fillbf<<<1024, 256>>>((unsigned short*)dple, (u64)NWK * PLR / 2, 0.1f);
     CK(cudaMalloc(&dacc, accb)); CK(cudaMalloc(&dctr, 64)); CK(cudaMalloc(&derr, 4)); CK(cudaMalloc(&dtl, (size_t)NSM * (NLAY + 1) * NST * 4)); CK(cudaMalloc(&dout, NSM * 16));
@@ -783,6 +806,7 @@ int main(int argc, char** argv) {
     }
     hc(dhead, NWK); P(dhead + (u64)NWK * HCB, 0, 1, NHT, T14, 13 * 512, 2, 1, D6 * 0.3f, 0, 0); P(dhead + (u64)NWK * HCB + (u64)NHT * T14, 0, 1, NWK, 512, 0, 0, 0, 0.3f, 1.f, 2);
     P(dpool, CHB, 256 * 8, 32, T23, 4096, 8, 1, DI, 0, 0); P(dpool + 32 * T23, CHB, 256 * 8, 64, TC4, 1024, 8, 2, D4, D4 * 7.5f, 1);
+    if (DNR) P(dpool2, 0, 1, 256 * 128, 4608, 0, 16, 2, D4, D4 * 7.5f, 0);
     CK(cudaDeviceSynchronize());
     {   // auto-teste: 1 tile de cada peca por colunas, GPU contra escalar no host (as mesmas operacoes; tolerancia de fma)
         std::vector<u8> t8(TC8), t4(TC4); float x[64], ds[4], o[224], x6[256], xr[68]; int xq[16];
@@ -828,7 +852,7 @@ int main(int argc, char** argv) {
     const double hcmix = (double)NWK * HCB;
     const double gdn_mix = (double)NWK * (GQK + GVZ + COLS8) + 32.0 * GBA + (double)NWK * STG, gdn_wr = (double)NWK * STG;
     const double att_mix = (double)NWK * (AQ + AKV + AG + COLS8) + (F4 ? (double)KVB + 2048.0 : NWK * 16.0 * 1024 + NWK * 64.0 * 256);
-    const double moe = (double)RTB + (double)SHALL + (double)NWK * CHB, headw = (double)NHT * T14;
+    const double moe = (double)RTB + (double)SHALL + (DNR ? (double)NWK * 32 * T23 + 8.0 * 128 * 4608 : (double)NWK * CHB), headw = (double)NHT * T14;
     const double frd = (F1 ? 81.0 * NWK * 512 + 30 * 768.0 : 0) + (F2 ? 30.0 * NWK * 128 * 28 : 0) + (F8 ? (double)NWK * PLR + 3 * 32768.0 + 65536.0 + 9 * 32768.0 + 8192.0 : 0);
     const double fwr = (F2 ? 30.0 * NWK * 128 * 12 : 0) + (F4 ? 10 * 2048.0 : 0) + (F8 ? 9 * 32768.0 : 0);
     const double rd = 30 * (2 * hcmix + gdn_mix + moe) + 10 * (2 * hcmix + att_mix + moe) + hcmix + headw + frd, wr = 30 * gdn_wr + fwr, by = rd + wr;
@@ -839,7 +863,7 @@ int main(int argc, char** argv) {
 
     cudaEvent_t ea, eb2; cudaEventCreate(&ea); cudaEventCreate(&eb2);
     auto one = [&](int mode) -> double {
-        Cfg C; for (int s = 0; s < 4; s++) C.set[s] = dset[s]; C.head = dhead; C.pool = dpool; C.acc = dacc; C.ctr0 = dctr; C.err = derr; C.tl = dtl; C.out = dout; C.mode = mode; C.scr = dscr; C.ple = dple; C.x8l = g_x8l;
+        Cfg C; for (int s = 0; s < 4; s++) C.set[s] = dset[s]; C.head = dhead; C.pool = dpool; C.pool2 = dpool2; C.acc = dacc; C.ctr0 = dctr; C.err = derr; C.tl = dtl; C.out = dout; C.mode = mode; C.scr = dscr; C.ple = dple; C.x8l = g_x8l;
         CK(cudaMemset(dctr, 0, 64));
         cudaEventRecord(ea);
         s6_run<<<NSM, NT, SMEM>>>(C);

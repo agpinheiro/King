@@ -9,7 +9,8 @@
 //  - GDN: g = eb/4 (cabeca q/k), c = eb%4: linhas q/k [32c, 32c+32) da cabeca g, linhas v/z e estado S das 64 colunas
 //    (c&1) da cabeca v h = g + 16 (c>>1), beta/alpha de h quando c e par, 64 colunas do ssm_out.
 //  - atencao: 4 SMs por cabeca q: 64 linhas de q, 64 do gate, 16 linhas de k/v novas, scores das posicoes j = c (mod 4),
-//    V das suas 64 dims, 64 colunas do attn_output. Densa ate MAXP posicoes (o indexer nao roda abaixo de ~2k tokens).
+//    V das suas 64 dims, 64 colunas do attn_output. Densa como o caminho com graph (sem indexer); acima de MAXP
+//    posicoes o softmax e o P*V vao por `attn_long` (scores em memoria global, probabilidades em pedacos na smem).
 //  - MoE: 64 dims ffn de um expert escolhido (linhas gate/up IQ4_XS; down Q4_K lido NO LUGAR do layout por linhas do
 //    gemv_fast: a copia por colunas custaria 6,4 GiB). Shared expert: 32 dims por SM (64..79).
 //  - PLE (camada C.ple_il): 128 linhas do ple_key + 32 do ple_value por SM, uma troca de 13 escalares.
@@ -30,7 +31,7 @@ typedef long long s64;
 #define NT 512
 #define NLG 6          // tiles Q5_K (q do GDN) adiantados em smem durante a espera de E1
 #define NLA 16         // tiles Q8_0 (q da atencao) idem
-#define MAXP 2048      // posicoes da atencao densa (s6.rs: S6_MAX_POS)
+#define MAXP 2048      // posicoes do softmax em registradores (s6.rs: S6_MAX_POS); acima disso, attn_long
 enum { T13 = 5632, T8 = 2176, T23 = 4352, T14 = 6720, TC8 = 1088, T12 = 4608 };   // bytes por tile (32 lanes)
 enum { HCD = 33 * TC8, HCB = HCD + 4 * T14 };                                       // HC por SM e por mistura: 62784 B
 // regiao por camada (words u32). [0, LZ) e zerada no inicio do token: acumuladores e contadores.
@@ -196,6 +197,43 @@ __device__ __forceinline__ void topk8r(const float* yp, int* ids, float* vals, i
 #pragma unroll
         for (int i = 0; i < 8; i++) k[i] = (cand == mi && i == bi) ? 0u : k[i];
     }
+}
+
+// Atencao densa com n > MAXP posicoes (contexto longo): softmax e P*V das minhas 64 dims, mesma divisao do caminho curto
+// (4 posicoes por rodada do warp, 8 lanes x 16 B cada). Os n scores ficam em G3 (memoria global, escritos pelos 4 SMs do
+// grupo): um passe de max/soma online por thread, depois pedacos de MAXP probabilidades em smem (pr). V e lido com
+// __ldcg: as 8 cabecas q de uma cabeca kv leem as mesmas linhas, e a reuse fica na L2. Saida: pa[wid * 64 + d].
+__device__ __noinline__ void attn_long(const float* G3, int n, int pos, const __half* vb, const float* vn, float* pr, float* pa, float* bm, int tid, int wid, int lane) {
+    float m = -3e38f, z = 0.f;
+    for (int j = tid; j < n; j += NT) { const float s = __ldcg(G3 + j); if (s > m) { z = z * __expf(m - s) + 1.f; m = s; } else z += __expf(s - m); }
+    float mw = m;
+    for (int o = 16; o; o >>= 1) mw = fmaxf(mw, __shfl_xor_sync(0xffffffffu, mw, o));
+    z = wsum(z * __expf(m - mw));
+    if (lane == 0) { bm[wid] = mw; bm[32 + wid] = z; }
+    __syncthreads();
+    m = bm[0]; for (int w = 1; w < NWP; w++) m = fmaxf(m, bm[w]);
+    z = 0.f; for (int w = 0; w < NWP; w++) z += bm[32 + w] * __expf(bm[w] - m);
+    z = 1.f / z;
+    float a8[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    const int sub = lane >> 3, d8 = (lane & 7) * 8;
+    vb += d8; vn += d8;
+    for (int base = 0; base < n; base += MAXP) {
+        const int cnt = n - base < MAXP ? n - base : MAXP;
+        __syncthreads();   // o pedaco anterior de pr ja foi consumido
+        for (int i = tid; i < cnt; i += NT) pr[i] = __expf(__ldcg(G3 + base + i) - m) * z;
+        __syncthreads();
+        for (int r = wid; 4 * r < cnt; r += 4 * NWP) {
+            uint4 v[4];
+#pragma unroll
+            for (int b = 0; b < 4; b++) { const int j = 4 * (r + b * NWP) + sub; v[b] = __ldcg((const uint4*)(vb + (size_t)(j < cnt ? base + j : 0) * 256)); }
+#pragma unroll
+            for (int b = 0; b < 4; b++) { const int j = 4 * (r + b * NWP) + sub; const float p = j < cnt ? pr[j] : 0.f; const bool nw = base + j == pos;
+                a8[0] += p * (nw ? vn[0] : hlo(v[b].x)); a8[1] += p * (nw ? vn[1] : hhi(v[b].x)); a8[2] += p * (nw ? vn[2] : hlo(v[b].y)); a8[3] += p * (nw ? vn[3] : hhi(v[b].y));
+                a8[4] += p * (nw ? vn[4] : hlo(v[b].z)); a8[5] += p * (nw ? vn[5] : hhi(v[b].z)); a8[6] += p * (nw ? vn[6] : hlo(v[b].w)); a8[7] += p * (nw ? vn[7] : hhi(v[b].w)); }
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 8; i++) { a8[i] += __shfl_xor_sync(0xffffffffu, a8[i], 8); a8[i] += __shfl_xor_sync(0xffffffffu, a8[i], 16); if (lane < 8) pa[wid * 64 + d8 + i] = a8[i]; }
 }
 
 extern "C" __global__ void __launch_bounds__(NT, 1) s6_run(Cfg C) {
@@ -412,7 +450,7 @@ extern "C" __global__ void __launch_bounds__(NT, 1) s6_run(Cfg C) {
                     for (int r = tid; r < 2048; r += NT) red_s64(Y + r, fx(xp[r] * rs));
                 } else {       // ---------------- atencao: 64 dims de uma cabeca q
                     const int kvh = g >> 3;
-                    float* G3 = C.scr + 1024 + g * MAXP;
+                    float* G3 = C.scr + 1024 + (size_t)g * (C.max_ctx > MAXP ? C.max_ctx : MAXP);   // n scores da cabeca g (s6.rs: scr)
                     cp_wait_all();
                     ROWS8(false, hcb, NLA, la, wid);                                               // 64 linhas de q: 16 da smem,
                     ROWS8(true, qw + NLA * T8, 64 - NLA, la + NLA, wid);                           //  48 da DRAM,
@@ -460,6 +498,8 @@ extern "C" __global__ void __launch_bounds__(NT, 1) s6_run(Cfg C) {
                     arrive(A_ + OCS + g * 8, true); ST(9);
                     wait(A_ + OCS + g * 8, 4);
                     float* pr = xp; float* pa = x64 + 320;
+                    if (n > MAXP) attn_long(G3, n, (int)pos, V16 + c * 64, x64 + 256, pr, pa, bm, tid, wid, lane);   // contexto longo
+                    else {
                     {   // softmax sobre as n posicoes, replicado nos 4 SMs do grupo
                         float s[MAXP / NT], m = -3e38f, z = 0.f;
 #pragma unroll
@@ -492,6 +532,7 @@ extern "C" __global__ void __launch_bounds__(NT, 1) s6_run(Cfg C) {
                         }
 #pragma unroll
                         for (int i = 0; i < 8; i++) { a8[i] += __shfl_xor_sync(0xffffffffu, a8[i], 8); a8[i] += __shfl_xor_sync(0xffffffffu, a8[i], 16); if (lane < 8) pa[wid * 64 + d8 + i] = a8[i]; }
+                    }
                     }
                     __syncthreads();
                     if (tid < 64) { float o = 0.f; for (int w = 0; w < NWP; w++) o += pa[w * 64 + tid]; QX(o * sig(gate[tid])); }

@@ -122,6 +122,11 @@ fn main() -> Result<(), String> {
         let p: Vec<u32> = tok.encode(&text, true).into_iter().take(n).collect();
         // QR_RDUMP=arq: so grava a referencia (R por camada + argmax) do caminho atual, p. ex. QR_SLOW=1, e sai.
         // QR_RREF=arq: usa essa referencia no lugar do graph (o modelo lento nao cabe na VRAM junto com o rapido).
+        // Contexto longo: QR_MKD_FROM=k e QR_MKD_EVERY=s guardam R por camada so nas posicoes >= k e nas multiplas de s (cada
+        // posicao guardada custa 1,3 MB de RAM); nas outras so o argmax e comparado. Sem elas, todas as posicoes.
+        let envn = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<usize>().ok());
+        let (from, every) = (envn("QR_MKD_FROM").unwrap_or(0), envn("QR_MKD_EVERY").unwrap_or(0));
+        let keep = |i: usize| i >= from || (every > 0 && i % every == 0);
         let (mut rs, mut out_ref): (Vec<Vec<Vec<f32>>>, Vec<u32>) = (Vec::new(), Vec::new());
         if let Ok(rf) = std::env::var("QR_RREF") {
             let b = std::fs::read(&rf).map_err(|e| format!("{rf}: {e}"))?;
@@ -134,8 +139,9 @@ fn main() -> Result<(), String> {
         } else {
             let dump = std::env::var("QR_RDUMP").ok();
             if dump.is_none() { m.set_mk(false); }
-            for &t in &p {
+            for (i, &t) in p.iter().enumerate() {
                 let mut per = Vec::new();
+                if !keep(i) { out_ref.push(m.decode(t)?); rs.push(per); continue; }
                 out_ref.push(m.decode_hook(t, &mut |_, s, r| { per.push(king_model::download(s, r, 8192).map_err(|e| e.to_string())?); Ok(()) })?);
                 rs.push(per);
             }
@@ -150,8 +156,15 @@ fn main() -> Result<(), String> {
         }
         m.set_mk(true);
         let (mut agree, mut worst) = (0usize, vec![(1f64, 0usize); 40]);
+        let (mut agree_l, mut n_l, mut csum, mut cn) = (0usize, 0usize, vec![0f64; 40], 0usize);
         for (i, &t) in p.iter().enumerate() {
             let mut cs = Vec::new();
+            if rs[i].is_empty() {
+                let o = m.decode(t)?;
+                if o == out_ref[i] { agree += 1; }
+                if i >= 2048 { n_l += 1; if o == out_ref[i] { agree_l += 1; } }
+                continue;
+            }
             let o = m.decode_hook(t, &mut |il, s, r| {
                 let v = king_model::download(s, r, 8192).map_err(|e| e.to_string())?;
                 let (mut ab, mut aa, mut bb) = (0f64, 0f64, 0f64);
@@ -160,12 +173,15 @@ fn main() -> Result<(), String> {
                 Ok(())
             })?;
             if o == out_ref[i] { agree += 1; }
-            for (il, c) in cs.iter().enumerate() { if !(*c >= worst[il].0) { worst[il] = (*c, i); } }
+            if i >= 2048 { n_l += 1; if o == out_ref[i] { agree_l += 1; } }
+            for (il, c) in cs.iter().enumerate() { if !(*c >= worst[il].0) { worst[il] = (*c, i); } csum[il] += c; }
+            cn += 1;
             if i < 4 || o != out_ref[i] {
                 println!("pos {i}: argmax mk {o} ref {}  cos por camada: {}", out_ref[i], cs.iter().map(|c| format!("{c:.5}")).collect::<Vec<_>>().join(" "));
             }
         }
-        println!("argmax igual em {agree}/{} posicoes", p.len());
+        println!("argmax igual em {agree}/{} posicoes; nas posicoes >= 2048: {agree_l}/{n_l}; R comparado em {cn} posicoes", p.len());
+        if cn > 0 { println!("cosseno medio por camada: {}", csum.iter().enumerate().map(|(il, c)| format!("{il}:{:.5}", c / cn as f64)).collect::<Vec<_>>().join(" ")); }
         println!("pior cosseno por camada (posicao): {}", worst.iter().enumerate().map(|(il, (c, i))| format!("{il}:{c:.5}@{i}")).collect::<Vec<_>>().join(" "));
         return Ok(());
     }

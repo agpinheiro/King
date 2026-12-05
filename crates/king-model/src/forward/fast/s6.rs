@@ -4,7 +4,8 @@
 //! experts (Q4_K), que o kernel le por colunas NO LUGAR. Pesos por COLUNAS: so os tensores Q8_0 (hc_down, ssm_out,
 //! attn_output, down do shared expert) ganham uma copia empacotada por colunas, feita aqui a partir do GGUF (~560 MiB).
 //! Estado GDN, KV, historico da PLE e `tokens` sao os do modelo: os caminhos podem ser trocados entre tokens.
-//! A atencao e densa ate `S6_MAX_POS` posicoes. MTP/spec continuam no caminho com graph.
+//! A atencao e densa (como no caminho com graph; o indexer QSA nao esta implementado em nenhum dos dois) e vai ate o
+//! `--ctx` do modelo; acima de `S6_MAX_POS` o softmax e o P*V vao por `attn_long` (s6.cu). MTP/spec continuam no graph.
 //! Env: QR_S6_X8R=1 / QR_S6_X8C=1 (x em int8 nas linhas / colunas Q8_0), QR_S6_PERT=1 (atrasos aleatorios antes de cada
 //! arrive: teste de determinismo), QR_S6_PROF=1 (tempo por fase, impresso no fim).
 use super::*;
@@ -18,7 +19,7 @@ const HCD: usize = 33 * TC8;
 const LW: usize = 21728;
 const NST: usize = 24;
 const SMEM: usize = 95232;
-/// Limite da atencao densa deste caminho (s6.cu: MAXP).
+/// Posicoes do softmax em registradores (s6.cu: MAXP); acima disso o kernel usa `attn_long`.
 pub(in crate::forward) const S6_MAX_POS: usize = 2048;
 const MIN_FREE: usize = 1536 << 20;
 
@@ -131,7 +132,7 @@ impl<'g> Model<'g> {
         }
         let s = &self.s;
         let d_lp = upload(s, &lp).map_err(e)?;
-        let (acc, scr, dbg) = (DevBuf::new((NLAY + 1) * LW * 4).map_err(e)?, f32buf(1024 + 16 * S6_MAX_POS)?, f32buf(NLAY * R_LEN)?);
+        let (acc, scr, dbg) = (DevBuf::new((NLAY + 1) * LW * 4).map_err(e)?, f32buf(1024 + 16 * S6_MAX_POS.max(self.max_ctx))?, f32buf(NLAY * R_LEN)?);
         let (ctr0, err) = (DevBuf::new(64).map_err(e)?, DevBuf::new(16).map_err(e)?);
         let tl = if ev("QR_S6_PROF") { Some(DevBuf::new(NSM * (NLAY + 1) * NST * 4).map_err(e)?) } else { None };
         for b in [&acc, &scr, &dbg, &ctr0, &err] { s.memset(b, 0).map_err(e)?; }
@@ -154,8 +155,8 @@ impl<'g> Model<'g> {
     pub(super) fn decode_s6(&mut self, tok: u32, mut hook: Option<Hook>) -> Res<u32> {
         let t0 = Instant::now();
         let pos = self.tokens.len();
-        let cap = S6_MAX_POS.min(self.kv.iter().flatten().next().map_or(usize::MAX, |k| k.max_ctx));
-        if pos >= cap { return Err(format!("posicao {pos}: o caminho S6 (QR_MK=2) usa atencao densa ate {cap} celulas")); }
+        let cap = self.kv.iter().flatten().next().map_or(usize::MAX, |k| k.max_ctx);
+        if pos >= cap { return Err(format!("posicao {pos}: o KV tem {cap} celulas (--ctx)")); }
         let fw = self.fast.as_ref().unwrap();
         if fw.pending() { return Err("QR_MK=2 com um graph pendente do caminho rapido".into()); }
         if fw.s6.get().is_none() { let k = self.s6_build(fw)?; let _ = fw.s6.set(k); }

@@ -17,7 +17,6 @@ unsafe extern "system" {
     fn cuDeviceGetName(name: *mut c_char, len: c_int, dev: c_int) -> Res;
     fn cuDeviceGetAttribute(v: *mut c_int, attr: c_int, dev: c_int) -> Res;
     fn cuDevicePrimaryCtxRetain(ctx: *mut Ptr, dev: c_int) -> Res;
-    fn cuDevicePrimaryCtxRelease_v2(dev: c_int) -> Res;
     fn cuCtxSetCurrent(ctx: Ptr) -> Res;
     fn cuModuleLoadData(m: *mut Ptr, image: *const c_void) -> Res;
     fn cuModuleUnload(m: Ptr) -> Res;
@@ -105,9 +104,12 @@ impl Device {
         Ok((f, t))
     }
 }
-impl Drop for Device {
-    fn drop(&mut self) { let _ = self.ctx; unsafe { cuDevicePrimaryCtxRelease_v2(self.dev); } }
+impl Device {
+    /// Torna o contexto corrente na thread chamadora.
+    pub fn make_current(&self) -> Result<()> { unsafe { ck(cuCtxSetCurrent(self.ctx)) } }
 }
+// Sem Drop: o contexto primario vive ate o fim do processo. Soltar a referencia destroi o contexto
+// quando a ultima morre, e Stream/Module/DevBuf que ainda existirem dao access violation.
 
 /// A loaded cubin. Functions stay valid while the module lives.
 pub struct Module(Ptr);

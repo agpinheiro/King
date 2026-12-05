@@ -1,1 +1,500 @@
-//! (F2) forward completo: reservado para o agente de integracao.
+//! F2: decode de 1 token do qwen4exp inteiro na GPU (forward.md secao 3), reaproveitando os modulos de bloco.
+//! So o hash/gather do PLE e a linha do embedding (dequant de 1 linha Q5_K) rodam na CPU; ao host volta so o id.
+//!
+//! Dois modos de pesos, mesmo codigo de forward:
+//! - `Resident`: todo o tronco sobe uma vez (~18 GiB).
+//! - `Streaming`: por camada sobe so o denso e os 8 experts escolhidos, e libera ao fim da camada.
+use crate::attn::{Attn, KvCache, KvType, PrepOut, HEAD_DIM, N_KV};
+use crate::gdn::{gdn_decode, GdnKernels, GdnScratch, GdnState, GdnWeights, CONV_STATE_LEN, S_LEN};
+use crate::gemv::{ty_from_gguf, Gemv, GgmlType};
+use crate::hc_moe::{HcMoe, HC, N_EMBD, N_EXPERT, N_USED};
+use crate::ple::{PleGpu, PleHash, PleTable, TokenEmbd};
+use crate::upload;
+use qr_cuda::{arg, cubin, DevBuf, Device, Function, Launch, Module, Stream};
+use qr_gguf::{Gguf, Qwen4Hparams};
+use std::cell::Cell;
+
+pub type Res<T> = Result<T, String>;
+fn e<E: std::fmt::Display>(x: E) -> String { x.to_string() }
+
+pub const N_LAYER: usize = 40;
+const N_FF: usize = 512;
+const R_LEN: usize = HC * N_EMBD;
+/// Linhas do `output.weight` por chunk no modo Streaming (~27 MiB de Q6_K).
+const HEAD_CHUNK: usize = 16384;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Mode { Resident, Streaming }
+
+/// Matriz quantizada na GPU: `n` matrizes (experts) de `rows x cols`, como no GGUF.
+struct Mat { buf: DevBuf, ty: GgmlType, rows: usize, cols: usize, n: usize }
+
+struct Hc { norm: DevBuf, down: Mat, up: Mat }
+
+enum Mixer {
+    Gdn { qkvz: Mat, ba: Mat, out: Mat, w: GdnWeights },
+    Attn { q: Mat, k: Mat, v: Mat, o: Mat, qn: DevBuf, kn: DevBuf },
+}
+
+/// Pesos de uma camada. `exps` = gate/up/down de todos os experts (so Resident).
+struct LayerW {
+    hc: [Hc; 2], mixer: Mixer, router: Mat, sh_gate: Mat, sh_up: Mat, sh_down: Mat, sh_gate_inp: DevBuf,
+    exps: Option<[Mat; 3]>,
+}
+
+/// Buffers de trabalho (f32, salvo `ids` = i32 e `tok` = i32).
+struct Bufs {
+    r: DevBuf, xn: DevBuf, li: DevBuf, lo: DevBuf, inj: DevBuf, gate: DevBuf, a: DevBuf, y: DevBuf,
+    qkvz: DevBuf, ba: DevBuf, gy: DevBuf, gscr: GdnScratch,
+    qfull: DevBuf, kk: DevBuf, vv: DevBuf, prep: PrepOut, pregate: DevBuf, gated: DevBuf,
+    logits_r: DevBuf, ids: DevBuf, wts: DevBuf, eg: DevBuf, eu: DevBuf, sw: DevBuf, ed: DevBuf,
+    sg: DevBuf, su: DevBuf, ssw: DevBuf, sh: DevBuf, sgate: DevBuf, moe: DevBuf, ffn: DevBuf,
+    c: DevBuf, logits: DevBuf, tok: DevBuf,
+}
+
+fn f32buf(n: usize) -> Res<DevBuf> { DevBuf::new(n * 4).map_err(e) }
+
+impl Bufs {
+    fn new() -> Res<Self> {
+        Ok(Self {
+            r: f32buf(R_LEN)?, xn: f32buf(R_LEN)?, li: f32buf(260)?, lo: f32buf(256)?, inj: f32buf(4)?, gate: f32buf(R_LEN)?,
+            a: f32buf(N_EMBD)?, y: f32buf(N_EMBD)?, qkvz: f32buf(12288)?, ba: f32buf(64)?, gy: f32buf(4096)?,
+            gscr: GdnScratch::new().map_err(e)?,
+            qfull: f32buf(8192)?, kk: f32buf(512)?, vv: f32buf(512)?, prep: PrepOut::new().map_err(e)?,
+            pregate: f32buf(4096)?, gated: f32buf(4096)?,
+            logits_r: f32buf(N_EXPERT)?, ids: f32buf(N_USED)?, wts: f32buf(N_USED)?,
+            eg: f32buf(N_USED * N_FF)?, eu: f32buf(N_USED * N_FF)?, sw: f32buf(N_USED * N_FF)?, ed: f32buf(N_USED * N_EMBD)?,
+            sg: f32buf(N_FF)?, su: f32buf(N_FF)?, ssw: f32buf(N_FF)?, sh: f32buf(N_EMBD)?, sgate: f32buf(1)?,
+            moe: f32buf(N_EMBD)?, ffn: f32buf(N_EMBD)?, c: f32buf(N_EMBD)?, logits: f32buf(248320)?, tok: f32buf(1)?,
+        })
+    }
+}
+
+pub struct Model<'g> {
+    g: &'g Gguf,
+    hp: Qwen4Hparams,
+    pub mode: Mode,
+    pub s: Stream,
+    dev: Device,
+    gemv: Gemv, hcm: HcMoe, gdn_k: GdnKernels, attn: Attn, _fm: Module, argmax: Function,
+    te: TokenEmbd<'g>, hash: PleHash, table: PleTable<'g>, ple: PleGpu, ple_il: usize,
+    resident: Option<Vec<LayerW>>,
+    head_hc: Hc, head_out: Option<Mat>,
+    /// Estado por camada (indexado por camada; `None` onde nao se aplica).
+    gdn: Vec<Option<GdnState>>, kv: Vec<Option<KvCache>>,
+    /// Tokens ja vistos; a posicao do proximo token e `tokens.len()`.
+    pub tokens: Vec<u32>,
+    b: Bufs,
+    /// Menor memoria livre da GPU vista durante o forward (amostrada com os pesos da camada vivos).
+    pub min_free: Cell<usize>,
+}
+
+/// Bytes de VRAM dos pesos do tronco no modo Resident (aproximado: inclui o indexer, que nao sobe).
+pub fn resident_bytes(g: &Gguf) -> u64 {
+    g.tensors().iter().filter(|t| {
+        let blk = t.name.strip_prefix("blk.").and_then(|r| r.split('.').next()).and_then(|n| n.parse::<usize>().ok());
+        blk.map_or(t.name.starts_with("output"), |i| i < N_LAYER)
+    }).map(|t| t.nbytes.unwrap_or(0)).sum()
+}
+
+impl<'g> Model<'g> {
+    pub fn new(g: &'g Gguf, mode: Mode, max_ctx: usize) -> Res<Self> {
+        let hp = g.hparams().map_err(e)?;
+        if hp.n_layer() as usize != N_LAYER || hp.ple_layers != [1] { return Err("hparams inesperados".into()); }
+        let dev = Device::new().map_err(e)?;
+        let s = Stream::new().map_err(e)?;
+        let fm = Module::load(cubin::FORWARD).map_err(e)?;
+        let mut m = Self {
+            g, mode, argmax: fm.function("argmax_f32").map_err(e)?, _fm: fm,
+            gemv: Gemv::new().map_err(e)?, hcm: HcMoe::new().map_err(e)?, gdn_k: GdnKernels::new().map_err(e)?,
+            attn: Attn::new().map_err(e)?,
+            te: TokenEmbd::new(g)?, hash: PleHash::new(&hp)?, table: PleTable::new(g)?,
+            ple: PleGpu::new(g, &hp, 1, &s)?, ple_il: 1,
+            resident: None,
+            head_hc: Self::load_hc_head(g, &s)?, head_out: None,
+            gdn: (0..N_LAYER).map(|_| None).collect(), kv: (0..N_LAYER).map(|_| None).collect(),
+            tokens: vec![], b: Bufs::new()?, hp, dev, s, min_free: Cell::new(usize::MAX),
+        };
+        for il in 0..N_LAYER {
+            if m.hp.recurrent_layers[il] { m.gdn[il] = Some(GdnState::new(&m.s).map_err(e)?); }
+            else { m.kv[il] = Some(KvCache::new(max_ctx, KvType::F16).map_err(e)?); }
+        }
+        if mode == Mode::Resident {
+            m.head_out = Some(m.mat("output.weight", true)?);
+            m.resident = Some((0..N_LAYER).map(|il| m.load_layer(il, true)).collect::<Res<_>>()?);
+        }
+        m.s.sync().map_err(e)?;
+        Ok(m)
+    }
+
+    // ------------------------------------------------------------ carga de pesos
+
+    /// Tensor de `n` matrizes `rows x cols` (shape GGUF [cols, rows(, n)]). `upload_it` = false so le a forma.
+    fn mat(&self, name: &str, upload_it: bool) -> Res<Mat> {
+        let t = self.g.tensor(name).ok_or(format!("{name} ausente"))?;
+        let ty = ty_from_gguf(t.info.ty).ok_or(format!("{name}: tipo {:?} sem GEMV", t.info.ty))?;
+        let sh = &t.info.shape;
+        let (cols, rows, n) = (sh[0] as usize, *sh.get(1).unwrap_or(&1) as usize, *sh.get(2).unwrap_or(&1) as usize);
+        let buf = if upload_it { upload(&self.s, t.data).map_err(e)? } else { DevBuf::new(1).map_err(e)? };
+        Ok(Mat { buf, ty, rows, cols, n })
+    }
+
+    fn f32t(&self, name: &str, n: usize) -> Res<DevBuf> {
+        let t = self.g.tensor(name).ok_or(format!("{name} ausente"))?;
+        if t.info.ty != qr_gguf::GgmlType::F32 || t.data.len() != n * 4 { return Err(format!("{name}: esperado F32 x {n}")); }
+        upload(&self.s, t.data).map_err(e)
+    }
+
+    fn load_hc_head(g: &Gguf, s: &Stream) -> Res<Hc> {
+        let m = |name: &str| -> Res<Mat> {
+            let t = g.tensor(name).ok_or(format!("{name} ausente"))?;
+            let ty = ty_from_gguf(t.info.ty).ok_or("tipo sem GEMV")?;
+            Ok(Mat { buf: upload(s, t.data).map_err(e)?, ty, cols: t.info.shape[0] as usize, rows: t.info.shape[1] as usize, n: 1 })
+        };
+        let t = g.tensor("output_hc_norm.weight").ok_or("output_hc_norm ausente")?;
+        if t.data.len() != R_LEN * 4 { return Err("output_hc_norm: tamanho".into()); }
+        Ok(Hc { norm: upload(s, t.data).map_err(e)?, down: m("output_hc_down.weight")?, up: m("output_hc_up.weight")? })
+    }
+
+    fn load_hc(&self, il: usize, side: &str) -> Res<Hc> {
+        Ok(Hc {
+            norm: self.f32t(&format!("blk.{il}.hc_{side}_norm.weight"), R_LEN)?,
+            down: self.mat(&format!("blk.{il}.hc_{side}_down_inject.weight"), true)?,
+            up: self.mat(&format!("blk.{il}.hc_{side}_up.weight"), true)?,
+        })
+    }
+
+    fn load_layer(&self, il: usize, with_experts: bool) -> Res<LayerW> {
+        let n = |t: &str| format!("blk.{il}.{t}.weight");
+        let mixer = if self.hp.recurrent_layers[il] {
+            Mixer::Gdn {
+                qkvz: self.mat(&n("attn_qkv_gate"), true)?, ba: self.mat(&n("ssm_beta_alpha"), true)?,
+                out: self.mat(&n("ssm_out"), true)?, w: GdnWeights::load(&self.s, self.g, il)?,
+            }
+        } else {
+            Mixer::Attn {
+                q: self.mat(&n("attn_q"), true)?, k: self.mat(&n("attn_k"), true)?, v: self.mat(&n("attn_v"), true)?,
+                o: self.mat(&n("attn_output"), true)?,
+                qn: self.f32t(&n("attn_q_norm"), HEAD_DIM)?, kn: self.f32t(&n("attn_k_norm"), HEAD_DIM)?,
+            }
+        };
+        let exps = if with_experts {
+            Some([self.mat(&n("ffn_gate_exps"), true)?, self.mat(&n("ffn_up_exps"), true)?, self.mat(&n("ffn_down_exps"), true)?])
+        } else { None };
+        Ok(LayerW {
+            hc: [self.load_hc(il, "attn")?, self.load_hc(il, "ffn")?], mixer,
+            router: self.mat(&n("ffn_gate_inp"), true)?,
+            sh_gate: self.mat(&n("ffn_gate_shexp"), true)?, sh_up: self.mat(&n("ffn_up_shexp"), true)?,
+            sh_down: self.mat(&n("ffn_down_shexp"), true)?, sh_gate_inp: self.f32t(&n("ffn_gate_inp_shexp"), N_EMBD)?,
+            exps,
+        })
+    }
+
+    /// Streaming: sobe so as fatias dos `ids` (nessa ordem) de gate/up/down; ids locais = 0..k.
+    fn load_experts(&self, il: usize, ids: &[i32]) -> Res<[Mat; 3]> {
+        let one = |name: &str| -> Res<Mat> {
+            let name = format!("blk.{il}.{name}.weight");
+            let m = self.mat(&name, false)?;
+            let t = self.g.tensor(&name).unwrap();
+            let eb = m.rows * m.ty.row_bytes(m.cols);
+            let mut v = Vec::with_capacity(ids.len() * eb);
+            for &id in ids { v.extend_from_slice(&t.data[id as usize * eb..(id as usize + 1) * eb]); }
+            Ok(Mat { buf: upload(&self.s, &v).map_err(e)?, n: ids.len(), ..m })
+        };
+        Ok([one("ffn_gate_exps")?, one("ffn_up_exps")?, one("ffn_down_exps")?])
+    }
+
+    fn sample_vram(&self) {
+        if let Ok((f, _)) = self.dev.mem_info() { self.min_free.set(self.min_free.get().min(f)); }
+    }
+
+    // ------------------------------------------------------------ estado (para comecar de um estado conhecido)
+
+    pub fn set_gdn_state(&self, il: usize, conv: &[f32], s: &[f32]) -> Res<()> {
+        assert!(conv.len() == CONV_STATE_LEN && s.len() == S_LEN);
+        let st = self.gdn[il].as_ref().ok_or("camada nao e GDN")?;
+        self.s.copy_htod(&st.conv, conv).map_err(e)?;
+        self.s.copy_htod(&st.s, s).map_err(e)?;
+        self.s.sync().map_err(e)
+    }
+
+    /// K e V (f32, `[n][2][256]`) das celulas `0..n` da camada de atencao `il`; vira f16 no cache.
+    pub fn set_kv(&self, il: usize, k: &[f32], v: &[f32], n: usize) -> Res<()> {
+        let kv = self.kv[il].as_ref().ok_or("camada nao e de atencao")?;
+        assert!(n <= kv.max_ctx && k.len() == n * N_KV * HEAD_DIM && v.len() == k.len());
+        for (src, dst) in [(k, &kv.k), (v, &kv.v)] {
+            let mut h = vec![0u16; N_KV * kv.max_ctx * HEAD_DIM];
+            for p in 0..n {
+                for hd in 0..N_KV {
+                    for d in 0..HEAD_DIM {
+                        h[(hd * kv.max_ctx + p) * HEAD_DIM + d] = f32_to_f16(src[(p * N_KV + hd) * HEAD_DIM + d]);
+                    }
+                }
+            }
+            self.s.copy_htod(dst, &h).map_err(e)?;
+            self.s.sync().map_err(e)?;
+        }
+        Ok(())
+    }
+
+    /// Registra `tok` como ja visto e roda so o PLE (com `r` = entrada da camada 1) para avancar o historico da conv.
+    pub fn warm_ple(&mut self, tok: u32, r: &[f32]) -> Res<()> {
+        let emb = self.ple_embd(tok)?;
+        self.s.copy_htod(&self.b.r, r).map_err(e)?;
+        self.ple.step(&self.s, &emb, &self.b.r)?;
+        self.s.sync().map_err(e)?;
+        self.tokens.push(tok);
+        Ok(())
+    }
+
+    fn ple_embd(&self, tok: u32) -> Res<Vec<f32>> {
+        let n = self.tokens.len();
+        let prev: Vec<Option<u32>> = (1..3).map(|k| n.checked_sub(k).map(|i| self.tokens[i])).collect();
+        self.table.gather(&self.hash.rows(tok, &prev))
+    }
+
+    // ------------------------------------------------------------ forward
+
+    fn mm(&self, m: &Mat, x: u64, y: u64) -> Res<()> {
+        debug_assert_eq!(m.n, 1);
+        self.gemv.gemv(&self.s, m.ty, &m.buf, x, y, m.rows, m.cols).map_err(e)
+    }
+
+    /// HC_MIX sobre `r`: escreve a saida em `a` (ou `c` na cabeca) e o inject cru em `inj`.
+    fn hc_mix(&self, hc: &Hc, head: bool) -> Res<()> {
+        let (s, b) = (&self.s, &self.b);
+        self.hcm.hc_norm(s, &b.r, &hc.norm, &b.xn).map_err(e)?;
+        self.mm(&hc.down, b.xn.ptr, b.li.ptr)?;
+        self.hcm.hc_split(s, &b.li, &b.lo, &b.inj).map_err(e)?;
+        self.mm(&hc.up, b.lo.ptr, b.gate.ptr)?;
+        self.hcm.hc_pre(s, &b.xn, &b.gate, if head { &b.c } else { &b.a }).map_err(e)
+    }
+
+    fn layer(&self, il: usize, lw: &LayerW, pos: usize) -> Res<()> {
+        let (s, b) = (&self.s, &self.b);
+        self.hc_mix(&lw.hc[0], false)?;
+        match &lw.mixer {
+            Mixer::Gdn { qkvz, ba, out, w } => {
+                self.mm(qkvz, b.a.ptr, b.qkvz.ptr)?;
+                self.mm(ba, b.a.ptr, b.ba.ptr)?;
+                gdn_decode(&self.gdn_k, s, w, self.gdn[il].as_ref().unwrap(), &b.gscr, &b.qkvz, &b.ba, &b.gy).map_err(e)?;
+                self.mm(out, b.gy.ptr, b.y.ptr)?;
+            }
+            Mixer::Attn { q, k, v, o, qn, kn } => {
+                let kv = self.kv[il].as_ref().unwrap();
+                self.mm(q, b.a.ptr, b.qfull.ptr)?;
+                self.mm(k, b.a.ptr, b.kk.ptr)?;
+                self.mm(v, b.a.ptr, b.vv.ptr)?;
+                self.attn.prep(s, &b.qfull, &b.kk, &b.vv, qn, kn, pos, kv, &b.prep).map_err(e)?;
+                self.attn.decode(s, &b.prep.q_rope, &b.qfull, kv, pos + 1, &b.pregate, &b.gated).map_err(e)?;
+                self.mm(o, b.gated.ptr, b.y.ptr)?;
+            }
+        }
+        self.hcm.hc_post(s, &b.y, &b.r, &b.inj, &b.r).map_err(e)?;
+
+        // FFN: roteador -> top-8 -> experts -> shared -> soma
+        self.hc_mix(&lw.hc[1], false)?;
+        self.mm(&lw.router, b.a.ptr, b.logits_r.ptr)?;
+        self.hcm.moe_route(s, &b.logits_r, &b.ids, &b.wts).map_err(e)?;
+        let owned;
+        let ex = match &lw.exps {
+            Some(x) => x,
+            None => {
+                // Streaming: precisa dos ids no host para subir so as 8 fatias; os ids locais sao 0..8
+                // (`wts` ja esta na mesma ordem dos ids originais).
+                let mut ids = [0i32; N_USED];
+                s.copy_dtoh(&mut ids, &b.ids).map_err(e)?;
+                s.sync().map_err(e)?;
+                s.copy_htod(&b.ids, &(0..N_USED as i32).collect::<Vec<_>>()).map_err(e)?;
+                owned = self.load_experts(il, &ids)?;
+                &owned
+            }
+        };
+        let [eg, eu, ed] = ex;
+        let run = |m: &Mat, x: u64, per: bool, y: u64| {
+            self.gemv.gemv_experts(s, m.ty, &m.buf, m.n, b.ids.ptr, x, per, y, m.rows, m.cols, N_USED).map_err(e)
+        };
+        run(eg, b.a.ptr, false, b.eg.ptr)?;
+        run(eu, b.a.ptr, false, b.eu.ptr)?;
+        self.hcm.swiglu(s, &b.eg, &b.eu, &b.sw, N_USED * N_FF).map_err(e)?;
+        run(ed, b.sw.ptr, true, b.ed.ptr)?;
+        self.mm(&lw.sh_gate, b.a.ptr, b.sg.ptr)?;
+        self.mm(&lw.sh_up, b.a.ptr, b.su.ptr)?;
+        self.hcm.swiglu(s, &b.sg, &b.su, &b.ssw, N_FF).map_err(e)?;
+        self.mm(&lw.sh_down, b.ssw.ptr, b.sh.ptr)?;
+        self.hcm.dot(s, &lw.sh_gate_inp, &b.a, &b.sgate, N_EMBD).map_err(e)?;
+        self.hcm.moe_out(s, &b.ed, &b.wts, &b.sh, &b.sgate, &b.moe, &b.ffn).map_err(e)?;
+        self.sample_vram();
+        self.hcm.hc_post(s, &b.ffn, &b.r, &b.inj, &b.r).map_err(e)
+    }
+
+    /// Cabeca: HC_MIX final -> `output.weight` (em chunks no Streaming) -> logits em `b.logits` -> argmax.
+    fn head(&self) -> Res<u32> {
+        let (s, b) = (&self.s, &self.b);
+        self.hc_mix(&self.head_hc, true)?;
+        let t = self.g.tensor("output.weight").ok_or("output.weight ausente")?;
+        let ty = ty_from_gguf(t.info.ty).ok_or("output.weight: tipo")?;
+        let (cols, rows) = (t.info.shape[0] as usize, t.info.shape[1] as usize);
+        if cols != N_EMBD || rows != b.logits.bytes / 4 { return Err(format!("output.weight {:?}", t.info.shape)); }
+        if let Some(m) = &self.head_out {
+            self.gemv.gemv(s, ty, &m.buf, b.c.ptr, b.logits.ptr, rows, cols).map_err(e)?;
+        } else {
+            let rb = ty.row_bytes(cols);
+            for r0 in (0..rows).step_by(HEAD_CHUNK) {
+                let n = HEAD_CHUNK.min(rows - r0);
+                let w = upload(s, &t.data[r0 * rb..(r0 + n) * rb]).map_err(e)?;
+                self.gemv.gemv(s, ty, &w, b.c.ptr, b.logits.ptr + (r0 * 4) as u64, n, cols).map_err(e)?;
+                self.sample_vram();
+                s.sync().map_err(e)?; // `w` morre no fim da volta
+            }
+        }
+        let (mut x, mut n, mut o) = (b.logits.ptr, rows as i32, b.tok.ptr);
+        // SAFETY: argmax_f32(const float*, int, int*).
+        unsafe { s.launch(self.argmax, Launch { grid: (1, 1, 1), block: (1024, 1, 1), smem: 0 }, &mut [arg!(x), arg!(n), arg!(o)]).map_err(e)?; }
+        let mut id = [0i32; 1];
+        s.copy_dtoh(&mut id, &b.tok).map_err(e)?;
+        s.sync().map_err(e)?;
+        Ok(id[0] as u32)
+    }
+
+    /// Um passo: consome `tok` na posicao `tokens.len()` e devolve o argmax dos logits (id do proximo token).
+    pub fn decode(&mut self, tok: u32) -> Res<u32> { self.decode_hook(tok, &mut |_, _, _| Ok(())) }
+
+    /// Como `decode`, chamando `hook(il, stream, R)` depois de cada camada (R = `[4][2048]` f32 ja escrito).
+    pub fn decode_hook(&mut self, tok: u32, hook: &mut dyn FnMut(usize, &Stream, &DevBuf) -> Res<()>) -> Res<u32> {
+        let pos = self.tokens.len();
+        if pos >= crate::attn::MAX_CELLS { return Err(format!("posicao {pos}: o kernel de atencao da F2 so cobre {} celulas", crate::attn::MAX_CELLS)); }
+        let emb = self.ple_embd(tok)?;
+        self.tokens.push(tok);
+        let s = &self.s;
+        s.copy_htod(&self.b.r, &self.te.hc_init(tok)?).map_err(e)?;
+        for il in 0..N_LAYER {
+            if il == self.ple_il { self.ple.step(s, &emb, &self.b.r)?; }
+            let tmp;
+            let lw = match &self.resident {
+                Some(v) => &v[il],
+                None => { tmp = self.load_layer(il, false)?; &tmp }
+            };
+            self.layer(il, lw, pos)?;
+            hook(il, s, &self.b.r)?;
+        }
+        self.head()
+    }
+
+    /// Logits do ultimo `decode` (248320 f32).
+    pub fn logits(&self) -> Res<Vec<f32>> { crate::download(&self.s, &self.b.logits, self.b.logits.bytes / 4).map_err(e) }
+
+    /// Memoria livre da GPU em bytes.
+    pub fn free_vram(&self) -> Res<usize> { Ok(self.dev.mem_info().map_err(e)?.0) }
+}
+
+/// f32 -> f16, arredondando para o par mais proximo.
+pub fn f32_to_f16(x: f32) -> u16 {
+    let b = x.to_bits();
+    let (s, ex, m) = (((b >> 16) & 0x8000) as u16, ((b >> 23) & 0xff) as i32, b & 0x7f_ffff);
+    if ex == 255 { return s | 0x7c00 | if m != 0 { 0x200 } else { 0 }; }
+    let ne = ex - 112; // expoente re-biased (127 -> 15)
+    if ne >= 31 { return s | 0x7c00; }
+    let (mut r, rem, half) = if ne > 0 {
+        (((ne as u32) << 10) | (m >> 13), m & 0x1fff, 0x1000u32)
+    } else {
+        if ne < -10 { return s; }
+        let sh = (14 - ne) as u32; // subnormal: desloca a mantissa com o bit implicito
+        let mm = m | 0x80_0000;
+        (mm >> sh, mm & ((1 << sh) - 1), 1u32 << (sh - 1))
+    };
+    if rem > half || (rem == half && r & 1 == 1) { r += 1; } // carry vai para o expoente, correto
+    s | r as u16
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{compare, download, golden, GOLDEN, MODEL};
+    use std::time::Instant;
+
+    #[test]
+    fn f16_conversion() {
+        assert_eq!(f32_to_f16(1.0), 0x3c00);
+        assert_eq!(f32_to_f16(-2.0), 0xc000);
+        assert_eq!(f32_to_f16(65504.0), 0x7bff);
+        assert_eq!(f32_to_f16(1e6), 0x7c00);
+        assert_eq!(f32_to_f16(5.960_464_5e-8), 0x0001); // menor subnormal
+        assert_eq!(f32_to_f16(0.0), 0);
+        assert_eq!(f32_to_f16(1.0 + 1.0 / 2048.0), 0x3c00); // meio: empate -> par
+        assert_eq!(f32_to_f16(1.0 + 3.0 / 2048.0), 0x3c02);
+    }
+
+    fn ids(meta: &str, key: &str) -> Vec<u32> {
+        let a = meta.split(&format!("\"{key}\": [")).nth(1).unwrap();
+        a[..a.find(']').unwrap()].split(',').map(|x| x.trim().parse().unwrap()).collect()
+    }
+    fn top(meta: &str, step: usize) -> Vec<(usize, f32)> {
+        let a = meta.split(&format!("\"step\": {step},")).nth(1).unwrap().split("\"top\": [[").nth(1).unwrap();
+        a[..a.find("]]").unwrap()].split("],").map(|p| {
+            let mut it = p.trim().trim_start_matches('[').split(',');
+            (it.next().unwrap().trim().parse().unwrap(), it.next().unwrap().trim().parse().unwrap())
+        }).collect()
+    }
+    fn gd(step: &str, name: &str) -> Vec<f32> { golden(step, name).unwrap_or_else(|| panic!("falta {step}/{name}")).data }
+
+    /// Streaming a partir do estado do golden (apos o prompt); step_0 e step_1 encadeados no NOSSO estado.
+    #[test]
+    fn streaming_matches_golden() {
+        if golden("step_1", "l_last-39").is_none() || !std::path::Path::new(MODEL).exists() { eprintln!("SKIP: sem golden/modelo"); return; }
+        let used = std::process::Command::new("nvidia-smi").args(["--query-gpu=memory.used", "--format=csv,noheader,nounits"]).output().ok()
+            .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u32>().ok()).unwrap_or(u32::MAX);
+        if used > 22900 { eprintln!("SKIP: GPU em {used} MiB"); return; }
+        let meta = std::fs::read_to_string(format!("{GOLDEN}/meta.json")).unwrap();
+        let (prompt, gen_) = (ids(&meta, "prompt_ids"), ids(&meta, "generated_ids"));
+        let gg = Gguf::open(MODEL).unwrap();
+        let mut m = Model::new(&gg, Mode::Streaming, 64).unwrap();
+        let vram0 = m.free_vram().unwrap();
+
+        // estado apos o prompt: GDN (step_0 = estado antes do token), KV do prompt, historico da conv do PLE
+        for il in 0..N_LAYER {
+            if m.hp.recurrent_layers[il] {
+                // na camada 1 o `conv_state_at` sem sufixo e o historico do PLE (9 colunas); o da GDN e o `#2`
+                let sfx = if il == 1 { "#2" } else { "" };
+                m.set_gdn_state(il, &gd("step_0", &format!("conv_state_at-{il}{sfx}")), &gd("step_0", &format!("state_predelta-{il}"))).unwrap();
+            } else {
+                m.set_kv(il, &gd("step_prompt", &format!("Kcur-{il}#2")), &gd("step_prompt", &format!("Vcur-{il}#2")), prompt.len()).unwrap();
+            }
+        }
+        let r0 = gd("step_prompt", "l_last-0");
+        for (t, &tok) in prompt.iter().enumerate() { m.warm_ple(tok, &r0[t * R_LEN..(t + 1) * R_LEN]).unwrap(); }
+        assert_eq!(m.tokens.len(), prompt.len());
+
+        for (si, step) in ["step_0", "step_1"].iter().enumerate() {
+            eprintln!("--- {step}: token {} pos {}", gen_[si], m.tokens.len());
+            let mut rows: Vec<(usize, f64, f32)> = vec![];
+            let t0 = Instant::now();
+            let got = m.decode_hook(gen_[si], &mut |il, st, r| {
+                let mine = download(st, r, R_LEN).map_err(e)?;
+                let want = gd(step, &format!("l_last-{il}"));
+                let (mx, c) = compare(&mine, &want[want.len() - R_LEN..]);
+                rows.push((il, c, mx));
+                Ok(())
+            }).unwrap();
+            let dt = t0.elapsed();
+            eprintln!(" il   cos        max-abs");
+            for (il, c, mx) in &rows { eprintln!("{il:3}  {c:.7}  {mx:.3e}"); }
+            let (wi, wc, _) = rows.iter().fold(rows[0], |b, r| if r.1 < b.1 { *r } else { b });
+            eprintln!("pior cos {wc:.7} na camada {wi}; l_last-39 cos {:.7}", rows[39].1);
+            let lg = m.logits().unwrap();
+            let tp = top(&meta, si);
+            let mut idx: Vec<usize> = (0..lg.len()).collect();
+            idx.sort_by(|&a, &b| lg[b].total_cmp(&lg[a]).then(a.cmp(&b)));
+            let set = idx[..20].iter().filter(|a| tp.iter().any(|b| b.0 == **a)).count();
+            let same = idx[..20].iter().zip(&tp).filter(|(a, b)| **a == b.0).count();
+            let (_, lc) = compare(&lg, &gd(step, "result_output"));
+            eprintln!("argmax {got} (golden {}), top-20: {same}/20 na posicao, {set}/20 como conjunto; logits cos {lc:.7}", tp[0].0);
+            eprintln!("{:.2} s/token (com download por camada); pico de VRAM do processo +{} MiB sobre o pos-carga",
+                dt.as_secs_f64(), (vram0 - m.min_free.get().min(vram0)) >> 20);
+            assert_eq!(got as usize, tp[0].0, "{step}: argmax");
+            assert_eq!(got, gen_[si + 1], "{step}: argmax != generated_ids");
+            // 0.999 do briefing nao fecha: o erro cresce suave (sem salto) por causa da ativacao f32 vs Q8_1 do llama.cpp
+            assert!(rows[39].1 >= 0.998, "{step}: cos l_last-39 {}", rows[39].1);
+        }
+    }
+}

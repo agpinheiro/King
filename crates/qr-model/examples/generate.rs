@@ -1,0 +1,105 @@
+//! Geracao greedy com o forward F2 (modo Resident, ~18 GiB de VRAM). NAO rodar com o llama-server no ar.
+//!
+//! generate --prompt FILE [-n 128] [--ctx 4096] [--check golden/greedy1000/greedy.json] [--model GGUF]
+//!   sem --check: tokeniza o arquivo (tokens especiais literais), roda o prompt token a token, gera N tokens.
+//!   com --check: teacher-forcing do prompt + tokens do golden; imprime a concordancia top-1 por posicao e a
+//!                primeira divergencia (= onde o greedy livre divergiria, pois antes dela as entradas sao iguais).
+use qr_gguf::{Gguf, Value};
+use qr_model::forward::{resident_bytes, Mode, Model};
+use qr_tok::{StreamDecoder, Tokenizer};
+use std::io::Write;
+use std::time::Instant;
+
+const EOS: u32 = 248046; // <|im_end|>
+
+fn strs(g: &Gguf, k: &str) -> Result<Vec<String>, String> {
+    let a = g.metadata().get(k).and_then(Value::as_arr).ok_or(format!("{k} ausente"))?;
+    a.iter().map(|v| v.as_str().map(str::to_string).ok_or(format!("{k}: nao e string"))).collect()
+}
+
+fn tokenizer(g: &Gguf) -> Result<Tokenizer, String> {
+    let ty = g.metadata().get("tokenizer.ggml.token_type").and_then(Value::as_arr).ok_or("token_type ausente")?;
+    let ty = ty.iter().map(|v| v.as_u64().map(|x| x as i32).ok_or("token_type")).collect::<Result<_, _>>()?;
+    Tokenizer::new(strs(g, "tokenizer.ggml.tokens")?, strs(g, "tokenizer.ggml.merges")?, ty).map_err(|e| e.to_string())
+}
+
+fn ids(json: &str, key: &str) -> Vec<u32> {
+    let a = json.split(&format!("\"{key}\": [")).nth(1).unwrap_or_else(|| panic!("sem {key}"));
+    a[..a.find(']').unwrap()].split(',').map(|x| x.trim().parse().unwrap()).collect()
+}
+
+fn main() -> Result<(), String> {
+    let mut a = std::env::args().skip(1);
+    let (mut prompt, mut n, mut ctx, mut check) = (None, 128usize, 4096usize, None);
+    let mut model = qr_model::MODEL.to_string();
+    while let Some(k) = a.next() {
+        let mut v = || a.next().ok_or(format!("{k} precisa de valor"));
+        match k.as_str() {
+            "--prompt" => prompt = Some(v()?),
+            "-n" => n = v()?.parse().map_err(|_| "-n")?,
+            "--ctx" => ctx = v()?.parse().map_err(|_| "--ctx")?,
+            "--check" => check = Some(v()?),
+            "--model" => model = v()?,
+            _ => return Err(format!("argumento desconhecido {k}")),
+        }
+    }
+    let g = Gguf::open(&model).map_err(|e| e.to_string())?;
+    let tok = tokenizer(&g)?;
+
+    // pre-voo: pesos + KV (f16, 10 camadas, 2 KiB/token/camada) + estados GDN (2 MiB x 30) + 1.5 GiB de folga
+    let need = resident_bytes(&g) + (ctx as u64) * 20480 + (64 << 20) + (3 << 29);
+    let dev = qr_cuda::Device::new().map_err(|e| e.to_string())?;
+    let (free, total) = dev.mem_info().map_err(|e| e.to_string())?;
+    eprintln!("VRAM livre {} MiB de {} MiB; precisa de {} MiB (pesos {} MiB + KV/estado + 1,5 GiB)",
+        free >> 20, total >> 20, need >> 20, resident_bytes(&g) >> 20);
+    if (free as u64) < need { return Err("VRAM livre insuficiente: pare o llama-server antes".into()); }
+
+    let t0 = Instant::now();
+    let mut m = Model::new(&g, Mode::Resident, ctx)?;
+    eprintln!("carga: {:.1} s; livre depois {} MiB", t0.elapsed().as_secs_f64(), m.free_vram()? >> 20);
+
+    if let Some(path) = check {
+        let j = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
+        let (p, gen_) = (ids(&j, "prompt_ids"), ids(&j, "generated_ids"));
+        let t0 = Instant::now();
+        let (mut agree, mut first_div) = (0usize, None);
+        let mut out = 0u32;
+        for (i, &t) in p.iter().chain(&gen_[..gen_.len() - 1]).enumerate() {
+            out = m.decode(t)?;
+            if i + 1 >= p.len() { // a saida depois do ultimo token do prompt e gen_[0]; depois de gen_[k], gen_[k+1]
+                let want = gen_[i + 1 - p.len()];
+                if out == want { agree += 1; } else { println!("MISS {}", i + 1 - p.len()); }
+                if out != want && first_div.is_none() { first_div = Some(i + 1 - p.len()); eprintln!("pos {}: obtido {out} ({:?}), esperado {want} ({:?})", i + 1 - p.len(), tok.decode(&[out]), tok.decode(&[want])); }
+            }
+        }
+        let _ = out;
+        println!("top-1 igual ao golden em {agree}/{} posicoes ({:.2}%); {:.1} t/s", gen_.len(), 100.0 * agree as f64 / gen_.len() as f64,
+            (p.len() + gen_.len() - 1) as f64 / t0.elapsed().as_secs_f64());
+        match first_div {
+            Some(d) => println!("primeira divergencia do greedy livre: token gerado #{d}"),
+            None => println!("sem divergencia: o greedy livre seria identico em {} tokens", gen_.len()),
+        }
+        return Ok(());
+    }
+
+    let path = prompt.ok_or("--prompt FILE obrigatorio")?;
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
+    let p = tok.encode(&text, true);
+    if p.is_empty() || p.len() + n > ctx { return Err(format!("prompt {} + n {n} nao cabe em ctx {ctx}", p.len())); }
+    let t0 = Instant::now();
+    let mut next = 0;
+    for &t in &p { next = m.decode(t)?; }
+    let tp = t0.elapsed().as_secs_f64();
+    eprintln!("prompt: {} tokens em {tp:.2} s ({:.1} t/s)", p.len(), p.len() as f64 / tp);
+    let (t0, mut dec, mut gen_) = (Instant::now(), StreamDecoder::default(), 0);
+    while gen_ < n {
+        gen_ += 1;
+        if next == EOS { break; }
+        print!("{}", dec.push(&tok, next));
+        std::io::stdout().flush().ok();
+        next = m.decode(next)?;
+    }
+    println!("{}", dec.finish());
+    eprintln!("geracao: {gen_} tokens em {:.2} s ({:.1} t/s)", t0.elapsed().as_secs_f64(), gen_ as f64 / t0.elapsed().as_secs_f64());
+    Ok(())
+}

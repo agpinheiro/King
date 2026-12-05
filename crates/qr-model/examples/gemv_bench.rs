@@ -112,7 +112,7 @@ fn dense(g: &Gemv, f: &mut Fast, s: &Stream, label: &str, ty: GgmlType, bytes: &
     let mut us_one = 0.0;
     let one = st(Some(m3(|| { let t = time(s, || { for _ in 0..launches { f.gemv(s, ty, big.ptr + (i % n * psize) as u64, dx.ptr, dy.ptr, rows, cols).unwrap(); i += 1; } });
         us_one = t * 1e3 / launches as f64; gbs(eff * launches as f64, t) })));
-    let mut run = |f: &mut Fast, int8: bool| -> (St, St) {
+    let run = |f: &mut Fast, int8: bool| -> (St, St) {
         f.auto = false; f.int8 = int8;
         if f.batch(s, ty, big.ptr, 0, n, dx.ptr, 0, dy.ptr, rows, cols).is_err() { return (St::default(), St::default()); }
         let (mut d, mut dec) = (Vec::new(), Vec::new());
@@ -210,7 +210,7 @@ fn main() {
         let one = st(Some(m3(|| { let t = time(&s, || for _ in 0..launches {
             f.batch(&s, gty, dgu.ptr, dw.ptr + ((i * K % ne_g) * 4) as u64, K, dx.ptr, 0, dy.ptr, 2 * rows, cols).unwrap(); i += 1;
         }); us_one = t * 1e3 / launches as f64; gbs(eff * (K * launches) as f64, t) })));
-        let mut run = |f: &mut Fast, int8: bool| -> (St, St) {
+        let run = |f: &mut Fast, int8: bool| -> (St, St) {
             f.auto = false; f.int8 = int8;
             if f.batch(&s, gty, dgu.ptr, dperm.ptr, ne_g, dx.ptr, 0, dy.ptr, 2 * rows, cols).is_err() { return (St::default(), St::default()); }
             let mut dec = Vec::new();
@@ -255,7 +255,7 @@ fn main() {
         let one = st(Some(m3(|| { let t = time(&s, || for _ in 0..launches {
             f.batch(&s, dty, ddp.ptr, dw.ptr + ((i * K % ne_d) * 4) as u64, K, dh.ptr, dcols, dy.ptr, drows, dcols).unwrap(); i += 1;
         }); us_one = t * 1e3 / launches as f64; gbs(eff * (K * launches) as f64, t) })));
-        let mut run = |f: &mut Fast, int8: bool| -> (St, St) {
+        let run = |f: &mut Fast, int8: bool| -> (St, St) {
             f.auto = false; f.int8 = int8;
             if f.batch(&s, dty, ddp.ptr, dperm.ptr, ne_d, dh.ptr, dcols, dy.ptr, drows, dcols).is_err() { return (St::default(), St::default()); }
             let mut dec = Vec::new();

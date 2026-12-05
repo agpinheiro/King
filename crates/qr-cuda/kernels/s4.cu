@@ -1,8 +1,8 @@
 // S4 no modelo real: o motor desacoplado de tools/probe/s4_fifo.cu (por SM: NL carregadores enchem um anel de 64 KB em
 // smem com cp.async, NC consumidores fazem dequant + dot a partir do anel, 1 mestre faz a sincronia) rodando o token do
 // qwen4exp sobre os pesos repacked do caminho rapido (gemv_fast.rs), com a cola real nos pontos globais:
-//   nivel 0/5  HC: (combine do sub-bloco anterior) + rms_norm * g  -> x do hc_down          (4 unidades = streams)
-//   nivel 1/6  split: silu(li/4) -> x do hc_up; inject = li[256..260]/4                      (1 unidade)
+//   nivel 0/5  HC: (combine do sub-bloco anterior), depois rms_norm * g -> x do hc_down     (2 fases de 64 unidades)
+//   nivel 1/6  split: silu(li/4) -> x do hc_up; inject = li[256..260]/4                      (local em cada SM)
 //   nivel 2/7  pre: a[e] = 1/4 sum_s xn[s,e] sigmoid(gate[s,e]) -> x das projecoes / do MoE (64 unidades)
 //   nivel 3    GDN: conv + silu + L2 de q/k, beta, d -> x do nivel de estado (S passa pelo anel e e regravado)
 //              atencao: rms_norm + IMROPE de q, k; grava a celula do KV (sem pesos no nivel)
@@ -44,8 +44,9 @@ typedef unsigned short u16;
 #define WS_QR 12304
 #define WS_GT 16400
 #define WS_AP 20496
+#define WS_SS (WS_AP + 16 * ACH * APW)
 enum { K_GEMV = 0, K_STATE = 1 };
-enum { P_HCN, P_SPLIT, P_PRE, P_GDN, P_GOUT, P_SWIGLU, P_APREP, P_ASCORE, P_ACOMB };
+enum { P_HCA, P_HCB, P_PRE, P_GDN, P_GOUT, P_SWIGLU, P_APREP, P_ASCORE, P_ACOMB };
 
 struct Seg { u32 groups, eb, rows, yoff, xoff, cols, gb; u16 U, xw; u8 ty, i8, kind, lgU, lgtpm, pool, lvl, ylog; };
 static_assert(sizeof(Seg) == 40, "Seg");
@@ -59,7 +60,7 @@ struct Ctl { volatile u32 lp[NL]; volatile u32 fp[12]; volatile u32 cq[12]; vola
              volatile u32 je; volatile int jk, jgl, jph; volatile u32 jdone[12]; int ids[8]; float wts[8]; };
 static_assert(sizeof(Ctl) <= CTLB, "Ctl");
 // niveis [lv0, lv1); comb0 = o primeiro HC do lancamento aplica o combine do MoE anterior; fin = materializa R no fim
-struct Cfg { const Hdr* hdr; u32* ctr; int* err; int lv0, lv1, comb0, fin; u32 pos; };
+struct Cfg { const Hdr* hdr; u32* ctr; int* err; long long* prof; int lv0, lv1, comb0, fin; u32 pos; };
 
 __device__ __forceinline__ u32 ld_acq(const u32* p) { u32 v; asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory"); return v; }
 __device__ __forceinline__ void red_rel(u32* p) { asm volatile("red.release.gpu.global.add.u32 [%0], 1;" :: "l"(p) : "memory"); }
@@ -193,42 +194,44 @@ __device__ __forceinline__ void xput(float* xi, const Seg* S, int jx, int sb, in
 
 // ---- fases de cola. Cada funcao trata UMA unidade com o warp inteiro.
 // HC: stream s. comb 0 = R como esta; 1 = R += y_mixer * 2 sigmoid(inj); 2 = idem com y = shexp + sum dos 8 experts
-// (ja pesados no x do down). S = hc_down do nivel (nullptr: so o combine).
-__device__ __forceinline__ void ph_hcn(const Hdr* H, const Seg* S, const float* g, int comb, int s, int lane) {
+// (ja pesados no x do down). Unidade u = s*16 + c: 4 sub-blocos do stream s; grava a soma dos quadrados parcial.
+__device__ __forceinline__ void ph_hca(const Hdr* H, int comb, int u, int lane) {
+    const int s = u >> 4, i0 = (u & 15) * 4;
     const float* Y = (const float*)H->y; float* ws = (float*)H->ws; float* R = (float*)H->R + s * 2048;
     const float* y1 = Y + H->tmpl[0][5].yoff; const float* ysh = Y + H->tmpl[0][11].yoff; const float* yex = Y + H->tmpl[0][12].yoff;
     const float f = comb ? 2.f * sigm(__ldcg(ws + WS_INJ + s)) : 0.f;
-    float ss = 0.f;
-    for (int i0 = 0; i0 < 64; i0 += 4) {
-        float v[4], a[4];
+    float ss = 0.f, v[4], a[4];
 #pragma unroll
-        for (int u = 0; u < 4; u++) { const int e = (i0 + u) * 32 + lane; v[u] = __ldcg(R + e); a[u] = 0.f;
-            if (comb == 1) a[u] = __ldcg(y1 + e);
-            if (comb == 2) { a[u] = __ldcg(ysh + e);
+    for (int k = 0; k < 4; k++) { const int e = (i0 + k) * 32 + lane; v[k] = __ldcg(R + e); a[k] = 0.f;
+        if (comb == 1) a[k] = __ldcg(y1 + e);
+        if (comb == 2) { a[k] = __ldcg(ysh + e);
 #pragma unroll
-                for (int k = 0; k < 8; k++) a[u] += __ldcg(yex + k * 2048 + e); } }
+            for (int x = 0; x < 8; x++) a[k] += __ldcg(yex + x * 2048 + e); } }
 #pragma unroll
-        for (int u = 0; u < 4; u++) { const int e = (i0 + u) * 32 + lane; if (comb) { v[u] += a[u] * f; R[e] = v[u]; } ss += v[u] * v[u]; }
-    }
-    if (!S) return;
-    const float k = rsqrtf(wsum(ss) / 2048.f + 1e-6f);
-    float* xi = (float*)H->ximg;
-    for (int i0 = 0; i0 < 64; i0 += 4) {
-        float v[4];
-#pragma unroll
-        for (int u = 0; u < 4; u++) { const int e = (i0 + u) * 32 + lane; v[u] = R[e] * k * __ldcg(g + s * 2048 + e); }
-#pragma unroll
-        for (int u = 0; u < 4; u++) { const int e = (i0 + u) * 32 + lane; ws[WS_XN + s * 2048 + e] = v[u]; xput(xi, S, 0, s * 64 + i0 + u, lane, v[u]); }
-    }
+    for (int k = 0; k < 4; k++) { const int e = (i0 + k) * 32 + lane; if (comb) { v[k] += a[k] * f; R[e] = v[k]; } ss += v[k] * v[k]; }
+    ss = wsum(ss);
+    if (lane == 0) ws[WS_SS + u] = ss;
 }
-__device__ __forceinline__ void ph_split(const Hdr* H, const Seg* Sd, const Seg* Su, bool head, int lane) {
-    const float* li = (const float*)H->y + Sd->yoff; float* ws = (float*)H->ws; float* xi = (float*)H->ximg;
+// segunda fase do HC: rms_norm * g -> WS_XN e o x do hc_down (S)
+__device__ __forceinline__ void ph_hcb(const Hdr* H, const Seg* S, const float* g, int u, int lane) {
+    const int s = u >> 4, i0 = (u & 15) * 4;
+    float* ws = (float*)H->ws; const float* R = (const float*)H->R + s * 2048; float* xi = (float*)H->ximg;
+    const float k = rsqrtf(wsum(lane < 16 ? __ldcg(ws + WS_SS + s * 16 + lane) : 0.f) / 2048.f + 1e-6f);
+    float v[4];
+#pragma unroll
+    for (int x = 0; x < 4; x++) { const int e = (i0 + x) * 32 + lane; v[x] = __ldcg(R + e) * k * __ldcg(g + s * 2048 + e); }
+#pragma unroll
+    for (int x = 0; x < 4; x++) { const int e = (i0 + x) * 32 + lane; ws[WS_XN + s * 2048 + e] = v[x]; xput(xi, S, 0, s * 64 + i0 + x, lane, v[x]); }
+}
+// O split e minusculo (256 valores): cada SM faz o seu direto na smem (xi = area de x local), sem fase, barreira nem copia.
+__device__ __forceinline__ void ph_split(const Hdr* H, const Seg* Sd, const Seg* Su, bool inj, float* xi, int lane) {
+    const float* li = (const float*)H->y + Sd->yoff; float* ws = (float*)H->ws;
     float v[8];
 #pragma unroll
     for (int sb = 0; sb < 8; sb++) v[sb] = silu(__ldcg(li + sb * 32 + lane) * 0.25f);
 #pragma unroll
     for (int sb = 0; sb < 8; sb++) xput(xi, Su, 0, sb, lane, v[sb]);
-    if (!head && lane < 4) ws[WS_INJ + lane] = __ldcg(li + 256 + lane) * 0.25f;
+    if (inj && lane < 4) ws[WS_INJ + lane] = __ldcg(li + 256 + lane) * 0.25f;
 }
 // sub-bloco u (32 colunas e). gate = y do hc_up (ylog & 2: linhas permutadas e*4+s, como o caminho com graph). Escreve o x de todos os segmentos do nivel.
 __device__ __forceinline__ void ph_pre(const Hdr* H, const Seg* T, const Lv V, const Seg* Su, int u, int lane) {
@@ -390,12 +393,12 @@ __device__ __forceinline__ void ph_acomb(const Hdr* H, const Seg* T, int h, int 
 // fases do nivel: tipo e numero de unidades (0 = nao ha)
 __device__ __forceinline__ int phase_of(int type, int lvl, int ph, int& kind) {
     kind = -1;
-    if (type == 2) { if (ph) return 0; kind = lvl == 0 ? P_HCN : lvl == 1 ? P_SPLIT : P_PRE; return lvl == 0 ? 4 : lvl == 1 ? 1 : 64; }
+    if ((lvl == 0 || lvl == 5) && (type != 2 || lvl == 0)) { kind = ph == 0 ? P_HCA : P_HCB; return ph < 2 ? 64 : 0; }
+    if (lvl == 1 || lvl == 6) return 0;  // split: local, no mestre
+    if (type == 2) { if (ph) return 0; kind = P_PRE; return 64; }
     if (lvl == 4 && type == 1) { kind = ph == 0 ? P_ASCORE : P_ACOMB; return ph == 0 ? 16 * ACH : ph == 1 ? 16 : 0; }
     if (ph) return 0;
     switch (lvl) {
-        case 0: case 5: kind = P_HCN; return 4;
-        case 1: case 6: kind = P_SPLIT; return 1;
         case 2: case 7: kind = P_PRE; return 64;
         case 3: kind = type ? P_APREP : P_GDN; return type ? 20 : 65;
         case 4: kind = P_GOUT; return 32;
@@ -407,8 +410,8 @@ __device__ __forceinline__ void unit_run(const Cfg& C, const Hdr* H, const Ctl* 
     const Seg* T = H->tmpl[type]; const Lv V = H->lv[type][lvl];
     const LayerP* P = (const LayerP*)H->lp + L;
     switch (kind) {
-        case P_HCN: ph_hcn(H, &T[V.s0], (const float*)__ldcg(&P->g[lvl == 5]), lvl == 5 ? 1 : (gl == C.lv0 && !C.comb0) ? 0 : 2, u, lane); break;
-        case P_SPLIT: ph_split(H, &T[V.s0 - 1], &T[V.s0], type == 2, lane); break;
+        case P_HCA: ph_hca(H, lvl == 5 ? 1 : (gl == C.lv0 && !C.comb0) ? 0 : 2, u, lane); break;
+        case P_HCB: ph_hcb(H, &T[V.s0], (const float*)__ldcg(&P->g[lvl == 5]), u, lane); break;
         case P_PRE: ph_pre(H, T, V, &T[H->lv[type][lvl - 1].s0], u, lane); break;
         case P_GDN: ph_gdn(H, T, P, u, lane); break;
         case P_GOUT: ph_gout(H, T, P, u, lane); break;
@@ -434,7 +437,10 @@ __device__ __forceinline__ void xcopy_part(const Hdr* H, float* xa, int gl, int 
 __device__ __forceinline__ void topk8(const float* yp, int* ids, float* wts, int lane) {
     float v[8]; int bi[8];
 #pragma unroll
-    for (int i = 0; i < 8; i++) { v[i] = __ldcg(yp + lane * 8 + i); bi[i] = lane * 8 + i; if (!(fabsf(v[i]) <= 1e30f)) v[i] = -1e30f; }
+    { const float4 a = __ldcg((const float4*)(yp + lane * 8)), b = __ldcg((const float4*)(yp + lane * 8 + 4));
+      v[0] = a.x; v[1] = a.y; v[2] = a.z; v[3] = a.w; v[4] = b.x; v[5] = b.y; v[6] = b.z; v[7] = b.w; }
+#pragma unroll
+    for (int i = 0; i < 8; i++) { bi[i] = lane * 8 + i; if (!(fabsf(v[i]) <= 1e30f)) v[i] = -1e30f; }
     float mx = v[0];
 #pragma unroll
     for (int i = 1; i < 8; i++) mx = fmaxf(mx, v[i]);
@@ -593,6 +599,8 @@ __device__ __forceinline__ void master(const Cfg& C, const Hdr* H, Ctl* ctl, flo
         return wait_done(ep, NC, 8000);
     };
 #define DIE() do { if (lane == 0) ctl->dead = 1; return; } while (0)
+    // perfil (QR_MK_PROF=1): o mestre do SM 0 carimba 6 instantes por nivel
+    auto st = [&](int gl, int k) { if (C.prof && sm == 0 && lane == 0) C.prof[gl * 6 + k] = clock64(); };
     u32 K = 0;  // itens do SM ate o fim do nivel corrente
     int q = qb;
     for (int gl = C.lv0; gl < C.lv1; gl++) {
@@ -600,16 +608,21 @@ __device__ __forceinline__ void master(const Cfg& C, const Hdr* H, Ctl* ctl, flo
         const Lv V = H->lv[type][lvl];
         if (gl > C.lv0) {
             WAIT(cmin() >= K, 6000);
+            st(gl, 0);
             if (!barrier()) DIE();
         }
+        st(gl, 1);
         for (int ph = 0; ph < 2; ph++) {
             int kind; const int nu = phase_of(type, lvl, ph, kind);
             if (!nu) break;
             if (!runph(gl, ph, kind, nu)) DIE();
             if (!barrier()) DIE();
         }
-        if (V.xb && !copyx(gl)) DIE();
+        st(gl, 2);
+        if (lvl == 1 || lvl == 6) { const Seg* T = H->tmpl[type]; ph_split(H, &T[V.s0 - 1], &T[V.s0], type != 2 && sm == 0, xa, lane); __syncwarp(); }
+        else if (V.xb && !copyx(gl)) DIE();
         if (lane == 0) ctl->xlv = gl;
+        st(gl, 3);
         // itens do nivel (e o evento do roteador, no meio do nivel 7)
         for (int j = V.s0; j < V.s0 + V.ns; j++, q++) {
             const Seg* S = &H->tmpl[type][j];
@@ -617,17 +630,19 @@ __device__ __forceinline__ void master(const Cfg& C, const Hdr* H, Ctl* ctl, flo
             K += n;
             if (lvl == 7 && type != 2 && j == 8) {
                 WAIT(cmin() >= K, 7000);
+                st(gl, 4);
                 if (!barrier()) DIE();
                 topk8(Y + S->yoff, ctl->ids, ctl->wts, lane);
                 __syncwarp();
                 if (lane == 0) ctl->idsL = L;
+                st(gl, 5);
             }
         }
     }
     if (C.fin) {  // R depois do ultimo MoE do lancamento (para a PLE / depuracao por camada)
         WAIT(cmin() >= K, 6500);
         if (!barrier()) DIE();
-        if (sm < 4) ph_hcn(H, nullptr, nullptr, 2, sm, lane);
+        if (sm < 64) ph_hca(H, 2, sm, lane);
     }
 }
 

@@ -366,6 +366,7 @@ fn main() -> Result<(), String> {
         let mut per = Vec::with_capacity(nb);
         let chain = !std::env::var("QR_NO_CHAIN").is_ok_and(|v| v == "1");
         let mut ids = Vec::with_capacity(nb);
+        let first = next; // 1o token gerado (saida do ultimo token do prompt)
         for i in 0..nb {
             let t = Instant::now();
             next = m.decode_chain(next, chain && i + 1 < nb)?;
@@ -375,7 +376,7 @@ fn main() -> Result<(), String> {
         std::fs::write("logs/bench-ids.txt", ids.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(" ")).ok();
         // o mesmo no formato do --check: confere outro caminho (QR_MK=1) token a token contra este greedy
         let js = |v: &[u32]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(", ");
-        std::fs::write(std::env::var("QR_BENCH_JSON").unwrap_or("logs/bench-greedy.json".into()), format!("{{\"prompt_ids\": [{}], \"generated_ids\": [{}]}}", js(&p), js(&ids))).ok();
+        std::fs::write(std::env::var("QR_BENCH_JSON").unwrap_or("logs/bench-greedy.json".into()), format!("{{\"prompt_ids\": [{}], \"generated_ids\": [{}]}}", js(&p), js(&[&[first][..], &ids[..nb - 1]].concat()))).ok();
         let wall = t0.elapsed().as_secs_f64();
         let tm = m.timing.get();
         let us = |a: f64, b: f64| (a - b) / nb as f64 * 1e6;

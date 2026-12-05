@@ -20,7 +20,7 @@ const SMEM: usize = HDRB + XAREA + RING;
 const ACH: usize = 32;
 const APW: usize = 264;
 const WS_AP: usize = 20496;
-const WS_LEN: usize = WS_AP + 16 * ACH * APW;
+const WS_LEN: usize = WS_AP + 16 * ACH * APW + 64;
 /// Limite da atencao densa deste caminho.
 pub(in crate::forward) const S4_MAX_POS: usize = 2048;
 
@@ -33,9 +33,11 @@ struct LayerP { seg: [u64; SPL], g: [u64; 2], conv_w: u64, dt: u64, ssm_a: u64, 
 #[repr(C)]
 struct Hdr { tmpl: [[Seg; SPL]; 3], lv: [[Lv; NLV]; 3], rtab: [u16; NQ + 1], lp: u64, y: u64, ximg: u64, ws: u64, r: u64, logits: u64, eps: f32, max_ctx: u32 }
 #[repr(C)]
-struct Cfg { hdr: u64, ctr: u64, err: u64, lv0: i32, lv1: i32, comb0: i32, fin: i32, pos: u32 }
+struct Cfg { hdr: u64, ctr: u64, err: u64, prof: u64, lv0: i32, lv1: i32, comb0: i32, fin: i32, pos: u32 }
 
-pub(super) struct S4 { _m: Module, f: Function, hdr: DevBuf, _lp: DevBuf, _y: DevBuf, _ximg: DevBuf, _ws: DevBuf, ctr: DevBuf, err: DevBuf, pub bytes: u64 }
+pub(super) struct S4 { _m: Module, f: Function, hdr: DevBuf, _lp: DevBuf, _y: DevBuf, _ximg: DevBuf, _ws: DevBuf, ctr: DevBuf, err: DevBuf,
+                      /// QR_MK_PROF=1: carimbos do mestre do SM 0 (6 por nivel) e a soma por (tipo, nivel, trecho) em ciclos
+                      prof: Option<DevBuf>, acc: std::cell::RefCell<(Vec<f64>, u64)> }
 
 /// Segmento de um tipo de camada: matriz (`m`), `nmat` matrizes roteadas (pool), `nx` vetores de x, nivel.
 struct Def<'a> { m: Option<&'a FMat>, state: bool, nmat: usize, nx: usize, lvl: u8, ylog: bool }
@@ -177,15 +179,15 @@ impl<'g> Model<'g> {
         let f = m.function("s4_run").map_err(e)?;
         f.set_max_dynamic_smem(SMEM as u32).map_err(e)?;
         s.sync().map_err(e)?;
-        let bytes = (d_lp.bytes + d_y.bytes + d_ximg.bytes + d_ws.bytes + ctr.bytes + err.bytes + d_hdr.bytes) as u64;
-        Ok(S4 { _m: m, f, hdr: d_hdr, _lp: d_lp, _y: d_y, _ximg: d_ximg, _ws: d_ws, ctr, err, bytes })
+        let prof = if std::env::var("QR_MK_PROF").is_ok_and(|v| v == "1") { Some(DevBuf::new(NGL * 48).map_err(e)?) } else { None };
+        Ok(S4 { _m: m, f, hdr: d_hdr, _lp: d_lp, _y: d_y, _ximg: d_ximg, _ws: d_ws, ctr, err, prof, acc: std::cell::RefCell::new((vec![0f64; 3 * NLV * 5], 0)) })
     }
 
     /// Niveis das camadas `[l0, l1)` (`l1 == NLAY + 1` inclui a cabeca) num lancamento cooperativo de 82 blocos.
     fn s4_launch(&self, k: &S4, l0: usize, l1: usize, fin: bool, pos: usize) -> Res<()> {
         let lv = |l: usize| if l > NLAY { NGL } else { l * NLV } as i32;
         self.s.memset(&k.ctr, 0).map_err(e)?;
-        let mut c = Cfg { hdr: k.hdr.ptr, ctr: k.ctr.ptr, err: k.err.ptr, lv0: lv(l0), lv1: lv(l1), comb0: 0, fin: fin as i32, pos: pos as u32 };
+        let mut c = Cfg { hdr: k.hdr.ptr, ctr: k.ctr.ptr, err: k.err.ptr, prof: k.prof.as_ref().map_or(0, |p| p.ptr), lv0: lv(l0), lv1: lv(l1), comb0: 0, fin: fin as i32, pos: pos as u32 };
         // SAFETY: s4_run(Cfg) recebe a struct por valor; `Cfg` e repr(C) e espelha a de s4.cu.
         unsafe { self.s.launch_cooperative(k.f, Launch { grid: (NSM as u32, 1, 1), block: (512, 1, 1), smem: SMEM as u32 }, &mut [arg!(c)]).map_err(e) }
     }
@@ -236,9 +238,44 @@ impl<'g> Model<'g> {
         s.sync().map_err(e)?;
         if er[0] != 0 { s.memset(&k.err, 0).map_err(e)?; return Err(format!("S4: kernel abortou com o codigo {} na posicao {pos}", er[0])); }
         let t3 = Instant::now();
+        if let (Some(p), None) = (&k.prof, &hook) {
+            // trechos por nivel, do lancamento B (niveis da camada ple_il em diante): itens do nivel anterior, barreira,
+            // cola, copia do x, roteador (espera + top-k)
+            let mut st = vec![0i64; NGL * 6];
+            s.copy_dtoh(&mut st, p).map_err(e)?;
+            s.sync().map_err(e)?;
+            let mut a = k.acc.borrow_mut();
+            for gl in self.ple_il * NLV + 1..NGL {
+                let (l, lvl) = if gl >= NLAY * NLV { (NLAY, gl - NLAY * NLV) } else { (gl / NLV, gl % NLV) };
+                let t = if l == NLAY { 2 } else { usize::from(l % 4 == 3) };
+                let (c, pv) = (&st[gl * 6..gl * 6 + 6], &st[(gl - 1) * 6..gl * 6]);
+                let prev_end = if gl % NLV == 8 && l < NLAY + 1 && (gl - 1) % NLV == 7 && gl - 1 < NLAY * NLV { pv[5] } else { pv[3] };
+                let d = [c[0] - prev_end, c[1] - c[0], c[2] - c[1], c[3] - c[2], if lvl == 7 && l < NLAY { c[5] - c[3] } else { 0 }];
+                for (i, v) in d.iter().enumerate() { a.0[(t * NLV + lvl) * 5 + i] += *v as f64; }
+            }
+            a.1 += 1;
+        }
         let mut tm = self.timing.get();
         tm.prep += (t1 - t0).as_secs_f64(); tm.launch += (t2 - t1).as_secs_f64(); tm.wait += (t3 - t2).as_secs_f64(); tm.tokens += 1;
         self.timing.set(tm);
         Ok(id[0] as u32)
+    }
+}
+
+impl Drop for S4 {
+    fn drop(&mut self) {
+        let a = self.acc.borrow();
+        if self.prof.is_none() || a.1 == 0 { return; }
+        // ciclos do clock64 por token, somados sobre as camadas do tipo (30 GDN, 10 atencao menos as antes da PLE, cabeca)
+        let tot: f64 = a.0.iter().sum();
+        eprintln!("perfil S4 (mestre do SM 0, {} tokens): % do lancamento B por (tipo, nivel): itens-do-nivel-anterior barreira cola copia roteador", a.1);
+        for t in 0..3 { for l in 0..NLV {
+            let r = &a.0[(t * NLV + l) * 5..(t * NLV + l) * 5 + 5];
+            if r.iter().sum::<f64>() == 0.0 { continue; }
+            eprintln!("  tipo {t} nivel {l}: {}", r.iter().map(|v| format!("{:6.2}", v / tot * 100.0)).collect::<Vec<_>>().join(" "));
+        } }
+        let mut col = [0f64; 5];
+        for (i, v) in a.0.iter().enumerate() { col[i % 5] += v; }
+        eprintln!("  total: {}", col.iter().map(|v| format!("{:6.2}", v / tot * 100.0)).collect::<Vec<_>>().join(" "));
     }
 }

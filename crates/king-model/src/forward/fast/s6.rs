@@ -30,7 +30,7 @@ struct Lp { hd: [u64; 2], hu: [u64; 2], hg: [u64; 2], mw: u64, mb: u64, mo: u64,
 #[repr(C)]
 struct Cfg { lp: u64, acc: u64, ctr0: u64, err: u64, r: u64, logits: u64, scr: u64, dbg: u64, tl: u64,
              emb: u64, pk: u64, pv: u64, pnk: u64, pnq: u64, pnc: u64, pcw: u64, phist: u64,
-             pos: u32, max_ctx: u32, epoch: u32, nht: u32, flags: i32, ple_il: i32, eps: f32, peps: f32 }
+             pos: u32, max_ctx: u32, epoch: u32, nht: u32, flags: i32, ple_il: i32, eps: f32, peps: f32, ts: u32, zs: i32 }
 
 pub(super) struct S6 { _m: Module, f: Function, lp: DevBuf, acc: DevBuf, ctr0: DevBuf, err: DevBuf, scr: DevBuf, dbg: DevBuf, tl: Option<DevBuf>, _cols: Vec<DevBuf>,
                       epoch: Cell<u32>, flags: i32, eps: f32, max_ctx: u32, nht: u32,
@@ -131,12 +131,14 @@ impl<'g> Model<'g> {
         }
         let s = &self.s;
         let d_lp = upload(s, &lp).map_err(e)?;
-        let (acc, scr, dbg) = (DevBuf::new((NLAY + 1) * LW * 4).map_err(e)?, f32buf(1024 + 16 * S6_MAX_POS)?, f32buf(NLAY * R_LEN)?);
+        let nc: usize = std::env::var("QR_S6_NC").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+        let (acc, scr, dbg) = (DevBuf::new(nc * (NLAY + 1) * LW * 4).map_err(e)?, f32buf(1024 + 16 * S6_MAX_POS)?, f32buf(NLAY * R_LEN)?);
         let (ctr0, err) = (DevBuf::new(64).map_err(e)?, DevBuf::new(16).map_err(e)?);
         let tl = if ev("QR_S6_PROF") { Some(DevBuf::new(NSM * (NLAY + 1) * NST * 4).map_err(e)?) } else { None };
         for b in [&acc, &scr, &dbg, &ctr0, &err] { s.memset(b, 0).map_err(e)?; }
         let m = Module::load(king_cuda::cubin::S6).map_err(e)?;
-        let f = m.function("s6_run").map_err(e)?;
+        let f = m.function(["s6_run", "s6_run", "s6_run2", "s6_run3"][nc]).map_err(e)?;
+        eprintln!("PROTO: QR_S6_NC={nc}");
         f.set_max_dynamic_smem(SMEM as u32).map_err(e)?;
         s.sync().map_err(e)?;
         let free = self.free_vram()?;
@@ -174,7 +176,7 @@ impl<'g> Model<'g> {
         let mut c = Cfg { lp: k.lp.ptr, acc: k.acc.ptr, ctr0: k.ctr0.ptr, err: k.err.ptr, r: b.r.ptr, logits: b.logits.ptr, scr: k.scr.ptr,
                           dbg: if hook.is_some() { k.dbg.ptr } else { 0 }, tl: k.tl.as_ref().map_or(0, |p| p.ptr),
                           emb: p.emb.ptr, pk: p.key_w.ptr, pv: p.val_w.ptr, pnk: p.nk.ptr, pnq: p.nq.ptr, pnc: p.nc.ptr, pcw: p.conv_w.ptr, phist: p.hist.ptr,
-                          pos: pos as u32, max_ctx: k.max_ctx, epoch: k.epoch.get(), nht: k.nht, flags: k.flags, ple_il: self.ple_il as i32, eps: k.eps, peps: p.eps };
+                          pos: pos as u32, max_ctx: k.max_ctx, epoch: k.epoch.get(), nht: k.nht, flags: k.flags, ple_il: self.ple_il as i32, eps: k.eps, peps: p.eps, ts: ((NLAY + 1) * LW) as u32, zs: 0 };
         // SAFETY: s6_run(Cfg) recebe a struct por valor; `Cfg` e repr(C) e espelha a de s6.cu.
         unsafe { s.launch_cooperative(k.f, Launch { grid: (NSM as u32, 1, 1), block: (512, 1, 1), smem: SMEM as u32 }, &mut [arg!(c)]).map_err(e)?; }
         if let Some(hk) = hook.as_mut() {

@@ -64,8 +64,10 @@ extern "C" __global__ void hc_post_norm(const float* y, float* R, const float* i
     __shared__ float sh[32];
     const int s = blockIdx.x;
     float* r = R + s * NE;
-    float v[NE / 256];
+    float v[NE / 256], gg[NE / 256];
     float ss = 0.f;
+    #pragma unroll
+    for (int j = 0; j < NE / 256; j++) gg[j] = g[s * NE + threadIdx.x + j * 256];  // ja em voo durante a soma
     #pragma unroll
     for (int j = 0; j < NE / 256; j++) {
         const int i = threadIdx.x + j * 256;
@@ -77,7 +79,7 @@ extern "C" __global__ void hc_post_norm(const float* y, float* R, const float* i
     ss = block_sum(ss, sh);
     const float k = rsqrtf(ss / NE + eps);
     #pragma unroll
-    for (int j = 0; j < NE / 256; j++) { const int i = threadIdx.x + j * 256; xn[s * NE + i] = v[j] * k * g[s * NE + i]; }
+    for (int j = 0; j < NE / 256; j++) { const int i = threadIdx.x + j * 256; xn[s * NE + i] = v[j] * k * gg[j]; }
 }
 
 // Roteador: softmax sobre 256 logits, top-8, pesos renormalizados.

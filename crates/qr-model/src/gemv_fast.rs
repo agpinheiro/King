@@ -192,7 +192,10 @@ impl Fast {
         // poucas linhas (hc_down 260, roteador 256, hc_up 8192/32) vira 4-30 blocos e deixa 50-80 SMs parados (47 us
         // para 2 MiB). Entao J cai ate o grid ter ~`TARGET_BLOCKS` blocos. `QR_J` fixa J, `QR_TB` muda o alvo.
         let target = std::env::var("QR_TB").ok().and_then(|v| v.parse().ok()).unwrap_or(TARGET_BLOCKS);
-        let jpw = std::env::var("QR_J").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| (jobs * nmat).div_ceil(nw * target).clamp(1, 16));
+        let jvar = if ids != 0 { "QR_JE" } else { "QR_J" };
+        // experts (ids no dispositivo): J=4 medido (150,1 t/s; J=2/3/8/13-16 deram 145/145/148/137-146)
+        let jpw = std::env::var(jvar).ok().and_then(|v| v.parse().ok())
+            .unwrap_or_else(|| if ids != 0 { 4 } else { (jobs * nmat).div_ceil(nw * target).clamp(1, 16) });
         let (_, ub, _) = unit(ty).unwrap();
         // mesma conta do kernel: x (int8 + (d, d*soma) por sub-bloco, ou f32 com folga) e depois o anel de tiles
         let xwords = if int8 { ((u * (uel + 16)).div_ceil(4) + u * (2 * (uel / 32).max(1) + 1)).div_ceil(4) * 4 }

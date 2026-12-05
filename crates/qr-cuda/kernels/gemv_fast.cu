@@ -72,7 +72,31 @@ __device__ __forceinline__ void body(const u8* __restrict__ w, const int* __rest
     // esperava ~300 ns de L2 mais ~350 ciclos de reducao, e o prologo de um x de 8192 elementos passava de 20 us.
     constexpr int SBU = 8;
     const int nsb = cols / 32;
-    for (int sb0 = warp; sb0 < nsb; sb0 += SBU * W) {
+    // f32 sem somas por sub-bloco: carga vetorial (float4, 512 B por warp), 8 em voo por thread; o laco por sub-bloco
+    // abaixo precisava de ~cols/(32*W*SBU) voltas de latencia de L2 (8 para o x de 8192 do hc_down).
+    const bool vec = !I8 && !KQ && (((size_t)xg & 15) == 0);
+    if (vec) {
+        constexpr int V = 8;
+        const int n4 = cols / 4, bd = W * 32;
+        for (int i0 = threadIdx.x; i0 < n4; i0 += V * bd) {
+            float4 v[V];
+#pragma unroll
+            for (int j = 0; j < V; j++) { int i = i0 + j * bd; v[j] = i < n4 ? ((const float4*)xg)[i] : make_float4(0.f, 0.f, 0.f, 0.f); }
+#pragma unroll
+            for (int j = 0; j < V; j++) {
+                int i = i0 + j * bd;
+                if (i < n4) {
+                    if (HU) {
+                        v[j].x *= 0.25f; v[j].x *= hsigm(v[j].x); v[j].y *= 0.25f; v[j].y *= hsigm(v[j].y);
+                        v[j].z *= 0.25f; v[j].z *= hsigm(v[j].z); v[j].w *= 0.25f; v[j].w *= hsigm(v[j].w);
+                    }
+                    const int e = 4 * i;
+                    *(float4*)&xs[(e / Fm::UEL) * (Fm::UEL + Fm::PAD) + e % Fm::UEL] = v[j];
+                }
+            }
+        }
+    }
+    for (int sb0 = warp; sb0 < nsb && !vec; sb0 += SBU * W) {
         float vv[SBU];
 #pragma unroll
         for (int j = 0; j < SBU; j++) {

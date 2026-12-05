@@ -1,0 +1,65 @@
+# S2: esteira com dependencias reais (403 niveis); 82 SMs; livre 22.79 GiB
+# WPS = 4 warps de streaming por SM
+variante                                      ms(best)   ms(med)     GB/s     %884  y vs referencia
+# --- x int8: 2523.9 MiB lidos + 60.0 MiB escritos por token (minimo a 884 GB/s: 3.065 ms); referencia: 69760 palavras de y nao escritas (lacunas do layout)
+barreira + x, lookahead LATE (6 seg)             7.543     7.548    359.2    40.6%  0 divergentes
+  lookahead 13 seg                               7.535     7.544    359.6    40.7%  0 divergentes
+  lookahead 3 seg                                7.335     7.431    369.4    41.8%  0 divergentes
+  sem o lookahead pos-barreira                   7.339     7.412    369.2    41.8%  0 divergentes
+  lookahead ANTES do arrive (EARLY)              7.705     7.742    351.7    39.8%  0 divergentes
+  sem lookahead                                  7.596     7.655    356.7    40.3%  0 divergentes
+[piso] sem poll da barreira (incorreto)          5.550     5.839    488.2    55.2%  -
+[piso] sem montar x (incorreto)                  4.795     4.880    565.0    63.9%  -
+[piso] sem poll e sem x (incorreto)              3.652     3.674    742.0    83.9%  -
+# linha do tempo: LATE 6 seg (lancamento 7.565 ms); us, media por nivel sobre as camadas, todos os SMs
+# nivel            MiB   a 884 |   conta    skew  arrive     mec  pollsp   pre-x       x    sync |   total
+# hc_down         2.16    2.56 |    0.31    1.16    0.30    0.42    1.42    0.43    1.26    0.87 |    5.88
+# hc_up           1.64    1.95 |    1.38    0.63    0.32    0.49    1.88    0.44    7.87    2.39 |   15.08
+# qkv+ba         17.26   20.47 |   19.59    2.85    0.30    0.46    0.91    0.54    0.14    0.69 |   25.17
+# estado          3.02    3.58 |    1.62    0.75    0.43    1.79    1.96    0.39    7.25    1.51 |   15.27
+# ssm_out         8.50   10.08 |    7.44    2.14    0.30    0.45    4.50    0.40   10.07    3.73 |   28.73
+# hc_down2        2.16    2.56 |   -2.56    3.01    0.29    0.44    3.77    0.48    1.39    2.66 |    9.20
+# hc_up2          1.64    1.95 |   -0.85    1.31    0.30    0.41    5.24    0.33    5.81    3.16 |   15.42
+# router+shgu     4.12    4.89 |    2.10    3.18    0.33    0.43    0.38    7.04    2.77    2.49 |   18.40
+# exp_gate_up     8.50   10.08 |   10.94    2.53    0.30    0.45    0.96    0.53   19.17    1.59 |   36.17
+# shdn+exp_dn     5.56    6.60 |    6.03    2.01    0.30    0.46    1.86    0.37   10.75    1.29 |   22.76
+# soma/camada            64.71 |   46.01   19.59    3.17    5.80   22.89   10.94   66.49   20.37 |  192.08
+# linha do tempo: sem lookahead (lancamento 7.764 ms); us, media por nivel sobre as camadas, todos os SMs
+# nivel            MiB   a 884 |   conta    skew  arrive     mec  pollsp   pre-x       x    sync |   total
+# hc_down         2.16    2.56 |    1.51    1.51    0.30    0.31    0.35    0.62    1.49    0.91 |    6.71
+# hc_up           1.64    1.95 |    2.01    1.16    0.30    0.53    0.23    0.45    8.37    2.23 |   14.99
+# qkv+ba         17.26   20.47 |   21.23    2.50    0.32    0.58    0.24    0.48    0.15    0.62 |   25.80
+# estado          3.02    3.58 |    2.23    1.06    0.25    0.40    0.34    0.57    7.67    1.01 |   13.27
+# ssm_out         8.50   10.08 |   10.66    2.01    0.30    0.39    0.28    0.57   10.31    0.81 |   25.02
+# hc_down2        2.16    2.56 |    1.68    1.69    0.28    0.31    0.40    0.52    1.54    0.96 |    7.10
+# hc_up2          1.64    1.95 |    1.71    1.38    0.29    0.43    0.17    0.54    7.44    2.24 |   13.92
+# router+shgu     4.12    4.89 |    5.31    1.77    0.28    0.51    0.23    5.64    3.08    2.61 |   19.14
+# exp_gate_up     8.50   10.08 |   11.59    2.33    0.29    0.46    0.29    0.49   19.04    1.41 |   35.60
+# shdn+exp_dn     5.56    6.60 |    6.31    1.95    0.30    0.51    0.20    0.48   11.17    1.08 |   21.70
+# soma/camada            64.71 |   64.24   17.36    2.89    4.42    2.73   10.36   70.26   13.88 |  183.25
+# linha do tempo: sem lookahead, top-k sem loads (lancamento 7.705 ms); us, media por nivel sobre as camadas, todos os SMs
+# nivel            MiB   a 884 |   conta    skew  arrive     mec  pollsp   pre-x       x    sync |   total
+# hc_down         2.16    2.56 |    1.71    1.27    0.29    0.55    0.24    0.53    1.46    1.04 |    6.80
+# hc_up           1.64    1.95 |    1.43    1.90    0.30    0.35    0.29    0.57    8.28    1.55 |   14.37
+# qkv+ba         17.26   20.47 |   21.51    2.14    0.28    0.47    0.26    0.59    0.14    0.63 |   25.74
+# estado          3.02    3.58 |    1.96    1.31    0.31    0.45    0.39    0.54    7.59    0.88 |   13.12
+# ssm_out         8.50   10.08 |   10.48    1.98    0.32    0.33    0.30    0.59   10.25    0.68 |   24.61
+# hc_down2        2.16    2.56 |    1.98    1.23    0.29    0.53    0.24    0.50    1.48    1.26 |    7.22
+# hc_up2          1.64    1.95 |    1.45    1.63    0.30    0.44    0.29    0.58    7.39    1.98 |   13.75
+# router+shgu     4.12    4.89 |    4.96    2.17    0.26    0.46    0.30    2.80    3.56    0.19 |   14.44
+# exp_gate_up     8.50   10.08 |   15.39    2.29    0.29    0.47    0.26    0.55   18.90    1.11 |   38.98
+# shdn+exp_dn     5.56    6.60 |    5.87    2.31    0.28    0.38    0.23    0.56   11.07    0.64 |   21.06
+# soma/camada            64.71 |   66.74   18.24    2.95    4.44    2.80    7.81   70.13    9.94 |  180.09
+# linha do tempo: sem lookahead, sem top-k (lancamento 7.559 ms); us, media por nivel sobre as camadas, todos os SMs
+# nivel            MiB   a 884 |   conta    skew  arrive     mec  pollsp   pre-x       x    sync |   total
+# hc_down         2.16    2.56 |    1.92    1.06    0.30    0.55    0.30    0.50    1.49    0.52 |    6.34
+# hc_up           1.64    1.95 |    1.98    1.11    0.31    0.41    0.41    0.56    8.25    2.14 |   14.83
+# qkv+ba         17.26   20.47 |   21.23    2.37    0.30    0.39    0.36    0.57    0.12    0.09 |   25.13
+# estado          3.02    3.58 |    2.39    0.72    0.33    0.54    0.20    0.48    7.54    1.07 |   12.93
+# ssm_out         8.50   10.08 |   10.71    1.84    0.29    0.36    0.33    0.52   10.16    0.57 |   24.49
+# hc_down2        2.16    2.56 |    2.34    1.02    0.36    0.45    0.13    0.59    1.46    0.51 |    6.50
+# hc_up2          1.64    1.95 |    1.96    1.19    0.31    0.38    0.33    0.52    7.36    2.23 |   13.97
+# router+shgu     4.12    4.89 |    5.21    1.76    0.28    0.54    0.26    0.55    3.50    0.70 |   12.52
+# exp_gate_up     8.50   10.08 |   15.07    2.04    0.28    0.49    0.33    0.53   18.74    1.57 |   38.76
+# shdn+exp_dn     5.56    6.60 |    6.46    1.83    0.30    0.20    0.41    0.58   11.00    1.06 |   21.55
+# soma/camada            64.71 |   69.27   14.93    3.07    4.31    3.06    5.40   69.61   10.46 |  177.03

@@ -1,0 +1,53 @@
+# S3: leitura de dado recem-escrito por outro SM, depois de uma barreira; us, media sobre SMs e rodadas
+escrita      regiao  bg   fonte  load  |  leitura barreira  escrita erros
+escrita      regiao  fundo (warps x chunks) |  leit. par leit. impar |  barr. par barr. impar
+B 128B/warp  quente  0 x 8                  |       0.15       0.15 |       0.79       0.79 
+      fundo: 0 GB/s = 0.0% de 884
+B 128B/warp  quente  15 x 8                 |       2.61       2.59 |      20.07      20.06 
+      fundo: 891 GB/s = 100.8% de 884
+B 128B/warp  quente  15 x 2                 |       2.37       2.38 |      25.63      25.60 
+      fundo: 891 GB/s = 100.8% de 884
+B 128B/warp  quente  15 x 1                 |       2.54       2.57 |      23.66      23.63 
+      fundo: 891 GB/s = 100.8% de 884
+B 128B/warp  quente  15 x 0                 |       0.15       0.15 |       0.83       0.82 
+      fundo: 0 GB/s = 0.0% de 884
+B 128B/warp  quente  8 x 8                  |       0.72       0.71 |       7.52       7.56 
+      fundo: 892 GB/s = 100.9% de 884
+B 128B/warp  quente  8 x 2                  |       0.67       0.68 |       6.93       6.92 
+      fundo: 891 GB/s = 100.8% de 884
+B 128B/warp  quente  8 x 1                  |       0.69       0.70 |       6.33       6.32 
+      fundo: 891 GB/s = 100.8% de 884
+B 128B/warp  quente  8 x 0                  |       0.15       0.15 |       0.84       0.84 
+      fundo: 0 GB/s = 0.0% de 884
+B 128B/warp  quente  6 x 8                  |       0.23       0.24 |       2.70       2.69 
+      fundo: 890 GB/s = 100.7% de 884
+B 128B/warp  quente  6 x 2                  |       0.25       0.25 |       3.10       3.11 
+      fundo: 891 GB/s = 100.8% de 884
+B 128B/warp  quente  6 x 1                  |       0.25       0.25 |       2.95       2.97 
+      fundo: 889 GB/s = 100.5% de 884
+B 128B/warp  quente  6 x 0                  |       0.15       0.15 |       0.81       0.80 
+      fundo: 0 GB/s = 0.0% de 884
+B 128B/warp  quente  4 x 8                  |       0.15       0.15 |       0.86       0.87 
+      fundo: 882 GB/s = 99.7% de 884
+B 128B/warp  quente  4 x 2                  |       0.13       0.14 |       0.88       0.88 
+      fundo: 882 GB/s = 99.8% de 884
+B 128B/warp  quente  4 x 1                  |       0.15       0.14 |       0.86       0.87 
+      fundo: 882 GB/s = 99.8% de 884
+B 128B/warp  quente  4 x 0                  |       0.15       0.15 |       0.80       0.80 
+      fundo: 0 GB/s = 0.0% de 884
+B 128B/warp  quente  2 x 8                  |       0.15       0.15 |       0.83       0.83 
+      fundo: 868 GB/s = 98.2% de 884
+B 128B/warp  quente  2 x 2                  |       0.15       0.15 |       0.83       0.83 
+      fundo: 868 GB/s = 98.2% de 884
+B 128B/warp  quente  2 x 1                  |       0.15       0.14 |       0.82       0.82 
+      fundo: 870 GB/s = 98.4% de 884
+B 128B/warp  quente  2 x 0                  |       0.14       0.14 |       0.78       0.78 
+      fundo: 0 GB/s = 0.0% de 884
+B 128B/warp  quente  15 x 8 so SMs impares  |       0.59       0.59 |       4.89       4.88 
+      fundo: 890 GB/s = 100.6% de 884
+B 128B/warp  quente  15 x 1 so SMs impares  |       0.57       0.58 |       4.04       4.04 
+      fundo: 890 GB/s = 100.7% de 884
+B 128B/warp  fria    15 x 1                 |       1.78       1.77 |      20.82      20.83 
+      fundo: 889 GB/s = 100.6% de 884
+B 128B/warp  fria    4 x 8                  |       0.18       0.18 |       2.36       2.36 
+      fundo: 867 GB/s = 98.0% de 884

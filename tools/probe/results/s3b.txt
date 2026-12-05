@@ -1,0 +1,20 @@
+# S3: leitura de dado recem-escrito por outro SM, depois de uma barreira; us, media sobre SMs e rodadas
+escrita      regiao  bg   fonte  load  |  leitura barreira  escrita erros
+escrita      regiao  fundo (warps x chunks) |  leit. par leit. impar |  barr. par barr. impar
+B 128B/warp  quente  0 x 8                  |       0.15       0.15 |       0.79       0.79 
+B 128B/warp  quente  15 x 8                 |       2.43       2.46 |      18.64      18.64 
+B 128B/warp  quente  15 x 4                 |       2.49       2.49 |      21.18      21.12 
+B 128B/warp  quente  15 x 2                 |       2.47       2.49 |      22.26      22.31 
+B 128B/warp  quente  15 x 1                 |       2.32       2.33 |      18.72      18.72 
+B 128B/warp  quente  8 x 8                  |       0.68       0.67 |       5.44       5.45 
+B 128B/warp  quente  8 x 1                  |       0.54       0.56 |       6.52       6.52 
+B 128B/warp  quente  4 x 8                  |       0.14       0.14 |       0.85       0.86 
+B 128B/warp  quente  4 x 1                  |       0.15       0.15 |       0.87       0.88 
+B 128B/warp  quente  2 x 8                  |       0.15       0.15 |       0.84       0.84 
+B 128B/warp  quente  2 x 1                  |       0.15       0.15 |       0.83       0.83 
+B 128B/warp  quente  15 x 8 so SMs impares  |       0.56       0.57 |       4.63       4.60 
+B 128B/warp  quente  15 x 1 so SMs impares  |       0.55       0.54 |       4.88       4.88 
+B 128B/warp  fria    15 x 1                 |       1.60       1.61 |      20.95      20.94 
+A 4B/setor   fria    15 x 1                 |       3.40       3.39 |      21.55      21.55 
+A 4B/setor   quente  15 x 1                 |       2.54       1.67 |      23.67      23.71 
+B 128B/warp  fria    15 x 8 so SMs impares  |       0.46       0.46 |       9.67       9.66 

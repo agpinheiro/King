@@ -156,3 +156,34 @@ sempre bufferizados no chip (smem ~8 MB + registradores ~20 MB).
 
 Arquivos: `PLAN.md` (fases e números), `logs/mk/` (linhas do tempo r1–r4), `crates/qr-cuda/kernels/mk4.cu` e
 `crates/qr-model/examples/mk4_bench.rs` (r4 e esqueleto), `logs/gemv-bench-f3.txt` (GEMV isolado).
+
+## 6. E dataflow execution?
+
+A pergunta é quando cada operação pode começar. No dataflow ela dispara assim que as entradas de
+que depende ficam prontas, sem barreira global.
+
+- **Já tentamos uma forma disso:** o megakernel r1–r3 era dataflow por tarefa, com contadores de
+  "pronto" e varredura de ouvintes. Falhou pela implementação: o x montado por um SM só, o
+  desequilíbrio e a varredura. Não falhou pelo conceito. O MPK (~80% na A100) também executa assim.
+- **O limite do dataflow por tarefa:** um GEMV denso precisa do vetor de entrada **inteiro**, porque
+  cada saída soma todas as entradas. A dependência é de todos para todos e, na prática, vira
+  barreira. Trocar a barreira por flags não muda isso.
+- **A versão que muda o jogo é o dataflow por fatia (split-K):** o próximo GEMV não espera o vetor
+  inteiro. Cada fatia de entrada que fica pronta já contribui `W2[:, fatia] · f(x_fatia)` para a
+  soma parcial, e a espera vira acumulação em paralelo com o streaming.
+  - Isso funciona quando f é elemento a elemento ou separável: swiglu, ganho da norma e a escala
+    RMS (`W·(rs ⊙ v) = Σ_s rs_s·(W_s·v_s)`).
+  - O GDN e a atenção são por cabeça: as 32 cabeças do GDN são independentes, e cada uma só precisa
+    da sua fatia de q/k/v.
+- **O que continua global de verdade** [contado no forward, estimativa]:
+  - o top-k do roteador, que precisa dos 256 logits;
+  - o gate sigmoid das hyper-connections, sobre o vetor de 260 que é a soma de 8192 entradas;
+  - a soma final das parciais antes de cada não linearidade que não separa.
+
+  Ficam ~4–5 pontos de sincronia por camada em vez de 10. Cada um é "esperar as parciais
+  somarem", um contador, não uma barreira de grade.
+
+**Como testar barato:** um esqueleto com 2 GEMVs encadeados por split-K (gate_up → swiglu → down de
+um expert, e out_proj → hc_down), comparando contra a mesma cadeia com barreira. O portão é o
+custo exposto por dependência cair de ~3,7 µs para ≲1 µs. Se cair, o dataflow por fatia vira a
+base do megakernel r5. Isso combina com o A1/A2 da seção 4 (medir C e o fence).

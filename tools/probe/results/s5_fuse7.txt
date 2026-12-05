@@ -1,0 +1,29 @@
+# S5 (FUSE=7: 283 niveis/token): motor desacoplado do S4 (anel de 64 KB em smem, 4 carregadores + 1 mestre + 11 consumidores por SM, lote 8 chunks); livre 22.79 GiB
+variante                                      ms(best)   ms(med)     GB/s     %884  y vs referencia
+# sono na espera ocupada: 0 ns
+# --- x int8: 2523.9 MiB lidos + 60.0 MiB escritos por token (minimo a 884 GB/s: 3.065 ms); desbalanceamento max entre SMs 28.4 KB; referencia: 74720 palavras de y nao escritas (lacunas do layout)
+FIFO + dependencias reais                        4.840     4.879    559.7    63.3%  0 divergentes
+[piso] experts estaticos (incorreto)             4.619     4.772    586.5    66.4%  -
+[piso] sem sincronia (incorreto)                 3.199     3.233    847.0    95.8%  -
+[piso] sem sincronia, so conta (sem DRAM)        1.538     1.540   1761.6   199.3%  -
+[piso] sem sincronia, so transporte              3.024     3.044    896.0   101.4%  -
+[piso] sincronia, so conta (sem DRAM)            3.371     3.410    803.7    90.9%  -
+[piso] sem barreira 2 (incorreto)                4.630     4.655    585.2    66.2%  -
+[piso] sem barreira 2, experts estaticos         4.421     4.469    612.9    69.3%  -
+[piso] 1 barreira por nivel, sem x               3.856     3.879    702.6    79.5%  -
+[piso] 1 barreira por nivel, sem x, experts estaticos     3.696     3.710    733.1    82.9%  -
+sincrono por nivel + x distribuido (sem pre-carga)     5.551     5.561    488.1    55.2%  0 divergentes
+# linha do tempo: FIFO + dependencias reais (lancamento 5.005 ms = 61.2% de 884); us por nivel, media sobre as camadas
+# nivel            MiB   a 884 |   conta    skew   barr1  x-mont   barr2   copia     fim |   total
+# hc_down         2.16    2.56 |    1.53    0.62    0.63    0.16    2.00    0.94    0.16 |    6.04
+# hc_up           1.64    1.95 |    3.06    0.96    0.75    1.33    0.98    1.15    0.45 |    8.68
+# qkv+ba         17.26   20.47 |   19.98    1.84    0.52    2.02    0.99    1.37    0.25 |   26.96
+# estado+ssmout   11.52   13.66 |   10.11    2.72    0.52    2.24    0.90    1.85    0.55 |   18.89
+# hc_down2        2.16    2.56 |    1.57    0.71    0.54    0.19    1.71    0.91    0.20 |    5.84
+# hc_up2          1.64    1.95 |    3.10    1.17    0.56    1.73    0.84    1.80    0.65 |    9.86
+# moe            18.19   21.57 |   27.58    1.99    0.67    2.17    0.96    1.81    0.50 |   35.68
+# soma/camada            64.71 |   66.92   10.01    4.20    9.84    8.39    9.83    2.76 |  111.94
+# evento do top-k (us, media dos SMs e camadas): router consumido 2.87, barreira 1.16, top-k (leitura dos 256 logits + selecao) 3.34
+# KB ja no anel na liberacao do nivel (media dos SMs e camadas): hc_down 84.3 hc_up 90.9 qkv+ba 60.8 estado+ssmout 60.0 hc_down2 68.0 hc_up2 86.8
+# top-k pronto 8.91 us depois do x do nivel 7 (max dos SMs, media das camadas)
+# esperas por camada (us, media dos SMs): carregador por anel cheio 154.16, por top-k 36.95 (soma dos 4, /4 = tempo de DRAM parada); consumidor por x 57.98, por dado 36.60 (media por warp)

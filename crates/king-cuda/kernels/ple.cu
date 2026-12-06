@@ -86,7 +86,7 @@ extern "C" __global__ void ple_inject_t(float* R, const float* key, const float*
                                         const float* conv_w, float* hist, float* gate_out, float* gated_out, float* conv_out, float eps, int nt, float* snap) {
     for (int i = 0; i < nt; i++) {
         ple_inject_b(R + (size_t)i * CH, key + (size_t)i * CH, value + (size_t)i * N_EMBD, norm_key, norm_query, norm_conv, conv_w, hist, gate_out, gated_out, conv_out, eps);
-        if (i + 1 < nt) {
+        if (snap && i + 1 < nt) {
             for (int e = threadIdx.x; e < N_EMBD; e += blockDim.x) {
                 const int c = blockIdx.x * N_EMBD + e;
                 for (int j = 0; j < HIST; j++) snap[(size_t)i * HIST * CH + j * CH + c] = hist[j * CH + c];

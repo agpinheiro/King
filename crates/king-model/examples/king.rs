@@ -42,6 +42,7 @@ fn main() -> Result<(), String> {
     let mut vtest = None::<String>;
     let mut mtp_spec = None::<String>;
     let mut mkdiff = None::<String>;
+    let (mut pfcheck, mut pfbench, mut pflen) = (None::<String>, None::<String>, vec![1024usize]);
     while let Some(k) = a.next() {
         let mut v = || a.next().ok_or(format!("{k} precisa de valor"));
         match k.as_str() {
@@ -58,6 +59,9 @@ fn main() -> Result<(), String> {
             "--chunks" => chunks = v()?.parse().map_err(|_| "--chunks")?,
             "--model" => model = v()?,
             "--mkdiff" => mkdiff = Some(v()?),
+            "--pfcheck" => pfcheck = Some(v()?),
+            "--pfbench" => pfbench = Some(v()?),
+            "--pflen" => pflen = v()?.split(',').map(|x| x.parse().map_err(|_| "--pflen".to_string())).collect::<Result<_, _>>()?,
             // SAFETY: ainda single-thread (nada foi lancado); o Model le QR_KV ao criar os caches.
             "--kv" => unsafe { std::env::set_var("QR_KV", v()?) },
             _ => return Err(format!("argumento desconhecido {k}")),
@@ -102,19 +106,28 @@ fn main() -> Result<(), String> {
         let t0 = Instant::now();
         let skip: usize = std::env::var("QR_PPL_SKIP").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
         let mut top1: Vec<u32> = vec![];   // QR_TOP1=arquivo: argmax de todas as posicoes (A/B de top-1 entre caminhos)
+        let pf = m.prefill_on();
+        eprintln!("ppl: {}", if pf { "prefill em lote (QR_PREFILL=0 volta ao token a token)" } else { "token a token" });
         for c in skip..skip + chunks {
             m.reset()?;
             let ch = &toks[c * ctx..(c + 1) * ctx];
             let (mut cn, mut cc) = (0f64, 0usize);
-            for (pos, &t) in ch[..ctx - 1].iter().enumerate() {
-                top1.push(m.decode(t)?);
-                if pos >= first {
-                    let l = m.logits()?;
-                    let mx = l.iter().cloned().fold(f32::MIN, f32::max) as f64;
-                    let lse = l.iter().map(|&x| (x as f64 - mx).exp()).sum::<f64>().ln() + mx;
-                    let v = lse - l[ch[pos + 1] as usize] as f64;
-                    if let Some(w) = lpw.as_mut() { for &x in l.iter() { w.write_all(&((x as f64 - lse) as f32).to_le_bytes()).ok(); } }
-                    nll += v; nll2 += v * v; count += 1; cn += v; cc += 1; all.push(v);
+            let mut take = |pos: usize, l: &[f32]| {
+                let mx = l.iter().cloned().fold(f32::MIN, f32::max) as f64;
+                let lse = l.iter().map(|&x| (x as f64 - mx).exp()).sum::<f64>().ln() + mx;
+                let v = lse - l[ch[pos + 1] as usize] as f64;
+                if let Some(w) = lpw.as_mut() { for &x in l.iter() { w.write_all(&((x as f64 - lse) as f32).to_le_bytes()).ok(); } }
+                nll += v; nll2 += v * v; count += 1; cn += v; cc += 1; all.push(v);
+            };
+            if pf {
+                m.prefill(&ch[..ctx - 1], Some(first), &mut |pos, l| {
+                    top1.push(l.iter().enumerate().fold((0, f32::MIN), |b, (i, &x)| if x > b.1 { (i, x) } else { b }).0 as u32);
+                    take(pos, l); Ok(())
+                })?;
+            } else {
+                for (pos, &t) in ch[..ctx - 1].iter().enumerate() {
+                    top1.push(m.decode(t)?);
+                    if pos >= first { let l = m.logits()?; take(pos, &l); }
                 }
             }
             println!("chunk {} PPL = {:.4}  | acumulado {:.4}  ({:.1} s)", c + 1, (cn / cc as f64).exp(), (nll / count as f64).exp(), t0.elapsed().as_secs_f64());
@@ -126,6 +139,70 @@ fn main() -> Result<(), String> {
         let nl: Vec<String> = all.iter().map(|v| format!("{v:.5}")).collect();
         std::fs::write("logs/ppl-ours-nll.txt", nl.join("
 ")).ok();
+        return Ok(());
+    }
+
+    if let Some(path) = pfbench {
+        // velocidade do prefill: `--pflen` tokens do arquivo, uma vez para aquecer e outra medida
+        let text = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
+        let text: String = text.chars().filter(|&c| c as u32 != 13).collect();
+        let all = tok.encode(&text, true);
+        for &pflen in &pflen {
+        if all.len() < pflen || pflen > ctx { return Err(format!("{} tokens no arquivo, --pflen {pflen}, ctx {ctx}", all.len())); }
+        let p = &all[..pflen];
+        for run in 0..2 {
+            m.reset()?;
+            let (id, st) = m.prefill(p, None, &mut |_, _| Ok(()))?;
+            println!("prefill {} tokens (T = {}): {:.3} s = {:.1} t/s  workspace {:.1} MiB  argmax {id}{}", st.tokens, st.chunk, st.secs, st.tokens as f64 / st.secs,
+                     st.ws_bytes as f64 / 1048576.0, if run == 0 { "  (aquecimento)" } else { "" });
+            if run == 1 { for (n, s) in &st.prof { println!("  {n:24} {:8.3} s  {:5.1}%", s, s / st.secs * 100.0); } }
+        }
+        }
+        return Ok(());
+    }
+
+    if let Some(path) = pfcheck {
+        // equivalencia: `--pflen` tokens do arquivo token a token (decode) e em lote (prefill), mesmo estado inicial;
+        // depois `-n` tokens greedy em cada um (decode token a token nos dois).
+        let text = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
+        let text: String = text.chars().filter(|&c| c as u32 != 13).collect();
+        let all = tok.encode(&text, true);
+        for &pflen in &pflen {
+        if all.len() < pflen || pflen + n > ctx { return Err(format!("{} tokens no arquivo, --pflen {pflen} + -n {n}, ctx {ctx}", all.len())); }
+        let p = &all[..pflen];
+        let cos = |a: &[f32], b: &[f32]| { let (mut d, mut x, mut y) = (0f64, 0f64, 0f64); for (&u, &v) in a.iter().zip(b) { d += u as f64 * v as f64; x += (u as f64).powi(2); y += (v as f64).powi(2); } d / (x.sqrt() * y.sqrt()).max(1e-300) };
+        let mad = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(&u, &v)| (u - v).abs()).fold(0f32, f32::max);
+        let mut res = vec![];
+        // QR_PFCHECK_T=1,4,128: o mesmo prefill com varios T (o primeiro e o token a token)
+        let ts: Vec<String> = std::env::var("QR_PFCHECK_T").map(|v| v.split(',').map(String::from).collect()).unwrap_or_else(|_| vec![String::new()]);
+        for k in 0..=ts.len() {
+            let pf = k > 0;
+            // SAFETY: single-thread; QR_PREFILL_T e lido a cada prefill.
+            if pf && !ts[k - 1].is_empty() { unsafe { std::env::set_var("QR_PREFILL_T", &ts[k - 1]) } }
+            m.reset()?;
+            let t0 = Instant::now();
+            let next = if pf { m.prefill(p, None, &mut |_, _| Ok(()))?.0 } else { let mut x = 0; for &t in p { x = m.decode(t)?; } x };
+            let secs = t0.elapsed().as_secs_f64();
+            let (lg, hn, gd) = (m.logits()?, m.hn_host()?, m.gdn_host()?);
+            let mut gen_ = vec![next];
+            let mut x = next;
+            for _ in 1..n { x = m.decode(x)?; gen_.push(x); }
+            eprintln!("{}: {pflen} tokens em {secs:.2} s ({:.1} t/s)", if pf { "prefill" } else { "token a token" }, pflen as f64 / secs);
+            res.push((next, lg, hn, gd, gen_, secs));
+        }
+        for k in 1..res.len() {
+        let (a, b) = (&res[0], &res[k]);
+        let agree = a.4.iter().zip(&b.4).filter(|(x, y)| x == y).count();
+        let first = a.4.iter().zip(&b.4).position(|(x, y)| x != y);
+        let gconv = a.3.iter().zip(&b.3).map(|(x, y)| cos(&x.0, &y.0)).fold(1f64, f64::min);
+        let gs = a.3.iter().zip(&b.3).map(|(x, y)| cos(&x.1, &y.1)).fold(1f64, f64::min);
+        let top5 = |l: &[f32]| { let mut ix: Vec<usize> = (0..l.len()).collect(); ix.sort_by(|&i, &j| l[j].partial_cmp(&l[i]).unwrap()); ix.truncate(5); ix };
+        println!("pfcheck len {pflen} kv {:?} mk {} T {}: top1 {} vs {} {}; top5 {:?} vs {:?}", king_model::attn::KvType::from_env()?, m.mk_level(), if ts[k - 1].is_empty() { "padrao" } else { &ts[k - 1] }, a.0, b.0, if a.0 == b.0 { "IGUAL" } else { "DIFERENTE" }, top5(&a.1), top5(&b.1));
+        println!("  logits cos {:.7} max|d| {:.4}; h final cos {:.7}; GDN conv cos min {:.7}, S cos min {:.7}", cos(&a.1, &b.1), mad(&a.1, &b.1), cos(&a.2, &b.2), gconv, gs);
+        println!("  greedy {n}: {agree}/{n} iguais, primeira divergencia {}; velocidade token a token {:.1} t/s, prefill {:.1} t/s",
+                 first.map_or("nenhuma".to_string(), |i| i.to_string()), pflen as f64 / a.5, pflen as f64 / b.5);
+        }
+        }
         return Ok(());
     }
 
@@ -454,9 +531,10 @@ fn main() -> Result<(), String> {
     if p.is_empty() || p.len() + n > ctx { return Err(format!("prompt {} + n {n} nao cabe em ctx {ctx}", p.len())); }
     let t0 = Instant::now();
     let mut next = 0;
-    for &t in &p { next = m.decode(t)?; }
+    if m.prefill_on() { next = m.prefill(&p, None, &mut |_, _| Ok(()))?.0; }
+    else { for &t in &p { next = m.decode(t)?; } }
     let tp = t0.elapsed().as_secs_f64();
-    eprintln!("prompt: {} tokens em {tp:.2} s ({:.1} t/s)", p.len(), p.len() as f64 / tp);
+    eprintln!("prompt: {} tokens em {tp:.2} s ({:.1} t/s, {})", p.len(), p.len() as f64 / tp, if m.prefill_on() { "prefill em lote" } else { "token a token" });
     let (t0, mut dec, mut gen_) = (Instant::now(), StreamDecoder::default(), 0);
     while gen_ < n {
         gen_ += 1;

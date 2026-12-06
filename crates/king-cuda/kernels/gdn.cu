@@ -88,12 +88,12 @@ extern "C" __global__ void gdn_conv_t(const float* qkv, float* conv_state, const
         const float* w = conv_w + ch * 4;
         out[(size_t)i * NCH + ch] = silu(w[0] * x0 + w[1] * x1 + w[2] * x2 + w[3] * x3);
         conv_state[ch * 3] = x1; conv_state[ch * 3 + 1] = x2; conv_state[ch * 3 + 2] = x3;
-        if (i + 1 < nt) { float* sn = snap + (size_t)i * NCH * 3 + ch * 3; sn[0] = x1; sn[1] = x2; sn[2] = x3; }
+        if (snap && i + 1 < nt) { float* sn = snap + (size_t)i * NCH * 3 + ch * 3; sn[0] = x1; sn[1] = x2; sn[2] = x3; }
     }
 }
 extern "C" __global__ void gdn_delta_t(const float* c, const float* ba, const float* dt_bias, const float* ssm_a, float* S, float* o, int nt, float* snap) {
     for (int i = 0; i < nt; i++) {
-        gdn_delta_b(c + (size_t)i * NCH, ba + i * 64, dt_bias, ssm_a, S, o + (size_t)i * 4096, i + 1 < nt ? snap + (size_t)i * NH * D * D : nullptr);
+        gdn_delta_b(c + (size_t)i * NCH, ba + i * 64, dt_bias, ssm_a, S, o + (size_t)i * 4096, snap && i + 1 < nt ? snap + (size_t)i * NH * D * D : nullptr);
         __syncthreads();
     }
 }

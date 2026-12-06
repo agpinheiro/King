@@ -154,6 +154,46 @@ mod tests {
         }
     }
 
+    /// Prefill: a recorrencia de T tokens num lancamento (`gdn_decode_t`, sem retratos) contra T passos de `gdn_decode`,
+    /// sobre entradas e pesos sinteticos. Sem modelo.
+    #[test]
+    fn gdn_chunk_matches_sequential() {
+        let _dev = Device::new().unwrap();
+        let st = Stream::new().unwrap();
+        let k = GdnKernels::new().unwrap();
+        let mut seed = 0x9e3779b97f4a7c15u64;
+        let mut r = move || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; ((seed >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0 };
+        let mut v = |n: usize, s: f32| (0..n).map(|_| r() * s).collect::<Vec<f32>>();
+        let w = GdnWeights { conv_w: upload(&st, &v(N_CH * 4, 0.5)).unwrap(), dt_bias: upload(&st, &v(N_HEADS, 1.0)).unwrap(),
+                             ssm_a: upload(&st, &v(N_HEADS, 1.0).iter().map(|x| -x.abs() - 0.1).collect::<Vec<_>>()).unwrap(),
+                             norm: upload(&st, &v(HEAD, 1.0)).unwrap(), eps: 1e-6 };
+        let nt = 37;
+        let (qkvz, ba) = (v(nt * 12288, 1.0), v(nt * 64, 2.0));
+        let (c0, s0) = (v(CONV_STATE_LEN, 1.0), v(S_LEN, 0.1));
+        // sequencial
+        let a = GdnState::from_host(&st, &c0, &s0).unwrap();
+        let sc = GdnScratch::new().unwrap();
+        let (dq, db, y1) = (DevBuf::new(12288 * 4).unwrap(), DevBuf::new(64 * 4).unwrap(), DevBuf::new(4096 * 4).unwrap());
+        let mut ya = vec![];
+        for i in 0..nt {
+            st.copy_htod(&dq, &qkvz[i * 12288..][..12288]).unwrap();
+            st.copy_htod(&db, &ba[i * 64..][..64]).unwrap();
+            gdn_decode(&k, &st, &w, &a, &sc, &dq, &db, &y1).unwrap();
+            ya.extend(download(&st, &y1, 4096).unwrap());
+        }
+        // em lote
+        let b = GdnState::from_host(&st, &c0, &s0).unwrap();
+        let (dqt, dbt, c, o, y) = (upload(&st, &qkvz).unwrap(), upload(&st, &ba).unwrap(), DevBuf::new(nt * N_CH * 4).unwrap(), DevBuf::new(nt * 4096 * 4).unwrap(), DevBuf::new(nt * 4096 * 4).unwrap());
+        gdn_decode_t(&k, &st, &w, &b, c.ptr, o.ptr, dqt.ptr, dbt.ptr, y.ptr, nt, 0, 0).unwrap();
+        let yb = download(&st, &y, nt * 4096).unwrap();
+        for (tag, x, z) in [("y", ya.clone(), yb), ("conv", download(&st, &a.conv, CONV_STATE_LEN).unwrap(), download(&st, &b.conv, CONV_STATE_LEN).unwrap()),
+                            ("S", download(&st, &a.s, S_LEN).unwrap(), download(&st, &b.s, S_LEN).unwrap())] {
+            let (m, cs) = compare(&x, &z);
+            eprintln!("gdn chunk {nt} {tag:<5} cos={cs:.9} max_abs={m:.3e}");
+            assert!(m <= 1e-5 * x.iter().fold(1f32, |a, &b| a.max(b.abs())), "{tag}: max_abs {m}");
+        }
+    }
+
     #[test]
     fn gdn_layers_match_golden() {
         if !std::path::Path::new(&format!("{GOLDEN}/step_1/final_output-0.npy")).exists() { eprintln!("SKIP: sem golden"); return; }

@@ -38,10 +38,8 @@ impl HcMoe {
     }
 
     /// `xn[s] = rms_norm(R[s]) * gamma[s]`. `r`, `gamma`, `xn`: [4][2048] f32 (stream-major).
-    pub fn hc_norm(&self, s: &Stream, r: &DevBuf, gamma: &DevBuf, xn: &DevBuf) -> Result<()> { self.hc_norm_ptr(s, r.ptr, gamma.ptr, xn.ptr) }
-
-    pub fn hc_norm_ptr(&self, s: &Stream, r: u64, gamma: u64, xn: u64) -> Result<()> {
-        let (mut r, mut g, mut x, mut eps) = (r, gamma, xn, RMS_EPS);
+    pub fn hc_norm(&self, s: &Stream, r: &DevBuf, gamma: &DevBuf, xn: &DevBuf) -> Result<()> {
+        let (mut r, mut g, mut x, mut eps) = (r.ptr, gamma.ptr, xn.ptr, RMS_EPS);
         unsafe { s.launch(self.norm, cfg(HC as u32, 256), &mut [arg!(r), arg!(g), arg!(x), arg!(eps)]) }
     }
 

@@ -1,6 +1,6 @@
 //! Prefill em lote: o prompt entra em blocos de T tokens (QR_PREFILL_T, padrao 512) em vez de um `decode` por token.
 //!
-//! Por bloco, camada a camada, o mesmo forward do `flayer_v` (spec.rs) com T colunas:
+//! Por bloco, camada a camada, o forward de um token (`flayer` do fast.rs) com T colunas:
 //! - densos, HC, shared e experts em MMQ (`crate::mmq`, tensor cores int8 portados do llama.cpp; experts em grupos de 16
 //!   pares por expert); `QR_MMQ=0` volta ao `Fast::gemv_t` / `group4`. Roteador F32 em `pf_sgemm_nt`;
 //! - GDN: `gdn_decode_t` (a recorrencia de T tokens dentro do kernel, sem retratos);
@@ -172,7 +172,6 @@ impl<'g> Model<'g> {
                 let (mut x, mut nn, mut pv, mut pi, mut cnt, mut o) = (self.b.logits.ptr, rows as i32, fw.pv.ptr, fw.pi.ptr, fw.cnt.ptr, w.out.ptr);
                 // SAFETY: argmax_mb_t(const float*, int, float*, int*, unsigned*, int*), uma coluna.
                 unsafe { s.launch(self.argmax_mb_t, Launch { grid: (ARGMAX_G, 1, 1), block: (1024, 1, 1), smem: 0 }, &mut [arg!(x), arg!(nn), arg!(pv), arg!(pi), arg!(cnt), arg!(o)]).map_err(e)?; }
-                s.copy_dtod_raw(self.hn.ptr, Ws::at(&w.r, (t - 1) * R_LEN), R_LEN * 4).map_err(e)?;
                 let mut id = [0i32];
                 s.copy_dtoh(&mut id, &w.out).map_err(e)?;
                 s.sync().map_err(e)?;
@@ -215,7 +214,7 @@ impl<'g> Model<'g> {
         }
     }
 
-    /// HC_MIX de T colunas (`vmix` do spec.rs com o hc_up fundido em grupos de 4).
+    /// HC_MIX de T colunas (o `fhc_mix` do fast.rs com o hc_up fundido em grupos de 4).
     fn pmix(&self, fw: &FastW, w: &Ws, hc: &FHc, t: usize, normed: bool, out: u64) -> Res<()> {
         let s = &self.s;
         if !normed { self.hcm.hc_norm_t(s, w.r.ptr, hc.norm.ptr, w.xn.ptr, t).map_err(e)?; }

@@ -9,8 +9,6 @@ use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::time::Instant;
 
-pub(super) mod mtp;
-pub(super) mod spec;
 pub(super) mod s6;
 pub(super) mod prefill;
 
@@ -43,7 +41,7 @@ const ARGMAX_G: u32 = 96;
 const QKV_ROWS: usize = 8192 + 512 + 512;
 
 pub(super) struct FastW {
-    fast: Fast, layers: Vec<FLayer>, mtp: Option<mtp::Mtp>, spec: Option<spec::Spec>, head_hc: FHc, head_out: FMat,
+    fast: Fast, layers: Vec<FLayer>, head_hc: FHc, head_out: FMat,
     stage: PinnedBuf, use_graph: bool,
     /// `token_embd` (Q5_K) residente: a linha do token sai de `b.tok` no dispositivo.
     tbl: DevBuf, vocab: usize,
@@ -180,7 +178,7 @@ impl<'g> Model<'g> {
         }
         let mk = if ke { mk } else { 0 };
         Ok(FastW {
-            fast: Fast::new().map_err(e)?, layers, mtp: None, spec: None, head_hc, head_out, stage: PinnedBuf::new(STAGE_BYTES).map_err(e)?,
+            fast: Fast::new().map_err(e)?, layers, head_hc, head_out, stage: PinnedBuf::new(STAGE_BYTES).map_err(e)?,
             use_graph: !std::env::var("QR_NO_GRAPH").is_ok_and(|v| v == "1"),
             tbl: upload(&self.s, raw).map_err(e)?, vocab, pv: DevBuf::new(ARGMAX_G as usize * 4).map_err(e)?,
             pi: DevBuf::new(ARGMAX_G as usize * 4).map_err(e)?, cnt,
@@ -286,7 +284,6 @@ impl<'g> Model<'g> {
             self.flayer(fw, il)?;
             if let Some(h) = hook.as_mut() { h(il, s, &b.r)?; }
         }
-        s.copy_dtod_raw(self.hn.ptr, b.r.ptr, R_LEN * 4).map_err(e)?; // h_nextn para a cabeca MTP
         self.fhead(fw)
     }
 

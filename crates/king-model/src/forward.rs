@@ -519,7 +519,7 @@ pub fn f32_to_f16(x: f32) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{compare, download, golden, GOLDEN, MODEL};
+    use crate::{compare, download, golden, golden_dir, test_model};
     use std::time::Instant;
 
     #[test]
@@ -550,13 +550,14 @@ mod tests {
     /// Streaming a partir do estado do golden (apos o prompt); step_0 e step_1 encadeados no NOSSO estado.
     #[test]
     fn streaming_matches_golden() {
-        if golden("step_1", "l_last-39").is_none() || !std::path::Path::new(MODEL).exists() { eprintln!("SKIP: sem golden/modelo"); return; }
+        if golden("step_1", "l_last-39").is_none() { eprintln!("SKIP: sem golden"); return; }
+        let Some(model) = test_model() else { return };
         let used = std::process::Command::new("nvidia-smi").args(["--query-gpu=memory.used", "--format=csv,noheader,nounits"]).output().ok()
             .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u32>().ok()).unwrap_or(u32::MAX);
         if used > 22900 { eprintln!("SKIP: GPU em {used} MiB"); return; }
-        let meta = std::fs::read_to_string(format!("{GOLDEN}/meta.json")).unwrap();
+        let meta = std::fs::read_to_string(format!("{}/meta.json", golden_dir("ref64").unwrap())).unwrap();
         let (prompt, gen_) = (ids(&meta, "prompt_ids"), ids(&meta, "generated_ids"));
-        let gg = Gguf::open(MODEL).unwrap();
+        let gg = Gguf::open(&model).unwrap();
         let mut m = Model::new(&gg, Mode::Streaming, 64).unwrap();
         let vram0 = m.free_vram().unwrap();
 
@@ -631,11 +632,12 @@ mod tests {
     #[test]
     #[ignore]
     fn scratch_prompt_matches_golden() {
-        if golden("step_prompt", "l_last-0").is_none() || !std::path::Path::new(MODEL).exists() { eprintln!("SKIP"); return; }
-        let meta = std::fs::read_to_string(format!("{GOLDEN}/meta.json")).unwrap();
+        if golden("step_prompt", "l_last-0").is_none() { eprintln!("SKIP: sem golden"); return; }
+        let Some(model) = test_model() else { return };
+        let meta = std::fs::read_to_string(format!("{}/meta.json", golden_dir("ref64").unwrap())).unwrap();
         let prompt = ids(&meta, "prompt_ids");
         let np = prompt.len();
-        let gg = Gguf::open(MODEL).unwrap();
+        let gg = Gguf::open(&model).unwrap();
         let mut m = Model::new(&gg, Mode::Streaming, 64).unwrap();
         let gold: Vec<Vec<f32>> = (0..N_LAYER).map(|il| gd("step_prompt", &format!("l_last-{il}"))).collect();
         let mut cos = vec![vec![f64::NAN; N_LAYER]; np];
@@ -696,13 +698,12 @@ mod tests {
     #[test]
     #[ignore]
     fn long_prompt_vs_golden() {
-        let dir = "E:/DEV/King/golden/ref600";
-        if !std::path::Path::new(&format!("{dir}/meta.json")).exists() { eprintln!("SKIP"); return; }
+        let (Some(dir), Some(model)) = (golden_dir("ref600"), test_model()) else { eprintln!("SKIP: sem golden/ref600 ou modelo"); return };
         let meta = std::fs::read_to_string(format!("{dir}/meta.json")).unwrap();
         let prompt = ids(&meta, "prompt_ids");
         let np = prompt.len();
         let rd = |n: &str| crate::npy::read(&format!("{dir}/step_prompt/{n}.npy")).unwrap().data;
-        let gg = Gguf::open(MODEL).unwrap();
+        let gg = Gguf::open(&model).unwrap();
         let mut m = Model::with_path(&gg, Mode::Resident, np + 8, false).unwrap();
         let gold: Vec<Vec<f32>> = (0..N_LAYER).map(|il| rd(&format!("l_last-{il}"))).collect();
         let mut cos = vec![vec![f64::NAN; N_LAYER]; np];
@@ -735,12 +736,11 @@ mod tests {
     #[test]
     #[ignore]
     fn decode_vs_decode_golden() {
-        let dir = "E:/DEV/King/golden/dec160";
-        if !std::path::Path::new(&format!("{dir}/meta.json")).exists() { eprintln!("SKIP"); return; }
+        let (Some(dir), Some(model)) = (golden_dir("dec160"), test_model()) else { eprintln!("SKIP: sem golden/dec160 ou modelo"); return };
         let meta = std::fs::read_to_string(format!("{dir}/meta.json")).unwrap();
         let prompt = ids(&meta, "prompt_ids");
         let ps = [5usize, 30, 80, 140];
-        let gg = Gguf::open(MODEL).unwrap();
+        let gg = Gguf::open(&model).unwrap();
         let mut m = Model::with_path(&gg, Mode::Resident, prompt.len() + 8, false).unwrap();
         let mut cos = vec![vec![f64::NAN; N_LAYER]; ps.len()];
         let mut mx = vec![vec![0f32; N_LAYER]; ps.len()];
@@ -791,12 +791,11 @@ mod tests {
     #[test]
     #[ignore]
     fn fixed_seed_decode() {
-        let dir = "E:/DEV/King/golden/dec8";
-        if !std::path::Path::new(&format!("{dir}/meta.json")).exists() { eprintln!("SKIP"); return; }
+        let (Some(dir), Some(model)) = (golden_dir("dec8"), test_model()) else { eprintln!("SKIP: sem golden/dec8 ou modelo"); return };
         let meta = std::fs::read_to_string(format!("{dir}/meta.json")).unwrap();
         let prompt = ids(&meta, "prompt_ids");
         let fix: usize = std::env::var("QR_FIX_AT").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
-        let gg = Gguf::open(MODEL).unwrap();
+        let gg = Gguf::open(&model).unwrap();
         let mut m = Model::with_path(&gg, Mode::Resident, 64, false).unwrap();
         for (p, &tok) in prompt[..8].iter().enumerate() {
             let mut row = vec![];
@@ -846,10 +845,12 @@ mod tests {
     #[test]
     #[ignore]
     fn perturbation_sensitivity() {
-        let meta = std::fs::read_to_string(format!("{GOLDEN}/meta.json")).unwrap();
+        if golden("step_prompt", "l_last-0").is_none() { eprintln!("SKIP: sem golden"); return; }
+        let Some(model) = test_model() else { return };
+        let meta = std::fs::read_to_string(format!("{}/meta.json", golden_dir("ref64").unwrap())).unwrap();
         let prompt = ids(&meta, "prompt_ids");
         let np = prompt.len();
-        let gg = Gguf::open(MODEL).unwrap();
+        let gg = Gguf::open(&model).unwrap();
         let run = |q8: bool| -> Vec<Vec<Vec<f32>>> {
             // SAFETY: teste single-thread (--test-threads=1); so Gemv::new le a variavel.
             unsafe { if q8 { std::env::set_var("QR_Q8_1", "1") } else { std::env::remove_var("QR_Q8_1") } }

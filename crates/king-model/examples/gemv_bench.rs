@@ -12,7 +12,7 @@ use king_cuda::{DevBuf, Device, Event, Stream};
 use king_gguf::Gguf;
 use king_model::gemv::{Gemv, ty_from_gguf};
 use king_model::gemv_fast::{self as ff, Fast};
-use king_model::{MODEL, upload};
+use king_model::upload;
 use king_quant::GgmlType;
 
 const CEIL: f64 = 884.0;
@@ -136,7 +136,8 @@ fn main() {
     if used > 22000 { eprintln!("GPU em {used} MiB (> 22000): nao rodo"); return; }
     if used > 2000 { eprintln!("AVISO: GPU em {used} MiB (> 2000): numeros de banda podem estar perturbados"); }
     wait_quiet(2000);
-    let gg = Gguf::open(MODEL).expect("gguf");
+    let model = std::env::var("KING_MODEL").expect("defina KING_MODEL (caminho do primeiro shard do GGUF)");
+    let gg = Gguf::open(&model).expect("gguf");
     let _dev = Device::new().unwrap();
     let (g, mut f, s) = (Gemv::new().unwrap(), Fast::new().unwrap(), Stream::new().unwrap());
     let mut out: Vec<Row> = Vec::new();

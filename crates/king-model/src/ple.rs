@@ -301,7 +301,7 @@ pub fn argmax(l: &[f32]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{compare, download, golden, MODEL};
+    use crate::{compare, download, golden, golden_dir, test_model};
     use king_cuda::Device;
     use std::time::Instant;
 
@@ -341,9 +341,10 @@ mod tests {
     #[test]
     fn ple_and_head_vs_golden() {
         let Some(_) = golden("step_0", "result_output") else { eprintln!("SKIP: sem golden"); return };
-        let meta = std::fs::read_to_string(format!("{}/meta.json", crate::GOLDEN)).unwrap();
+        let Some(model) = test_model() else { return };
+        let meta = std::fs::read_to_string(format!("{}/meta.json", golden_dir("ref64").unwrap())).unwrap();
         let (prompt, gen_) = (ids(&meta, "prompt_ids"), ids(&meta, "generated_ids"));
-        let g = Gguf::open(MODEL).unwrap();
+        let g = Gguf::open(&model).unwrap();
         let hp = g.hparams().unwrap();
         let (te, hash, table) = (TokenEmbd::new(&g).unwrap(), PleHash::new(&hp).unwrap(), PleTable::new(&g).unwrap());
         let _dev = Device::new().unwrap();

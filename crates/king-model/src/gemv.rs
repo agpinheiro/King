@@ -99,7 +99,7 @@ impl Gemv {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{MODEL, compare, download, golden, upload};
+    use crate::{compare, download, golden, test_model, upload};
     use king_cuda::Device;
     use king_gguf::Gguf;
 
@@ -109,8 +109,7 @@ mod tests {
     }
 
     fn open() -> Option<Gguf> {
-        if !std::path::Path::new(MODEL).exists() { eprintln!("SKIP: sem modelo"); return None; }
-        Some(Gguf::open(MODEL).expect("gguf"))
+        Some(Gguf::open(test_model()?).expect("gguf"))
     }
 
     struct Ctx { g: Gemv, s: Stream, _dev: Device } // ordem = ordem de drop: o contexto morre por ultimo

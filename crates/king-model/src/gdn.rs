@@ -103,7 +103,7 @@ pub fn gdn_decode_t(k: &GdnKernels, st: &Stream, w: &GdnWeights, state: &GdnStat
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{GOLDEN, MODEL, compare, download, golden};
+    use crate::{compare, download, golden, test_model};
     use king_cuda::Device;
 
     fn g(step: &str, name: &str, il: usize) -> Vec<f32> { golden(step, &format!("{name}-{il}")).unwrap().data }
@@ -196,8 +196,9 @@ mod tests {
 
     #[test]
     fn gdn_layers_match_golden() {
-        if !std::path::Path::new(&format!("{GOLDEN}/step_1/final_output-0.npy")).exists() { eprintln!("SKIP: sem golden"); return; }
-        let Ok(gg) = Gguf::open(MODEL) else { eprintln!("SKIP: sem modelo"); return };
+        if golden("step_1", "final_output-0").is_none() { eprintln!("SKIP: sem golden"); return; }
+        let Some(model) = test_model() else { return };
+        let gg = Gguf::open(&model).unwrap();
         for il in [0, 36] { run_layer(il, &gg); }
     }
 }

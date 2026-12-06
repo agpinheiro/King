@@ -165,7 +165,7 @@ impl HcMoe {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{compare, download, golden, upload, MODEL};
+    use crate::{compare, download, golden, test_model, upload};
     use king_cuda::Device;
     use king_gguf::Gguf;
     use king_quant::{dequant_row, dot_row};
@@ -198,7 +198,8 @@ mod tests {
     /// HC_MIX + HC_COMBINE de um lado (attn/ffn) de uma camada, contra o golden.
     fn hc_side(step: &str, il: usize, ffn: bool) {
         let Some(_) = golden(step, "hc_init") else { eprintln!("SKIP: sem golden"); return };
-        let Ok(gg) = Gguf::open(MODEL) else { eprintln!("SKIP: sem modelo"); return };
+        let Some(model) = test_model() else { return };
+        let gg = Gguf::open(&model).unwrap();
         let _dev = Device::new().unwrap();
         let (k, sfx) = if ffn { ("ffn", "#2") } else { ("attn", "") };
         let r_in = if ffn { g(step, &format!("hc_combine-{il}")) }
@@ -264,7 +265,8 @@ mod tests {
     /// Roteador, SwiGLU dos experts, soma ponderada e shared expert contra o golden.
     fn moe(step: &str, il: usize) {
         let Some(_) = golden(step, "hc_init") else { eprintln!("SKIP: sem golden"); return };
-        let Ok(gg) = Gguf::open(MODEL) else { eprintln!("SKIP: sem modelo"); return };
+        let Some(model) = test_model() else { return };
+        let gg = Gguf::open(&model).unwrap();
         let _dev = Device::new().unwrap();
         let k_ = HcMoe::new().unwrap();
         let s = Stream::new().unwrap();

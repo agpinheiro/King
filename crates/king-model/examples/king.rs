@@ -35,7 +35,7 @@ fn ids(json: &str, key: &str) -> Vec<u32> {
 fn main() -> Result<(), String> {
     let mut a = std::env::args().skip(1);
     let (mut prompt, mut n, mut ctx, mut check) = (None, 128usize, 4096usize, None);
-    let mut model = king_model::MODEL.to_string();
+    let mut model = std::env::var("KING_MODEL").ok();
     let (mut ppl, mut chunks) = (None::<String>, 4usize);
     let mut dump_lp = None::<String>;
     let mut bench = None::<usize>;
@@ -52,7 +52,7 @@ fn main() -> Result<(), String> {
             "--bench" => bench = Some(v()?.parse().map_err(|_| "--bench")?),
             "--dump-lp" => dump_lp = Some(v()?),
             "--chunks" => chunks = v()?.parse().map_err(|_| "--chunks")?,
-            "--model" => model = v()?,
+            "--model" => model = Some(v()?),
             "--mkdiff" => mkdiff = Some(v()?),
             "--pfcheck" => pfcheck = Some(v()?),
             "--pfbench" => pfbench = Some(v()?),
@@ -62,7 +62,8 @@ fn main() -> Result<(), String> {
             _ => return Err(format!("argumento desconhecido {k}")),
         }
     }
-    let g = Gguf::open(&model).map_err(|e| e.to_string())?;
+    let model = model.ok_or("--model GGUF (o primeiro shard) ou KING_MODEL obrigatorio")?;
+    let g = Gguf::open(&model).map_err(|e| format!("{model}: {e}"))?;
     let tok = tokenizer(&g)?;
 
     // pre-voo: pesos + KV (10 camadas; f16 2 KiB/token/camada, q4_0 576 B) + estados GDN (2 MiB x 30) + 1.5 GiB de folga

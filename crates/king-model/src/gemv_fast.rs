@@ -316,7 +316,7 @@ impl Fast {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{MODEL, compare, download, upload};
+    use crate::{compare, download, test_model, upload};
     use crate::gemv::ty_from_gguf;
     use king_cuda::{DevBuf, Device};
     use king_gguf::Gguf;
@@ -327,8 +327,7 @@ mod tests {
     }
 
     fn open() -> Option<Gguf> {
-        if !std::path::Path::new(MODEL).exists() { eprintln!("SKIP: sem modelo"); return None; }
-        Some(Gguf::open(MODEL).expect("gguf"))
+        Some(Gguf::open(test_model()?).expect("gguf"))
     }
 
     fn rel(got: &[f32], want: &[f32]) -> f32 {

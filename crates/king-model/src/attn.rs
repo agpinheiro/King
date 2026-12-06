@@ -11,24 +11,37 @@ pub const N_HEAD: usize = 16;
 pub const N_KV: usize = 2;
 pub const ROPE_BASE: f32 = 1e7;
 pub const RMS_EPS: f32 = 1e-6;
-/// Maximo de celulas por chamada de `decode` (scores em smem dinamica; 48 KiB menos ~1 KiB de smem estatica).
-pub const MAX_CELLS: usize = 12000;
+/// Maximo de celulas por chamada de `decode` (scores em smem dinamica: 96 KiB + ~1 KiB estatica, abaixo dos 99 KiB do sm_86).
+pub const MAX_CELLS: usize = 24576;
 
-/// Tipo do KV cache. Hoje so f16 (como o golden); q4_0 entra aqui depois.
+/// Tipo do KV cache: f16 (padrao, como o golden) ou q4_0 (`kernels/kvq4.cuh`: blocos do ggml, nibbles e escalas em
+/// regioes separadas) com rotacao de Hadamard. `QR_KV=q4_0` (ou `king --kv q4_0`) escolhe; `QR_KV_ROT=0` desliga a rotacao.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum KvType { F16 }
+pub enum KvType { F16, Q4_0 }
 impl KvType {
-    pub fn bytes_per_el(self) -> usize { match self { KvType::F16 => 2 } }
+    pub fn from_env() -> std::result::Result<Self, String> {
+        match std::env::var("QR_KV").as_deref() {
+            Err(_) | Ok("f16") => Ok(KvType::F16),
+            Ok("q4_0") => Ok(KvType::Q4_0),
+            Ok(v) => Err(format!("QR_KV={v}: esperado f16 ou q4_0")),
+        }
+    }
+    /// Bytes de uma cabeca kv numa celula (K ou V): 256 f16, ou 8 blocos q4_0 de 18 B.
+    pub fn cell_bytes(self) -> usize { match self { KvType::F16 => HEAD_DIM * 2, KvType::Q4_0 => HEAD_DIM / 32 * 18 } }
+    /// Bytes de KV (K e V, 2 cabecas) por token e camada de atencao.
+    pub fn token_bytes(self) -> usize { 2 * N_KV * self.cell_bytes() }
 }
 
-/// K e V de uma camada: layout `[kv_head][cell][256]`.
-pub struct KvCache { pub k: DevBuf, pub v: DevBuf, pub max_ctx: usize, pub ty: KvType }
+/// K e V de uma camada: f16 `[kv_head][cell][256]`; q4_0 `[kv_head][cell][128 B]` de nibbles e depois `[kv_head][cell][8 f16]`.
+pub struct KvCache { pub k: DevBuf, pub v: DevBuf, pub max_ctx: usize, pub ty: KvType, pub rot: bool }
 impl KvCache {
     pub fn new(max_ctx: usize, ty: KvType) -> Result<Self> {
-        let n = N_KV * max_ctx * HEAD_DIM * ty.bytes_per_el();
+        let n = N_KV * max_ctx * ty.cell_bytes();
         let (k, v) = (DevBuf::new(n)?, DevBuf::new(n)?);
-        Ok(Self { k, v, max_ctx, ty })
+        Ok(Self { k, v, max_ctx, ty, rot: ty == KvType::Q4_0 && std::env::var("QR_KV_ROT").map_or(true, |v| v != "0") })
     }
+    /// Modo dos kernels: 0 f16, 1 q4_0, 3 q4_0 com rotacao.
+    pub fn kvm(&self) -> i32 { match self.ty { KvType::F16 => 0, KvType::Q4_0 => 1 | (self.rot as i32) << 1 } }
 }
 
 /// Saidas intermediarias de `prep` (f32, para conferir contra o golden).
@@ -46,6 +59,7 @@ impl Attn {
         let m = Module::load(cubin::ATTN)?;
         let (prep, decode) = (m.function("attn_prep")?, m.function("attn_decode")?);
         let (prep_t, decode_t) = (m.function("attn_prep_t")?, m.function("attn_decode_t")?);
+        for f in [&decode, &decode_t] { f.set_max_dynamic_smem((MAX_CELLS * 4) as u32)?; }
         Ok(Self { _m: m, prep, decode, prep_t, decode_t, emu: std::env::var("QR_Q8_1").is_ok_and(|v| v == "1") as i32 })
     }
 
@@ -64,10 +78,11 @@ impl Attn {
         let (mut qf, mut kp, mut vp, mut qwp, mut kwp) = (qfull, k, v, qw.ptr, kw.ptr);
         let (mut p, mut base, mut eps, mut mc) = (pos as u32, ROPE_BASE, RMS_EPS, kv.max_ctx as u32);
         let (mut kc, mut vc, mut qn, mut qr, mut kn, mut pd) = (kv.k.ptr, kv.v.ptr, out.q_normed.ptr, out.q_rope.ptr, out.k_normed.ptr, pos_dev);
+        let mut kvm = kv.kvm();
         unsafe {
             s.launch(self.prep, Launch { grid: ((N_HEAD + 2 * N_KV) as u32, 1, 1), block: (256, 1, 1), smem: 0 },
                 &mut [arg!(qf), arg!(kp), arg!(vp), arg!(qwp), arg!(kwp), arg!(p), arg!(base), arg!(eps),
-                      arg!(kc), arg!(vc), arg!(mc), arg!(qn), arg!(qr), arg!(kn), arg!(pd)])
+                      arg!(kc), arg!(vc), arg!(mc), arg!(qn), arg!(qr), arg!(kn), arg!(pd), arg!(kvm)])
         }
     }
 
@@ -84,11 +99,11 @@ impl Attn {
                        pregate: u64, gated: u64) -> Result<()> {
         let (mut qp, mut qf, mut kc, mut vc) = (q, qfull, kv.k.ptr, kv.v.ptr);
         let (mut mc, mut nn, mut sc) = (kv.max_ctx as u32, n as u32, 1.0 / (HEAD_DIM as f32).sqrt());
-        let (mut pg, mut gt, mut emu, mut pd) = (pregate, gated, self.emu, pos_dev);
+        let (mut pg, mut gt, mut emu, mut pd, mut kvm) = (pregate, gated, self.emu, pos_dev, kv.kvm());
         let smem = if pos_dev != 0 { MAX_CELLS * 4 } else { n * 4 };
         unsafe {
             s.launch(self.decode, Launch { grid: (N_HEAD as u32, 1, 1), block: (256, 1, 1), smem: smem as u32 },
-                &mut [arg!(qp), arg!(qf), arg!(kc), arg!(vc), arg!(mc), arg!(nn), arg!(sc), arg!(pg), arg!(gt), arg!(emu), arg!(pd)])
+                &mut [arg!(qp), arg!(qf), arg!(kc), arg!(vc), arg!(mc), arg!(nn), arg!(sc), arg!(pg), arg!(gt), arg!(emu), arg!(pd), arg!(kvm)])
         }
     }
 
@@ -96,10 +111,10 @@ impl Attn {
     /// [t][4096] e k_normed [t][512] em sequencia (ponteiros dados). Os K/V de cada token vao para o cache na sua posicao.
     pub fn prep_t(&self, s: &Stream, qkv: u64, qw: &DevBuf, kw: &DevBuf, posp: u64, kv: &KvCache, qn: u64, qr: u64, kn: u64, t: usize) -> Result<()> {
         let (mut x, mut qwp, mut kwp, mut base, mut eps, mut mc) = (qkv, qw.ptr, kw.ptr, ROPE_BASE, RMS_EPS, kv.max_ctx as u32);
-        let (mut kc, mut vc, mut qn, mut qr, mut kn, mut pd) = (kv.k.ptr, kv.v.ptr, qn, qr, kn, posp);
+        let (mut kc, mut vc, mut qn, mut qr, mut kn, mut pd, mut kvm) = (kv.k.ptr, kv.v.ptr, qn, qr, kn, posp, kv.kvm());
         unsafe {
             s.launch(self.prep_t, Launch { grid: ((N_HEAD + 2 * N_KV) as u32, t as u32, 1), block: (256, 1, 1), smem: 0 },
-                &mut [arg!(x), arg!(qwp), arg!(kwp), arg!(base), arg!(eps), arg!(kc), arg!(vc), arg!(mc), arg!(qn), arg!(qr), arg!(kn), arg!(pd)])
+                &mut [arg!(x), arg!(qwp), arg!(kwp), arg!(base), arg!(eps), arg!(kc), arg!(vc), arg!(mc), arg!(qn), arg!(qr), arg!(kn), arg!(pd), arg!(kvm)])
         }
     }
 
@@ -107,10 +122,10 @@ impl Attn {
     pub fn decode_t(&self, s: &Stream, q: u64, qkv: u64, kv: &KvCache, posp: u64, pregate: u64, gated: u64, t: usize) -> Result<()> {
         let (mut qp, mut qf, mut kc, mut vc) = (q, qkv, kv.k.ptr, kv.v.ptr);
         let (mut mc, mut sc) = (kv.max_ctx as u32, 1.0 / (HEAD_DIM as f32).sqrt());
-        let (mut pg, mut gt, mut emu, mut pd) = (pregate, gated, self.emu, posp);
+        let (mut pg, mut gt, mut emu, mut pd, mut kvm) = (pregate, gated, self.emu, posp, kv.kvm());
         unsafe {
             s.launch(self.decode_t, Launch { grid: (N_HEAD as u32, t as u32, 1), block: (256, 1, 1), smem: (MAX_CELLS * 4) as u32 },
-                &mut [arg!(qp), arg!(qf), arg!(kc), arg!(vc), arg!(mc), arg!(sc), arg!(pg), arg!(gt), arg!(emu), arg!(pd)])
+                &mut [arg!(qp), arg!(qf), arg!(kc), arg!(vc), arg!(mc), arg!(sc), arg!(pg), arg!(gt), arg!(emu), arg!(pd), arg!(kvm)])
         }
     }
 }
@@ -127,8 +142,41 @@ mod tests {
         if s == 1 { -v } else { v }
     }
 
-    /// Le a celula `pos` de um cache f16 (de volta para f32): [2][256].
+    /// Walsh-Hadamard ortonormal em ordem natural (Sylvester), a referencia da rotacao dos kernels.
+    fn fwht(v: &mut [f32]) {
+        let n = v.len();
+        let mut h = 1;
+        while h < n {
+            for i in (0..n).step_by(2 * h) { for j in i..i + h { let (a, b) = (v[j], v[j + h]); v[j] = a + b; v[j + h] = a - b; } }
+            h *= 2;
+        }
+        v.iter_mut().for_each(|x| *x /= (n as f32).sqrt());
+    }
+
+    /// Le a celula `pos` (de volta para f32, na base original): [2][256]. q4_0: nibbles e escalas (kvq4.cuh) e, com
+    /// rotacao, desfaz H 256 (K) ou H 64 por bloco (V); H e simetrica e ortonormal.
     fn read_cell(s: &Stream, b: &DevBuf, kv: &KvCache, pos: usize) -> Vec<f32> {
+        if kv.ty == KvType::Q4_0 {
+            let mc = kv.max_ctx;
+            let mut raw = vec![0u8; N_KV * mc * kv.ty.cell_bytes()];
+            s.copy_dtoh(&mut raw, b).unwrap();
+            s.sync().unwrap();
+            let mut out = vec![0f32; N_KV * HEAD_DIM];
+            for h in 0..N_KV {
+                let (nib, sc) = (&raw[(h * mc + pos) * 128..][..128], 2 * mc * 128 + (h * mc + pos) * 16);
+                let o = &mut out[h * HEAD_DIM..][..HEAD_DIM];
+                for blk in 0..8 {
+                    let d = f16_to_f32(u16::from_le_bytes([raw[sc + 2 * blk], raw[sc + 2 * blk + 1]]));
+                    for j in 0..16 {
+                        let q = nib[16 * blk + j];
+                        o[32 * blk + j] = ((q & 15) as f32 - 8.0) * d;
+                        o[32 * blk + j + 16] = ((q >> 4) as f32 - 8.0) * d;
+                    }
+                }
+                if kv.rot { if std::ptr::eq(b, &kv.k) { fwht(o) } else { o.chunks_mut(64).for_each(fwht) } }
+            }
+            return out;
+        }
         let mut raw = vec![0u16; N_KV * kv.max_ctx * HEAD_DIM];
         s.copy_dtoh(&mut raw, b).unwrap();
         s.sync().unwrap();
@@ -142,7 +190,8 @@ mod tests {
         t.data.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()
     }
 
-    fn check(il: usize) {
+    /// Contra o golden (KV f16 do llama.cpp). q4_0: o cache e a atencao so batem ate o erro de quantizacao (cos > 0,99).
+    fn check(il: usize, ty: KvType, rot: bool) {
         if golden("step_prompt", &format!("Qcur_full-{il}")).is_none() { eprintln!("SKIP: sem golden"); return; }
         let _dev = Device::new().unwrap();
         let s = Stream::new().unwrap();
@@ -150,7 +199,10 @@ mod tests {
         let (qw, kw) = (weight(&g, &format!("blk.{il}.attn_q_norm.weight")), weight(&g, &format!("blk.{il}.attn_k_norm.weight")));
         let (dqw, dkw) = (upload(&s, &qw).unwrap(), upload(&s, &kw).unwrap());
         let at = Attn::new().unwrap();
-        let kv = KvCache::new(64, KvType::F16).unwrap();
+        let mut kv = KvCache::new(64, ty).unwrap();
+        kv.rot = rot;
+        // sem rotacao os outliers do K (il 39) derrubam o cos da celula para ~0,989: o motivo da rotacao
+        let (tc, ta) = if ty == KvType::F16 { (0.9999, 0.999) } else if rot { (0.99, 0.99) } else { (0.98, 0.98) };
         let out = PrepOut::new().unwrap();
         let gt = |step: &str, name: &str| {
             let (n, suf) = name.split_once('#').map_or((name, String::new()), |(n, _)| (n, "#2".into()));
@@ -172,8 +224,8 @@ mod tests {
             let want: Vec<f32> = kgold[p * 512..][..512].to_vec();
             let (m, c) = compare(&kc, &want);
             let (mv, cv) = compare(&read_cell(&s, &kv.v, &kv, p), &vgold[p * 512..][..512]);
-            eprintln!("il={il} prompt pos {p:2}: K cache max {m:.2e} cos {c:.6} | V cache max {mv:.2e} cos {cv:.6}");
-            assert!(c > 0.9999 && cv > 0.9999);
+            eprintln!("il={il} {ty:?} rot={rot} prompt pos {p:2}: K cache max {m:.2e} cos {c:.6} | V cache max {mv:.2e} cos {cv:.6}");
+            assert!(c > tc && cv > tc);
         }
 
         // Decode: step_0 (pos 55, n=56) e step_1 (pos 56, n=57; o cache ja tem o K/V do step_0 nosso).
@@ -193,15 +245,20 @@ mod tests {
                 ("attn_pregate", compare(&download(&s, &pre, 4096).unwrap(), &gt(step, "attn_pregate"))),
                 ("attn_gated", compare(&download(&s, &gated, 4096).unwrap(), &gt(step, "attn_gated"))),
             ];
-            for (n, (m, c)) in &r { eprintln!("il={il} {step} {n:20} max-abs {m:.3e}  cos {c:.7}"); }
-            assert!(r.iter().all(|(_, (_, c))| *c > 0.999), "cos baixo");
+            for (n, (m, c)) in &r { eprintln!("il={il} {ty:?} rot={rot} {step} {n:20} max-abs {m:.3e}  cos {c:.7}"); }
+            // com rotacao o q_rope sai na base rodada: so as saidas que nao dependem da base entram
+            assert!(r.iter().filter(|(n, _)| !(rot && *n == "Qcur (rope)")).all(|(_, (_, c))| *c > ta), "cos baixo");
         }
     }
 
     #[test]
-    fn attn_layer_3() { check(3); }
+    fn attn_layer_3() { check(3, KvType::F16, false); }
     #[test]
-    fn attn_layer_39() { check(39); }
+    fn attn_layer_39() { check(39, KvType::F16, false); }
+    #[test]
+    fn attn_layer_3_q4_0() { check(3, KvType::Q4_0, true); check(3, KvType::Q4_0, false); }
+    #[test]
+    fn attn_layer_39_q4_0() { check(39, KvType::Q4_0, true); check(39, KvType::Q4_0, false); }
 
     /// QSA e no-op aqui: o mask do indexer deixa passar exatamente as celulas 0..=pos.
     #[test]

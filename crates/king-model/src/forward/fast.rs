@@ -411,11 +411,11 @@ impl<'g> Model<'g> {
 
 /// Bytes que um token precisa ler/escrever na GPU, por grupo (do GGUF e dos estados, nao de uma tabela):
 /// pesos realmente lidos (8 de 256 experts; indexer, `token_embd` e a tabela PLE nao entram), estado GDN lido e
-/// escrito, historico da conv do PLE, e o KV f16 das camadas de atencao ate a posicao `pos` (inclusive).
+/// escrito, historico da conv do PLE, e o KV (f16 ou q4_0, `QR_KV`) das camadas de atencao ate a posicao `pos` (inclusive).
 pub fn token_bytes(g: &Gguf, pos: usize) -> Res<Vec<(&'static str, u64)>> {
     let hp = g.hparams().map_err(e)?;
     let mut acc: Vec<(&'static str, u64)> = ["GDN denso (qkv_gate, ssm_out, beta_alpha, conv)", "experts roteados (8 de 256)", "output", "hyper-connections",
-        "atencao q/k/v/o", "shared expert", "roteador (F32)", "PLE (key/value/conv/norms)", "pequenos (norms, ssm_a, dt)", "estado GDN (r+w)", "KV f16 (lido)"]
+        "atencao q/k/v/o", "shared expert", "roteador (F32)", "PLE (key/value/conv/norms)", "pequenos (norms, ssm_a, dt)", "estado GDN (r+w)", "KV (lido)"]
         .iter().map(|&n| (n, 0)).collect();
     for t in g.tensors() {
         let nb = t.nbytes.unwrap_or(0);
@@ -441,7 +441,7 @@ pub fn token_bytes(g: &Gguf, pos: usize) -> Res<Vec<(&'static str, u64)>> {
     let n_gdn = hp.recurrent_layers[..N_LAYER].iter().filter(|&&r| r).count() as u64;
     acc[7].1 += 2 * 9 * (R_LEN as u64) * 4; // historico da conv do PLE: lido e escrito
     acc[9].1 = n_gdn * 2 * ((S_LEN + CONV_STATE_LEN) as u64) * 4;
-    acc[10].1 = (N_LAYER as u64 - n_gdn) * (pos as u64 + 1) * 2 * (N_KV * HEAD_DIM) as u64 * 2;
+    acc[10].1 = (N_LAYER as u64 - n_gdn) * (pos as u64 + 1) * KvType::from_env()?.token_bytes() as u64;
     Ok(acc)
 }
 

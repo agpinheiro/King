@@ -20,6 +20,7 @@
 // x: f32 nas linhas/colunas Q8_0 e Q6_K, int8 por sub-bloco de 32 nos K-quants e no IQ4_XS (igual ao caminho com graph);
 // flags 1 / 2 passam as linhas / colunas Q8_0 para int8 (dp4a).
 #include "gemv_fast.cuh"
+#include "kvq4.cuh"
 
 typedef unsigned long long u64;
 typedef long long s64;
@@ -41,7 +42,7 @@ enum { OP = 0, OY = 4176, OZ = 8272, OG2 = 12368, OC = 12400, OCG = 12528, OCH =
        OA = 13120, OGQ = 17216, OLG = 21440, LW = 21728 };
 enum { E1 = 0, E2 = 1, E4 = 4, E5 = 5, E6 = 6, EKV = 7 };   // contadores de grade: OC + 16 * (E + 2 * mix)
 enum { NST = 24 };
-enum { F_X8R = 1, F_X8C = 2, F_PERT = 4 };
+enum { F_X8R = 1, F_X8C = 2, F_PERT = 4, F_ROT = 8 };   // F_ROT: KV q4_0 com rotacao de Hadamard (s6_run*_q4)
 #define SMEM (HCB + 8192 + 8704 + 2720 + 1088 + 4608 + (NLAY + 1) * NST * 4 + 3200)
 static_assert(SMEM == 95232, "smem (s6.rs: SMEM)");
 #define TIMEOUT_CYC 600000000ll
@@ -208,11 +209,21 @@ __device__ __forceinline__ void topk8r(const float* yp, int* ids, float* vals, i
 // no L2 (part), e attn_gqa_comb junta as 32 do jeito que cada SM consome: a sua cabeca, as suas 64 dims.
 // smem: q8 = xp [8][256]; x64: k novo [0,256), v novo [256,512), scores/probabilidades [GCH][8], m/z/escala/rms.
 // Por rodada: V pedido primeiro (registradores), K e os scores, softmax online, P*V; o V chega enquanto os scores rodam.
+// KQ (KV q4_0, kvq4.cuh): K16/V16 apontam os nibbles da cabeca kv (128 B por celula) e KS/VS as escalas (8 por celula);
+// com rot o q das 8 cabecas e o V novo vao para a base rodada, igual ao que o SM escritor gravou.
+template <bool KQ>
 __device__ __noinline__ void attn_gqa_part(const float* GQ8, const float* qw, const __half* K16, const __half* V16, const float* VN,
-                                           float* part, int n, int pos, int w, float* q8, float* x64, int tid, int wid, int lane) {
+                                           float* part, int n, int pos, int w, float* q8, float* x64, int tid, int wid, int lane,
+                                           const __half* KS, const __half* VS, bool rot) {
     float *kn = x64, *vn = x64 + 256, *S = x64 + 512, *mz = x64 + 512 + 8 * GCH;   // mz: m[8] z[8] escala[8] rms[8]
     for (int e = tid; e < 2048; e += NT) q8[e] = __ldcg(GQ8 + (e >> 8) * 264 + (e & 255));
-    if (tid < 256) vn[tid] = h2f(__ldcg(VN + tid));
+    if (!KQ) { if (tid < 256) vn[tid] = h2f(__ldcg(VN + tid)); }
+    else if (wid < 4) {   // V novo: 4 blocos de rotacao de 64, quantizado e de volta (= a celula do cache)
+        float r[2] = {__ldcg(VN + wid * 64 + 2 * lane), __ldcg(VN + wid * 64 + 2 * lane + 1)};
+        if (rot) fwht_warp<2>(r, lane);
+        q4_warp<2>(r, lane, nullptr, nullptr);
+        vn[wid * 64 + 2 * lane] = r[0]; vn[wid * 64 + 2 * lane + 1] = r[1];
+    }
     if (tid < 8) { mz[tid] = -3e38f; mz[8 + tid] = 0.f; }
     __syncthreads();
     if (wid < 8) { const float4 a = ld4(q8 + wid * 256 + lane * 8), b = ld4(q8 + wid * 256 + lane * 8 + 4); const float s = wsum(dot44(a, a) + dot44(b, b)); if (lane == 0) mz[24 + wid] = rsqrtf(s * (1.f / 256.f) + 1e-6f); }
@@ -224,28 +235,49 @@ __device__ __noinline__ void attn_gqa_part(const float* GQ8, const float* qw, co
         const float q0 = q[p], q1 = q[p + 32]; q[p] = q0 * cs - q1 * sn; q[p + 32] = q0 * sn + q1 * cs;
     }
     __syncthreads();
+    if (KQ && rot && wid < 8) {   // q da cabeca wid na base rodada (Hadamard 256)
+        float r[8];
+#pragma unroll
+        for (int i = 0; i < 8; i++) r[i] = q8[wid * 256 + lane * 8 + i];
+        fwht_warp<8>(r, lane);
+#pragma unroll
+        for (int i = 0; i < 8; i++) q8[wid * 256 + lane * 8 + i] = r[i];
+    }
+    if (KQ) __syncthreads();
+    const int qo = KQ ? 32 * (lane >> 2) + 4 * (lane & 3) : lane * 8;   // KQ: a lane tem os elementos qo + i e qo + 16 + i
     const int per = (n + 31) >> 5, j0 = w * per, j1 = n < j0 + per ? n : j0 + per;
     const int d = tid & 255, hv = tid >> 8;   // P*V: 1 dim x 8 cabecas por thread; as duas metades do bloco dividem as posicoes
     const int hl = ((lane >> 4) & 1) * 4 + ((lane >> 3) & 1) * 2 + ((lane >> 2) & 1);   // cabeca que a lane fecha na reducao
     float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
     for (int base = j0; base < j1; base += GCH) {
         const int cnt = j1 - base < GCH ? j1 - base : GCH;
-        unsigned short u[GCH / 2];   // V da rodada (posicoes hv, hv + 2, ...): pedido antes dos scores, chega durante eles
+        // V da rodada (posicoes hv, hv + 2, ...): pedido antes dos scores, chega durante eles. KQ: u = o byte dos nibbles da
+        // dim d; o warp cobre um bloco q4_0 (32 dims), entao a lane b guarda a escala da posicao hv + 2 b (difundida no uso)
+        unsigned short u[GCH / 2];
+        unsigned sq = 0u;
+        if (KQ) { const int jj = hv + 2 * lane, j = base + jj; if (jj < cnt && j != pos) sq = __ldcs((const unsigned short*)VS + (size_t)j * 8 + (d >> 5)); }
 #pragma unroll
-        for (int b = 0; b < GCH / 2; b++) { const int jj = hv + 2 * b, j = base + jj; u[b] = jj < cnt && j != pos ? __ldcs((const unsigned short*)(V16 + (size_t)j * 256 + d)) : (unsigned short)0; }
+        for (int b = 0; b < GCH / 2; b++) { const int jj = hv + 2 * b, j = base + jj;
+            if (KQ) u[b] = jj < cnt && j != pos ? __ldcs((const unsigned char*)V16 + (size_t)j * 128 + 16 * (d >> 5) + (d & 15)) : (unsigned short)0;
+            else u[b] = jj < cnt && j != pos ? __ldcs((const unsigned short*)(V16 + (size_t)j * 256 + d)) : (unsigned short)0; }
         {   // scores: warp por posicao (lane = 8 dims), as 8 cabecas de uma vez; GCH = 4 NWP: uma rodada
             uint4 v[4];
 #pragma unroll
-            for (int b = 0; b < 4; b++) { const int jj = wid + b * NWP, j = base + jj; v[b] = jj < cnt && j != pos ? __ldcs((const uint4*)(K16 + (size_t)j * 256) + lane) : make_uint4(0u, 0u, 0u, 0u); }
+            for (int b = 0; b < 4; b++) { const int jj = wid + b * NWP, j = base + jj; const bool ok = jj < cnt && j != pos;
+                if (KQ) v[b] = ok ? make_uint4(__ldcs((const unsigned*)((const unsigned char*)K16 + (size_t)j * 128) + lane), __ldcs((const unsigned short*)KS + (size_t)j * 8 + (lane >> 2)), 0u, 0u) : make_uint4(0u, 0u, 0u, 0u);
+                else v[b] = ok ? __ldcs((const uint4*)(K16 + (size_t)j * 256) + lane) : make_uint4(0u, 0u, 0u, 0u); }
 #pragma unroll
             for (int b = 0; b < 4; b++) {
                 const int jj = wid + b * NWP; if (jj >= cnt) break;
                 float k[8];
-                if (base + jj == pos) { const float4 a = ld4(kn + lane * 8), c = ld4(kn + lane * 8 + 4); k[0] = a.x; k[1] = a.y; k[2] = a.z; k[3] = a.w; k[4] = c.x; k[5] = c.y; k[6] = c.z; k[7] = c.w; }
+                if (base + jj == pos) { const float4 a = ld4(kn + qo), c = ld4(kn + qo + (KQ ? 16 : 4)); k[0] = a.x; k[1] = a.y; k[2] = a.z; k[3] = a.w; k[4] = c.x; k[5] = c.y; k[6] = c.z; k[7] = c.w; }
+                else if (KQ) { const float dk = __half2float(__ushort_as_half((unsigned short)v[b].y));
+#pragma unroll
+                    for (int i = 0; i < 4; i++) { k[i] = dk * q4n(v[b].x, 8 * i); k[4 + i] = dk * q4n(v[b].x, 8 * i + 4); } }
                 else { k[0] = hlo(v[b].x); k[1] = hhi(v[b].x); k[2] = hlo(v[b].y); k[3] = hhi(v[b].y); k[4] = hlo(v[b].z); k[5] = hhi(v[b].z); k[6] = hlo(v[b].w); k[7] = hhi(v[b].w); }
                 float s8[8];
 #pragma unroll
-                for (int h = 0; h < 8; h++) { const float4 a = ld4(q8 + h * 256 + lane * 8), c = ld4(q8 + h * 256 + lane * 8 + 4);
+                for (int h = 0; h < 8; h++) { const float4 a = ld4(q8 + h * 256 + qo), c = ld4(q8 + h * 256 + qo + (KQ ? 16 : 4));
                     s8[h] = k[0] * a.x + k[1] * a.y + k[2] * a.z + k[3] * a.w + k[4] * c.x + k[5] * c.y + k[6] * c.z + k[7] * c.w; }
                 // 8 somas de warp em 9 trocas: metade das cabecas por passo, depois as 4 lanes que sobram
                 const bool u16 = lane & 16, u8 = lane & 8, u4 = lane & 4;
@@ -276,7 +308,8 @@ __device__ __noinline__ void attn_gqa_part(const float* GQ8, const float* qw, co
 #pragma unroll
         for (int b = 0; b < GCH / 2; b++) {
             const int jj = hv + 2 * b; if (jj >= cnt) break;
-            const float vv = base + jj == pos ? vn[d] : __half2float(__ushort_as_half(u[b]));
+            const float vv = base + jj == pos ? vn[d] : KQ ? __half2float(__ushort_as_half((unsigned short)__shfl_sync(0xffffffffu, sq, b))) * q4n(u[b], d & 16 ? 4 : 0)
+                                                     : __half2float(__ushort_as_half(u[b]));
             const float4 p0 = ld4(S + jj * 8), p1 = ld4(S + jj * 8 + 4);
             acc[0] += p0.x * vv; acc[1] += p0.y * vv; acc[2] += p0.z * vv; acc[3] += p0.w * vv; acc[4] += p1.x * vv; acc[5] += p1.y * vv; acc[6] += p1.z * vv; acc[7] += p1.w * vv;
         }
@@ -315,14 +348,18 @@ __device__ __forceinline__ void poll_g(const u32* c, u32 target, int* err, int L
 }
 // Contexto longo inteiro numa chamada (um ponto de chamada em s6_run: cada um custa spill do estado vivo): espera o q das
 // 8 cabecas do grupo (ocg: 8 contadores, 4 SMs cada), parciais, troca entre os 32 SMs da cabeca kv (ctr), junta.
-__device__ __noinline__ void attn_gqa(u32* A_, const LP* lp, float* scr, int* err, u32 max_ctx, int L, int n, int g, int c, float* xp, float* x64, float* bm) {
+template <bool KQ>
+__device__ __noinline__ void attn_gqa(u32* A_, const LP* lp, float* scr, int* err, u32 max_ctx, int L, int n, int g, int c, float* xp, float* x64, float* bm, bool rot) {
     const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31, kvh = g >> 3, hh = g & 7;
-    const __half* K16 = (const __half*)__ldcg(&lp->st) + (size_t)kvh * max_ctx * 256; const __half* V16 = (const __half*)__ldcg(&lp->cst) + (size_t)kvh * max_ctx * 256;
+    void *KB = (void*)__ldcg(&lp->st), *VB = (void*)__ldcg(&lp->cst);
+    const __half* K16 = KQ ? (const __half*)kv_nib(KB, max_ctx, kvh, 0) : (const __half*)KB + (size_t)kvh * max_ctx * 256;
+    const __half* V16 = KQ ? (const __half*)kv_nib(VB, max_ctx, kvh, 0) : (const __half*)VB + (size_t)kvh * max_ctx * 256;
+    const __half *KS = KQ ? kv_sc(KB, max_ctx, kvh, 0) : nullptr, *VS = KQ ? kv_sc(VB, max_ctx, kvh, 0) : nullptr;
     float* part = scr + 1024 + 16 * MAXP + (size_t)kvh * 32 * 8 * GPART;
     u32* ctr = A_ + OCH + kvh * 8;   // contador do GDN, livre nas camadas de atencao
     if (tid == 0) for (int h8 = 0; h8 < 8; h8++) poll_g(A_ + OCG + (kvh * 8 + h8) * 8, 4, err, L);
     __syncthreads();
-    attn_gqa_part((const float*)(A_ + OGQ) + kvh * 8 * 264, (const float*)__ldcg(&lp->cw), K16, V16, scr + 512 + kvh * 256, part, n, n - 1, hh * 4 + c, xp, x64, tid, wid, lane);
+    attn_gqa_part<KQ>((const float*)(A_ + OGQ) + kvh * 8 * 264, (const float*)__ldcg(&lp->cw), K16, V16, scr + 512 + kvh * 256, part, n, n - 1, hh * 4 + c, xp, x64, tid, wid, lane, KS, VS, rot);
     __syncthreads();
     if (tid == 0) { red_rel(ctr); poll_g(ctr, 32, err, L); }
     __syncthreads();
@@ -331,7 +368,8 @@ __device__ __noinline__ void attn_gqa(u32* A_, const LP* lp, float* scr, int* er
 
 // O corpo e compilado duas vezes (s6_run / s6_run_long, abaixo): com LG = true a atencao vai por attn_gqa (n > MAXP).
 // Duas instancias para o caminho curto nao pagar a alocacao de registradores do longo (+250 us/token medidos com um so).
-template <bool LG>
+// KQ: KV q4_0 (kvq4.cuh), mais duas (s6_run_q4 / s6_run_long_q4); a f16 compila como antes.
+template <bool LG, bool KQ>
 __device__ __forceinline__ void s6_body(const Cfg& C) {
     extern __shared__ __align__(16) u8 smem[];
     u8* hcb = smem; float* xp = (float*)(smem + HCB); float* x64 = xp + 2048; u8* xi8 = (u8*)(x64 + 2176);
@@ -574,14 +612,55 @@ __device__ __forceinline__ void s6_body(const Cfg& C) {
                     }
                     __syncthreads();
                     __half* K16 = PTR(__half*, st) + (size_t)kvh * C.max_ctx * 256; __half* V16 = PTR(__half*, cst) + (size_t)kvh * C.max_ctx * 256;
-                    if (tid < 256) { const __half kh = __float2half(x64[tid]); x64[tid] = __half2float(kh);   // a celula nova vale o que o cache guarda (f16)
-                        if (c == 0 && (g & 7) == 0) { K16[(size_t)pos * 256 + tid] = kh; V16[(size_t)pos * 256 + tid] = __float2half(__ldcg(VN + tid)); } }
+                    const bool rot = KQ && (C.flags & F_ROT);
+                    if (!KQ) { if (tid < 256) { const __half kh = __float2half(x64[tid]); x64[tid] = __half2float(kh);   // a celula nova vale o que o cache guarda (f16)
+                        if (c == 0 && (g & 7) == 0) { K16[(size_t)pos * 256 + tid] = kh; V16[(size_t)pos * 256 + tid] = __float2half(__ldcg(VN + tid)); } } }
+                    else {   // q4_0: K (warp 0) e as minhas 64 dims de V (warp 2) rodados e quantizados; os SMs escritores gravam
+                        void *KB = PTR(void*, st), *VB = PTR(void*, cst);
+                        if (wid == 0) { float r[8];
+#pragma unroll
+                            for (int i = 0; i < 8; i++) r[i] = x64[lane * 8 + i];
+                            if (rot) fwht_warp<8>(r, lane);
+                            const bool w = c == 0 && (g & 7) == 0;
+                            q4_warp<8>(r, lane, w ? kv_nib(KB, C.max_ctx, kvh, pos) : nullptr, kv_sc(KB, C.max_ctx, kvh, pos));
+#pragma unroll
+                            for (int i = 0; i < 8; i++) x64[lane * 8 + i] = r[i]; }
+                        else if (wid == 1 && rot) { float r[8];
+#pragma unroll
+                            for (int i = 0; i < 8; i++) r[i] = qn[lane * 8 + i];
+                            fwht_warp<8>(r, lane);
+#pragma unroll
+                            for (int i = 0; i < 8; i++) qn[lane * 8 + i] = r[i]; }
+                        else if (wid == 2) { float r[2] = {__ldcg(VN + c * 64 + 2 * lane), __ldcg(VN + c * 64 + 2 * lane + 1)};
+                            if (rot) fwht_warp<2>(r, lane);
+                            const bool w = (g & 7) == 0;
+                            q4_warp<2>(r, lane, w ? kv_nib(VB, C.max_ctx, kvh, pos) + 32 * c : nullptr, kv_sc(VB, C.max_ctx, kvh, pos) + 2 * c);
+                            x64[256 + 2 * lane] = r[0]; x64[256 + 2 * lane + 1] = r[1]; }
+                    }
                     __syncthreads();
                     float* pa = x64 + 320;
                     if (LG) {   // contexto longo (n > MAXP): flash-decoding por cabeca kv, depois cada SM junta a sua cabeca
-                        attn_gqa(A_, lp, C.scr, C.err, C.max_ctx, L, n, g, c, xp, x64, bm);   // saida em pa
+                        attn_gqa<KQ>(A_, lp, C.scr, C.err, C.max_ctx, L, n, g, c, xp, x64, bm, rot);   // saida em pa
                         ST(9);   // perfil: o trecho "scores" leva a atencao longa inteira
                     } else {
+                    if (KQ) {   // q4_0: a lane le os bytes [4 lane, 4 lane + 4) da celula = elementos qo + i e qo + 16 + i
+                        const int qo = 32 * (lane >> 2) + 4 * (lane & 3);
+                        const float4 q0 = ld4(qn + qo), q1 = ld4(qn + qo + 16);
+                        const float sk = dot44(ld4(x64 + qo), q0) + dot44(ld4(x64 + qo + 16), q1);
+                        const unsigned char* KN4 = kv_nib(PTR(void*, st), C.max_ctx, kvh, 0); const __half* KS4 = kv_sc(PTR(void*, st), C.max_ctx, kvh, 0);
+                        for (int m = wid; 4 * m + c < n; m += 4 * NWP) {
+                            unsigned v[4]; unsigned short dv[4];
+#pragma unroll
+                            for (int b = 0; b < 4; b++) { const size_t j = 4 * (m + b * NWP) + c < n ? 4 * (m + b * NWP) + c : pos;
+                                v[b] = __ldcs((const unsigned*)(KN4 + j * 128) + lane); dv[b] = __ldcs((const unsigned short*)KS4 + j * 8 + (lane >> 2)); }
+#pragma unroll
+                            for (int b = 0; b < 4; b++) { const int j = 4 * (m + b * NWP) + c;
+                                if (j < n) {
+                                    float s = (q4n(v[b], 0) * q0.x + q4n(v[b], 8) * q0.y + q4n(v[b], 16) * q0.z + q4n(v[b], 24) * q0.w
+                                             + q4n(v[b], 4) * q1.x + q4n(v[b], 12) * q1.y + q4n(v[b], 20) * q1.z + q4n(v[b], 28) * q1.w) * __half2float(__ushort_as_half(dv[b]));
+                                    s = wsum(j == (int)pos ? sk : s); if (lane == 0) G3[j] = s * 0.0625f; } }
+                        }
+                    } else
                     {   // scores das posicoes j = 4 m + c, 4 por rodada do warp; a posicao nova vem da smem
                         const float4 q0 = ld4(qn + lane * 8), q1 = ld4(qn + lane * 8 + 4);
                         const float sk = dot44(ld4(x64 + lane * 8), q0) + dot44(ld4(x64 + lane * 8 + 4), q1);
@@ -617,6 +696,28 @@ __device__ __forceinline__ void s6_body(const Cfg& C) {
                         for (int i = 0; i < MAXP / NT; i++) if (i * NT + tid < n) pr[i * NT + tid] = s[i] * z;
                     }
                     __syncthreads();
+                    if (KQ) {   // q4_0: 8 lanes x 4 B = os 2 blocos das minhas 64 dims; dims locais do + i e do + 16 + i
+                        float a8[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+                        const int sub = lane >> 3, l7 = lane & 7, do_ = 32 * (l7 >> 2) + 4 * (l7 & 3);
+                        const unsigned char* VN4 = kv_nib(PTR(void*, cst), C.max_ctx, kvh, 0) + 32 * c + 4 * l7; const __half* VS4 = kv_sc(PTR(void*, cst), C.max_ctx, kvh, 0) + 2 * c + (l7 >> 2);
+                        const float* vn = x64 + 256 + do_;
+                        for (int r = wid; 4 * r < n; r += 4 * NWP) {
+                            unsigned v[4]; unsigned short dv[4];
+#pragma unroll
+                            for (int b = 0; b < 4; b++) { const int j = 4 * (r + b * NWP) + sub; const size_t jj = j < n ? j : pos;
+                                v[b] = __ldcs((const unsigned*)(VN4 + jj * 128)); dv[b] = __ldcs((const unsigned short*)VS4 + jj * 8); }
+#pragma unroll
+                            for (int b = 0; b < 4; b++) { const int j = 4 * (r + b * NWP) + sub; const float p = j < n ? pr[j < n ? j : 0] : 0.f; const bool nw = j == (int)pos;
+                                const float pd = p * __half2float(__ushort_as_half(dv[b]));
+#pragma unroll
+                                for (int i = 0; i < 4; i++) { a8[i] += nw ? p * vn[i] : pd * q4n(v[b], 8 * i); a8[4 + i] += nw ? p * vn[16 + i] : pd * q4n(v[b], 8 * i + 4); } }
+                        }
+#pragma unroll
+                        for (int i = 0; i < 8; i++) { a8[i] += __shfl_xor_sync(0xffffffffu, a8[i], 8); a8[i] += __shfl_xor_sync(0xffffffffu, a8[i], 16); }
+                        if (lane < 8)
+#pragma unroll
+                            for (int i = 0; i < 4; i++) { pa[wid * 64 + do_ + i] = a8[i]; pa[wid * 64 + do_ + 16 + i] = a8[4 + i]; }
+                    } else
                     {   // o[minhas 64 dims] = sum_j p_j V[j]: 4 posicoes por rodada do warp (8 lanes x 16 B cada)
                         float a8[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
                         const int sub = lane >> 3, d8 = (lane & 7) * 8; const __half* vb = V16 + c * 64 + d8; const float* vn = x64 + 256 + d8;
@@ -634,6 +735,13 @@ __device__ __forceinline__ void s6_body(const Cfg& C) {
                     }
                     }
                     __syncthreads();
+                    if (rot) {   // desfaz a rotacao de V nas minhas 64 dims (um bloco de 64) antes do gate; x64[0, 64) esta livre
+                        if (tid < 64) { float o = 0.f; for (int w = 0; w < NWP; w++) o += pa[w * 64 + tid]; x64[tid] = o; }
+                        __syncthreads();
+                        if (wid == 0) { float r[2] = {x64[2 * lane], x64[2 * lane + 1]}; fwht_warp<2>(r, lane); x64[2 * lane] = r[0]; x64[2 * lane + 1] = r[1]; }
+                        __syncthreads();
+                        if (tid < 64) QX(x64[tid] * sig(gate[tid]));
+                    } else
                     if (tid < 64) { float o = 0.f; for (int w = 0; w < NWP; w++) o += pa[w * 64 + tid]; QX(o * sig(gate[tid])); }
                     __syncthreads();
                     ST(10);
@@ -683,5 +791,7 @@ __device__ __forceinline__ void s6_body(const Cfg& C) {
     __syncthreads();
     if (tl) for (int i = tid; i < (NLAY + 1) * NST; i += NT) C.tl[(size_t)sm * (NLAY + 1) * NST + i] = tls[i];
 }
-extern "C" __global__ void __launch_bounds__(NT, 1) s6_run(Cfg C) { s6_body<false>(C); }
-extern "C" __global__ void __launch_bounds__(NT, 1) s6_run_long(Cfg C) { s6_body<true>(C); }   // s6.rs: pos >= S6_MAX_POS
+extern "C" __global__ void __launch_bounds__(NT, 1) s6_run(Cfg C) { s6_body<false, false>(C); }
+extern "C" __global__ void __launch_bounds__(NT, 1) s6_run_long(Cfg C) { s6_body<true, false>(C); }   // s6.rs: pos >= S6_MAX_POS
+extern "C" __global__ void __launch_bounds__(NT, 1) s6_run_q4(Cfg C) { s6_body<false, true>(C); }
+extern "C" __global__ void __launch_bounds__(NT, 1) s6_run_long_q4(Cfg C) { s6_body<true, true>(C); }

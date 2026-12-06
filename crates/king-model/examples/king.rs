@@ -1,6 +1,7 @@
 //! Geracao greedy com o forward F2 (modo Resident, ~18 GiB de VRAM). NAO rodar com o llama-server no ar.
 //!
-//! king --prompt FILE [-n 128] [--ctx 4096] [--check golden/greedy1000/greedy.json] [--model GGUF]
+//! king --prompt FILE [-n 128] [--ctx 4096] [--kv f16|q4_0] [--check golden/greedy1000/greedy.json] [--model GGUF]
+//!   --kv: tipo do KV cache (= QR_KV; q4_0 com rotacao de Hadamard, QR_KV_ROT=0 desliga a rotacao).
 //!   sem --check: tokeniza o arquivo (tokens especiais literais), roda o prompt token a token, gera N tokens.
 //!   --bench N [--prompt FILE]: prompt curto (padrao embutido) e N tokens greedy cronometrados; t/s, us/token, host us e
 //!                GB/s efetivos (bytes do GGUF, ver `token_bytes`) contra o teto de 884.
@@ -57,14 +58,18 @@ fn main() -> Result<(), String> {
             "--chunks" => chunks = v()?.parse().map_err(|_| "--chunks")?,
             "--model" => model = v()?,
             "--mkdiff" => mkdiff = Some(v()?),
+            // SAFETY: ainda single-thread (nada foi lancado); o Model le QR_KV ao criar os caches.
+            "--kv" => unsafe { std::env::set_var("QR_KV", v()?) },
             _ => return Err(format!("argumento desconhecido {k}")),
         }
     }
     let g = Gguf::open(&model).map_err(|e| e.to_string())?;
     let tok = tokenizer(&g)?;
 
-    // pre-voo: pesos + KV (f16, 10 camadas, 2 KiB/token/camada) + estados GDN (2 MiB x 30) + 1.5 GiB de folga
-    let need = resident_bytes(&g) + (ctx as u64) * 20480 + (64 << 20) + (3 << 29);
+    // pre-voo: pesos + KV (10 camadas, +1 com MTP; f16 2 KiB/token/camada, q4_0 576 B) + estados GDN (2 MiB x 30) + 1.5 GiB de folga
+    let kvt = king_model::attn::KvType::from_env()?;
+    let n_kv = 10 + (mtp_spec.is_some() || mtp_acc.is_some()) as u64;
+    let need = resident_bytes(&g) + (ctx as u64) * n_kv * kvt.token_bytes() as u64 + (64 << 20) + (3 << 29);
     let dev = king_cuda::Device::new().map_err(|e| e.to_string())?;
     // 16 = CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT. O King Engine lanca 82 blocos cooperativos (layout da 3090):
     // numa placa maior roda igual, mas usa so 82 SMs.
@@ -72,7 +77,7 @@ fn main() -> Result<(), String> {
     eprintln!("GPU {} ({nsm} SMs){}", dev.name().map_err(|e| e.to_string())?,
               if nsm > 82 { "; o King Engine usa 82 deles (layout da 3090)" } else { "" });
     let (free, total) = dev.mem_info().map_err(|e| e.to_string())?;
-    eprintln!("VRAM livre {} MiB de {} MiB; precisa de {} MiB (pesos {} MiB + KV/estado + 1,5 GiB)",
+    eprintln!("VRAM livre {} MiB de {} MiB; precisa de {} MiB (pesos {} MiB + KV {kvt:?}/estado + 1,5 GiB)",
         free >> 20, total >> 20, need >> 20, resident_bytes(&g) >> 20);
     if (free as u64) < need { return Err("VRAM livre insuficiente: pare o llama-server antes".into()); }
 
@@ -135,11 +140,15 @@ fn main() -> Result<(), String> {
         let (mut rs, mut out_ref): (Vec<Vec<Vec<f32>>>, Vec<u32>) = (Vec::new(), Vec::new());
         if let Ok(rf) = std::env::var("QR_RREF") {
             let b = std::fs::read(&rf).map_err(|e| format!("{rf}: {e}"))?;
-            let rec = 4 + 40 * 8192 * 4;
-            if b.len() != p.len() * rec { return Err(format!("{rf}: {} bytes, esperado {} tokens x {rec}", b.len(), p.len())); }
-            for c in b.chunks_exact(rec) {
-                out_ref.push(u32::from_le_bytes(c[..4].try_into().unwrap()));
-                rs.push(c[4..].chunks_exact(8192 * 4).map(|l| l.chunks_exact(4).map(|x| f32::from_le_bytes(x.try_into().unwrap())).collect()).collect());
+            // por posicao: argmax e, se keep(i) (mesmos QR_MKD_FROM/EVERY do dump), R das 40 camadas
+            let (rec, mut off) = (40 * 8192 * 4, 0usize);
+            if b.len() != p.len() * 4 + (0..p.len()).filter(|&i| keep(i)).count() * rec { return Err(format!("{rf}: {} bytes nao batem com {} tokens e QR_MKD_*", b.len(), p.len())); }
+            for i in 0..p.len() {
+                out_ref.push(u32::from_le_bytes(b[off..off + 4].try_into().unwrap()));
+                off += 4;
+                if !keep(i) { rs.push(Vec::new()); continue; }
+                rs.push(b[off..off + rec].chunks_exact(8192 * 4).map(|l| l.chunks_exact(4).map(|x| f32::from_le_bytes(x.try_into().unwrap())).collect()).collect());
+                off += rec;
             }
         } else {
             let dump = std::env::var("QR_RDUMP").ok();

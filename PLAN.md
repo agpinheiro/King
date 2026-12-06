@@ -177,7 +177,7 @@ era o PLE no host (16 page faults por token no shard mmapado), resolvido com `Pr
 8k 6,23/14,65, 11k 6,01/17,72, 16k 6,22, 31k 7,3–7,5 (o graph para em 12000 células). Inclinação ~52 µs/1k
 posições contra ~22 do limite de bytes; custo fixo do `s6_run_long` ~+330 µs. ctx 1024 inalterado
 (5042 contra 5041 µs). PPL ctx 4096: 4,4585 f32 e 4,4626 X8R (graph 4,4818). mkdiff 8192: top-1 7784/8192,
-cos médio ≥0,989. Sem referência acima de 12000. Pendente para virar padrão: KV q4_0 e indexer QSA (o MTP não compensa, ver abaixo). Detalhes em
+cos médio ≥0,989. Sem referência acima de 12000. Pendente para virar padrão: indexer QSA (o MTP não compensa, ver abaixo); KV q4_0 feito (branch `ke-kvq4`, F5 abaixo). Detalhes em
 `docs/banda-possibilidades.md` §12–14 e `tools/probe/results/s6_int.txt`.
 **MTP sobre o King Engine (branch `ke-mtp`, 2026-12-05): parado no portão do verify, não integrado.** Protótipo
 (commits `eba1319` e `58ca92f`, revertidos na ponta da branch; `QR_S6_NC=2/3`): linhas, cabeça e top-k com T colunas
@@ -207,6 +207,19 @@ com ~400 dependências; o teto realista é ~75–85%.
 **F5 — Contexto e prefill.** KV q4_0 + chaves do indexer, top-k 2048 do indexer, prefill com
 tensor cores em chunks (o TDR do Windows mata kernel > 2 s), cache de prompt.
 *Portão:* recall a 96k; prefill ≥ llama.cpp (~3.900 t/s pp512).
+*KV q4_0 com rotação de Hadamard (branch `ke-kvq4`, 2026-12-05, opt-in `--kv q4_0` / `QR_KV=q4_0`; f16 segue padrão):*
+bloco q4_0 do ggml em regiões separadas (nibbles | escalas, `kvq4.cuh`), q e K rodados por H 256 depois do RoPE, V por
+H 64 (um bloco por SM no King Engine), saída desfeita antes do gate; `QR_KV_ROT=0` desliga a rotação. Graph (decode e
+`_t`) e King Engine (curto e longo) quantizam na escrita e dequantizam no SM que lê; MTP il=40 no mesmo tipo.
+`attn::MAX_CELLS` 12288 → 24576 (smem dinâmica opt-in, teto de 99 KiB do sm_86). f16 com SASS idêntico ao main.
+PPL novel (q4 / sem rotação contra f16, mesmo caminho): King Engine ctx 1024 5,3540 / 5,3679 contra 5,3456 (+0,16% /
++0,42%); ctx 4096 4,2086 / 4,2008 contra 4,1840 (+0,59% / +0,40%); graph ctx 1024 5,3828 / 5,3662 contra 5,3253
+(+1,08% / +0,77%). Top-1 em 8192 posições contra o f16 do King Engine: 7659 (rotação) / 7636 (sem). Células do il 39
+contra o golden: cos 0,997 com rotação, 0,989 sem. MTP: greedy especulativo == normal nos 3 prompts com q4_0.
+Velocidade King Engine X8R, mesma sessão, mínimo q4/f16 (µs): ctx 1024 4958/4950, 4k 5564/5465, 8k 5797/5712, 16k
+6210/6139, 32k 7077/6966 (+1–2% acima de 2k; as medianas oscilam ±10% entre execuções iguais). Contexto máximo com ≥1,5
+GiB livres no nvidia-smi (desktop ~1 GiB): King Engine f16 63.488, q4_0 ~216k (225.280 deixa 1490 MiB); graph+MTP
+f16 58.368, q4_0 ~208k pela VRAM, mas o graph para em 24.576 células (MAX_CELLS).
 
 **F6 — MTP e servidor.** Cabeça `blk.40` com verificação de 2–3 tokens no mesmo passo (pesos densos
 lidos uma vez); endpoint OpenAI `/v1/chat/completions` com streaming, depois `/v1/messages`.

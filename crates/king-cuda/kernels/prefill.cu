@@ -498,15 +498,22 @@ extern "C" __global__ void pf_moe_scatter(const float* Y, const int* gcol, float
 
 // Roteador do prefill: Y[n*ldy + m] = sum_k W[m][k] X[n*ldx + k] em f32 (W F32 repacked = linha a linha). Tiles 64x64,
 // BK = 16, 256 threads com 4x4 saidas (linhas ty + 16i, colunas tx + 16j). Soma em k na ordem, por thread.
-// Exige K % 16 == 0 e ldx % 4 == 0. grid (ceil(M/64), ceil(N/64)).
-extern "C" __global__ void __launch_bounds__(256) pf_sgemm_nt(const float* __restrict__ W, int M, const float* __restrict__ X, int ldx, int N, int K,
-                                                              float* __restrict__ Y, int ldy) {
+// Exige K % 16 == 0 e ldx % 4 == 0. grid (ceil(M/64), ceil(N/64)). pf_sgemm_bf16: o mesmo com W em BF16 (PLE, indexer;
+// ldw = elementos por linha de W).
+template <bool BF>
+__device__ __forceinline__ float4 ldw4(const void* W, long long i) {
+    if (BF) { const uint2 u = *(const uint2*)((const unsigned short*)W + i); return make_float4(bf(u.x & 0xffffu), bf(u.x >> 16), bf(u.y & 0xffffu), bf(u.y >> 16)); }
+    return *(const float4*)((const float*)W + i);
+}
+template <bool BF>
+__device__ __forceinline__ void sgemm_nt(const void* __restrict__ W, int ldw, int M, const float* __restrict__ X, int ldx, int N, int K,
+                                         float* __restrict__ Y, int ldy) {
     __shared__ float As[16][64 + 4], Bs[16][64 + 4];
     const int m0 = blockIdx.x * 64, n0 = blockIdx.y * 64, tx = threadIdx.x % 16, ty = threadIdx.x / 16;
     const int lr = threadIdx.x / 4, lc = (threadIdx.x % 4) * 4;
     float acc[4][4] = {};
     for (int k0 = 0; k0 < K; k0 += 16) {
-        const float4 a = m0 + lr < M ? *(const float4*)(W + (long long)(m0 + lr) * K + k0 + lc) : make_float4(0.f, 0.f, 0.f, 0.f);
+        const float4 a = m0 + lr < M ? ldw4<BF>(W, (long long)(m0 + lr) * ldw + k0 + lc) : make_float4(0.f, 0.f, 0.f, 0.f);
         const float4 b = n0 + lr < N ? *(const float4*)(X + (long long)(n0 + lr) * ldx + k0 + lc) : make_float4(0.f, 0.f, 0.f, 0.f);
         As[lc][lr] = a.x; As[lc + 1][lr] = a.y; As[lc + 2][lr] = a.z; As[lc + 3][lr] = a.w;
         Bs[lc][lr] = b.x; Bs[lc + 1][lr] = b.y; Bs[lc + 2][lr] = b.z; Bs[lc + 3][lr] = b.w;
@@ -531,3 +538,7 @@ extern "C" __global__ void __launch_bounds__(256) pf_sgemm_nt(const float* __res
             if (m < M && n < N) Y[(long long)n * ldy + m] = acc[i][j];
         }
 }
+extern "C" __global__ void __launch_bounds__(256) pf_sgemm_nt(const float* __restrict__ W, int M, const float* __restrict__ X, int ldx, int N, int K,
+                                                              float* __restrict__ Y, int ldy) { sgemm_nt<false>(W, K, M, X, ldx, N, K, Y, ldy); }
+extern "C" __global__ void __launch_bounds__(256) pf_sgemm_bf16(const unsigned short* __restrict__ W, int ldw, int M, const float* __restrict__ X, int ldx,
+                                                                int N, int K, float* __restrict__ Y, int ldy) { sgemm_nt<true>(W, ldw, M, X, ldx, N, K, Y, ldy); }

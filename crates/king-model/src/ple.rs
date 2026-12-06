@@ -222,6 +222,13 @@ impl PleGpu {
             w = self.val_w.ptr; y = value; n_out = N_EMBD as i32;
             s.launch(self.mv_t, Launch { grid: ((n_out as u32).div_ceil(8), t as u32, 1), block: (256, 1, 1), smem: 0 },
                      &mut [arg!(w), arg!(x), arg!(y), arg!(n_in), arg!(n_out)]).map_err(e)?;
+        }
+        self.inject_t(s, r, key, value, t)
+    }
+
+    /// So a injecao de `step_t` (key/value ja calculados, p. ex. pelo GEMM do prefill).
+    pub fn inject_t(&self, s: &Stream, r: u64, key: u64, value: u64, t: usize) -> Res<()> {
+        unsafe {
             let (mut rp, mut kp, mut vp, mut nk, mut nq, mut nc, mut cw, mut h, mut go, mut gd, mut co, mut eps, mut nt) =
                 (r, key, value, self.nk.ptr, self.nq.ptr, self.nc.ptr, self.conv_w.ptr,
                  self.hist.ptr, self.gate.ptr, self.gated.ptr, self.conv.ptr, self.eps, t as i32);

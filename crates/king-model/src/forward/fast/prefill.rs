@@ -23,12 +23,14 @@ const ATTN_SMEM: usize = (2 * 32 * 257 + 8 * 256) * 4;
 const FA_WARPS: usize = 2;
 const FA_SMEM: usize = FA_WARPS * 2 * 16 * 264 * 2;
 /// Atencao do prefill com tensor cores (`pf_fa`)? `QR_PF_FA=0` volta ao `pf_attn` escalar.
+/// PLE (key/value) e projecao do indexer como GEMM f32 (`pf_sgemm_bf16`)? `QR_PF_GEMM=0` volta aos matvec por token.
+fn gemm_on() -> bool { std::env::var("QR_PF_GEMM").map_or(true, |v| v != "0") }
 fn fa_on() -> bool { std::env::var("QR_PF_FA").map_or(true, |v| v != "0") }
 const NCAT: usize = 10;
 const CATS: [&str; NCAT] = ["hc (mix/norm/post)", "densos (gemv_t)", "GDN recorrencia", "atencao", "indexer QSA", "roteador", "experts", "shared", "PLE", "cabeca/logits"];
 
 pub(super) struct PfK { _m: Module, proj: Function, qk: Function, pool: Function, ring: Function, score: Function, select: Function, attn: Function, fa: Function,
-    group: Function, gather: Function, scatter: Function, sgemm: Function, mq: Option<Mmq> }
+    group: Function, gather: Function, scatter: Function, sgemm: Function, sgemm_bf: Function, mq: Option<Mmq> }
 impl PfK {
     fn new() -> Res<Self> {
         let m = Module::load(king_cuda::cubin::PREFILL).map_err(e)?;
@@ -36,7 +38,7 @@ impl PfK {
         let attn = f("pf_attn")?;
         attn.set_max_dynamic_smem(ATTN_SMEM as u32).map_err(e)?;
         let mq = if mmq_on() { Some(Mmq::new().map_err(e)?) } else { None };
-        Ok(Self { mq, fa: f("pf_fa")?, sgemm: f("pf_sgemm_nt")?, group: f("pf_moe_group")?, gather: f("pf_moe_gather")?, scatter: f("pf_moe_scatter")?, proj: f("pf_ix_proj")?, qk: f("pf_ix_qk")?, pool: f("pf_ix_pool")?, ring: f("pf_ix_ring")?, score: f("pf_ix_score")?, select: f("pf_ix_select")?, attn, _m: m })
+        Ok(Self { mq, fa: f("pf_fa")?, sgemm: f("pf_sgemm_nt")?, sgemm_bf: f("pf_sgemm_bf16")?, group: f("pf_moe_group")?, gather: f("pf_moe_gather")?, scatter: f("pf_moe_scatter")?, proj: f("pf_ix_proj")?, qk: f("pf_ix_qk")?, pool: f("pf_ix_pool")?, ring: f("pf_ix_ring")?, score: f("pf_ix_score")?, select: f("pf_ix_select")?, attn, _m: m })
     }
 }
 
@@ -153,7 +155,14 @@ impl<'g> Model<'g> {
             for il in 0..N_LAYER {
                 if il == self.ple_il {
                     s.copy_htod(&w.bb, &emb).map_err(e)?;
-                    self.ple.step_t(s, w.r.ptr, w.bb.ptr, w.big.ptr, Ws::at(&w.big, w.t * 8192), t)?;
+                    let (key, value) = (w.big.ptr, Ws::at(&w.big, w.t * 8192));
+                    if gemm_on() {
+                        // key/value da PLE (BF16) como GEMM em f32: o peso sai da DRAM uma vez por bloco, nao por token
+                        let (pl, ch) = (&self.ple, 4 * N_EMBD);
+                        self.sgemm(true, pl.key_w.ptr, N_EMBD, ch, w.bb.ptr, N_EMBD, t, N_EMBD, key, ch)?;
+                        self.sgemm(true, pl.val_w.ptr, N_EMBD, N_EMBD, w.bb.ptr, N_EMBD, t, N_EMBD, value, N_EMBD)?;
+                        pl.inject_t(s, w.r.ptr, key, value, t)?;
+                    } else { self.ple.step_t(s, w.r.ptr, w.bb.ptr, key, value, t)?; }
                     self.tick(&w, 8)?;
                 }
                 self.pf_layer(fw, &w, il, t, pos0, qsa)?;
@@ -200,6 +209,21 @@ impl<'g> Model<'g> {
             p.1 = now;
         }
         Ok(())
+    }
+
+    /// `y[n*ldy + m] = sum_k W[m][k] x[n*ldx + k]` (m < rows, n < t, k < cols) em f32: `pf_sgemm_nt` (W F32) ou `pf_sgemm_bf16`.
+    fn sgemm(&self, bf: bool, wp: u64, ldw: usize, rows: usize, x: u64, ldx: usize, t: usize, cols: usize, y: u64, ldy: usize) -> Res<()> {
+        let k = self.fast.as_ref().unwrap().pf.get().unwrap();
+        if cols % 16 != 0 || ldx % 4 != 0 || ldw % 4 != 0 { return Err("sgemm: cols % 16, ldx % 4 e ldw % 4".into()); }
+        let l = Launch { grid: (rows.div_ceil(64) as u32, t.div_ceil(64) as u32, 1), block: (256, 1, 1), smem: 0 };
+        let (mut wp, mut lw, mut m, mut x, mut lx, mut n, mut kk, mut y, mut ly) =
+            (wp, ldw as i32, rows as i32, x, ldx as i32, t as i32, cols as i32, y, ldy as i32);
+        // SAFETY: pf_sgemm_nt(const float*, int M, const float*, int, int, int, float*, int) e
+        // pf_sgemm_bf16(const ushort*, int ldw, int M, const float*, int, int, int, float*, int).
+        unsafe {
+            if bf { self.s.launch(k.sgemm_bf, l, &mut [arg!(wp), arg!(lw), arg!(m), arg!(x), arg!(lx), arg!(n), arg!(kk), arg!(y), arg!(ly)]).map_err(e) }
+            else { self.s.launch(k.sgemm, l, &mut [arg!(wp), arg!(m), arg!(x), arg!(lx), arg!(n), arg!(kk), arg!(y), arg!(ly)]).map_err(e) }
+        }
     }
 
     fn pgt(&self, fw: &FastW, m: &FMat, x: u64, x_stride: usize, y: u64, t: usize) -> Res<()> {
@@ -304,12 +328,7 @@ impl<'g> Model<'g> {
         let rt = &lw.router;
         if rt.ty == GgmlType::F32 && rt.cols % 16 == 0 && std::env::var("QR_PF_SGEMM").map_or(true, |v| v != "0") {
             // roteador F32 (repacked = linha a linha) num GEMM f32 em tiles 64x64: o peso sai da DRAM uma vez por bloco
-            let k = fw.pf.get().unwrap();
-            let (mut wp, mut m, mut x, mut ldx, mut n, mut kk, mut y, mut ldy) =
-                (rt.buf.ptr, rt.rows as i32, w.a.ptr, N_EMBD as i32, t as i32, rt.cols as i32, w.logits_r.ptr, rt.rows as i32);
-            // SAFETY: pf_sgemm_nt(const float*, int, const float*, int, int, int, float*, int).
-            unsafe { s.launch(k.sgemm, Launch { grid: (rt.rows.div_ceil(64) as u32, t.div_ceil(64) as u32, 1), block: (256, 1, 1), smem: 0 },
-                &mut [arg!(wp), arg!(m), arg!(x), arg!(ldx), arg!(n), arg!(kk), arg!(y), arg!(ldy)]).map_err(e)?; }
+            self.sgemm(false, rt.buf.ptr, rt.cols, rt.rows, w.a.ptr, N_EMBD, t, rt.cols, w.logits_r.ptr, rt.rows)?;
         } else { self.pgt(fw, rt, w.a.ptr, N_EMBD, w.logits_r.ptr, t)?; }
         self.hcm.moe_route_t(s, w.logits_r.ptr, w.ids.ptr, w.wts.ptr, t).map_err(e)?;
         self.tick(w, 5)?;
@@ -377,8 +396,11 @@ impl<'g> Model<'g> {
         let (ix, qi, kr, sc, cl, ncl, scs) = w.ix.as_ref().unwrap();
         // SAFETY: assinaturas em prefill.cu (pf_ix_*); ponteiros de dispositivo vivos ate o fim do prefill.
         unsafe {
-            let (mut a0, mut a1, mut a2) = (wp, w.a.ptr, ix.ptr);
-            s.launch(k.proj, Launch { grid: ((IXR / 16) as u32, t as u32, 1), block: (512, 1, 1), smem: 0 }, &mut [arg!(a0), arg!(a1), arg!(a2)]).map_err(e)?;
+            if gemm_on() { self.sgemm(true, wp, N_EMBD, IXR, w.a.ptr, N_EMBD, t, N_EMBD, ix.ptr, IXR)?; }
+            else {
+                let (mut a0, mut a1, mut a2) = (wp, w.a.ptr, ix.ptr);
+                s.launch(k.proj, Launch { grid: ((IXR / 16) as u32, t as u32, 1), block: (512, 1, 1), smem: 0 }, &mut [arg!(a0), arg!(a1), arg!(a2)]).map_err(e)?;
+            }
             let (mut b0, mut b1, mut b2, mut b3, mut b4) = (ix.ptr, nw, w.pos.ptr, qi.ptr, kr.ptr);
             s.launch(k.qk, Launch { grid: (t as u32, 1, 1), block: (160, 1, 1), smem: 0 }, &mut [arg!(b0), arg!(b1), arg!(b2), arg!(b3), arg!(b4)]).map_err(e)?;
             let pf = pos0 + ((3 - (pos0 & 3)) & 3);

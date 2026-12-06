@@ -136,7 +136,9 @@ impl Engine<'_> {
         let mut samp_ms = 0.0;
         if !greedy { self.m.logits_into(f32s(&mut self.lg))?; next = sample(f32s(&mut self.lg), &hist, pp, &mut rng, &mut cand); }
         let prompt_ms = t0.elapsed().as_secs_f64() * 1e3;
-        eprintln!("prompt {} tokens ({cached} do cache) em {prompt_ms:.1} ms", p.len());
+        // o esforco que foi para o prompt (a 1a linha do system) e o orcamento: para conferir o que o cliente pediu
+        let effort = r.prompt.split("Reasoning effort is set to ").nth(1).and_then(|t| t.split('.').next()).unwrap_or("?");
+        eprintln!("prompt {} tokens ({cached} do cache) em {prompt_ms:.1} ms; raciocinio {effort}, orcamento {:?}", p.len(), r.think_budget);
         if job.tx.send(Ev::Start { prompt: p.len(), cached, prompt_ms }).is_err() { self.cand = cand; return Ok(()); }
         let [think_on, think_off, tool_on, tool_off] = self.sp;
         let mut think = p.last() == Some(&think_on);
@@ -197,7 +199,7 @@ impl Engine<'_> {
         steps.sort_by(f64::total_cmp);
         let gen_ms = t1.elapsed().as_secs_f64() * 1e3;
         let step_ms = steps.get(steps.len() / 2).copied().unwrap_or(0.0);
-        eprintln!("gerados {ntok} tokens em {gen_ms:.0} ms ({:.1} t/s; passo mediano {step_ms:.3} ms; sampling {:.3} ms/token); fim {finish:?}",
+        eprintln!("gerados {ntok} tokens ({nthink} de raciocinio) em {gen_ms:.0} ms ({:.1} t/s; passo mediano {step_ms:.3} ms; sampling {:.3} ms/token); fim {finish:?}",
             ntok as f64 / gen_ms * 1e3, if steps.is_empty() { 0.0 } else { samp_ms / steps.len() as f64 });
         let debug = r.debug.then(|| json!({"prompt": r.prompt, "prompt_ids": p, "text": self.tok.decode(&ids), "ids": ids}));
         let _ = job.tx.send(Ev::Done(Done { finish, ntok, prompt_ms, gen_ms, step_ms, debug }));

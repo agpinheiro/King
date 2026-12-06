@@ -121,7 +121,8 @@ impl<'g> Model<'g> {
 
     /// Consome `toks` nas posicoes `tokens.len()..` em blocos e devolve o argmax depois do ultimo (como o ultimo `decode`);
     /// `logits()` fica com os logits do ultimo. Para cada posicao absoluta p >= `from`, `sink(p, logits)` recebe os logits
-    /// depois do token p (ordem crescente).
+    /// depois do token p (ordem crescente). Com `from = None`, `sink(n, &[])` no fim de cada bloco, com `n` tokens ja no
+    /// estado (progresso); um erro do sink para ali, com o estado inteiro ate `n`.
     pub fn prefill(&mut self, toks: &[u32], from: Option<usize>, sink: &mut dyn FnMut(usize, &[f32]) -> Res<()>) -> Res<(u32, PrefillStats)> {
         if toks.is_empty() { return Err("prefill vazio".into()); }
         let t0 = Instant::now();
@@ -197,6 +198,7 @@ impl<'g> Model<'g> {
                 last = id[0] as u32;
                 self.tick(&w, 9)?;
             } else { s.sync().map_err(e)?; }
+            if from.is_none() { sink(self.tokens.len(), &[])?; }
         }
         let st = PrefillStats { tokens: toks.len(), chunk: w.t, secs: t0.elapsed().as_secs_f64(), ws_bytes: w.bytes(),
                                 prof: w.prof.as_ref().map_or(vec![], |p| CATS.iter().copied().zip(p.borrow().0.iter().copied()).collect()) };

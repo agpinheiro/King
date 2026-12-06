@@ -14,6 +14,10 @@ pub struct Req {
     pub stop: Vec<String>,
     /// `"king_debug": true`: a resposta traz o prompt renderizado e os ids.
     pub debug: bool,
+    /// `return_progress` (com stream): um `Ev::Progress` por bloco do prefill.
+    pub progress: bool,
+    /// `thinking_budget_tokens`: o raciocinio fecha (`</think>`) depois de tantos tokens.
+    pub think_budget: Option<usize>,
 }
 
 /// Pedido ja interpretado: o `Req` e o que a resposta precisa saber.
@@ -22,6 +26,8 @@ pub struct Parsed {
     pub stream: bool,
     /// Ferramentas no formato OpenAI (`{"type": "function", "function": {...}}`), para tipar os argumentos.
     pub tools: Vec<Value>,
+    /// `timings_per_token`: todo pedaco do stream leva `timings`.
+    pub per_token: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -29,10 +35,12 @@ pub enum Finish { Stop, Length, StopSeq(String), Tool }
 
 #[derive(Debug)]
 pub enum Ev {
-    /// Prompt processado: tokens do prompt e quantos vieram do cache.
-    Start { prompt: usize, cached: usize },
-    /// Texto novo, de raciocinio (`think`) ou de resposta.
-    Text { think: bool, text: String },
+    /// Um bloco do prefill pronto: `processed` de `total` tokens do prompt (contando os `cache` do cache), em `ms`.
+    Progress { total: usize, cache: usize, processed: usize, ms: f64 },
+    /// Prompt processado: tokens do prompt, quantos vieram do cache e o tempo do prefill.
+    Start { prompt: usize, cached: usize, prompt_ms: f64 },
+    /// Texto novo, de raciocinio (`think`) ou de resposta; `n` tokens gerados ate aqui em `ms`.
+    Text { think: bool, text: String, n: usize, ms: f64 },
     /// Texto cru entre `<tool_call>` e `</tool_call>`.
     Tool(String),
     Done(Done),
@@ -100,16 +108,21 @@ fn num<T: serde::de::DeserializeOwned>(b: &Value, k: &str) -> Result<Option<T>, 
     }
 }
 
+/// Inteiro (aceita `2.0`); negativo = `None` (o -1 do llama.cpp: sem limite / aleatorio / o contexto todo).
+fn count(b: &Value, k: &str) -> Result<Option<usize>, String> {
+    Ok(num::<f64>(b, k)?.and_then(|v| (v >= 0.0).then_some(v as usize)))
+}
+
 /// Parametros de sampling comuns aos dois protocolos.
 fn params(b: &Value) -> Result<Params, String> {
     let mut p = Params::default();
     if let Some(v) = num::<f32>(b, "temperature")? { p.temperature = v; }
-    if let Some(v) = num::<usize>(b, "top_k")? { p.top_k = v; }
+    if let Some(v) = num::<f64>(b, "top_k")? { p.top_k = v.max(0.0) as usize; }
     if let Some(v) = num::<f32>(b, "top_p")? { p.top_p = v; }
     if let Some(v) = num::<f32>(b, "min_p")? { p.min_p = v; }
-    if let Some(v) = num::<u64>(b, "seed")? { p.seed = Some(v); }
+    if let Some(v) = num::<f64>(b, "seed")? { p.seed = (v >= 0.0).then_some(v as u64); }
     if let Some(v) = num::<f32>(b, "repeat_penalty")? { p.repeat_penalty = v; }
-    if let Some(v) = num::<usize>(b, "repeat_last_n")? { p.repeat_last_n = v; }
+    if let Some(v) = num::<f64>(b, "repeat_last_n")? { p.repeat_last_n = if v < 0.0 { usize::MAX } else { v as usize }; }
     Ok(p)
 }
 
@@ -171,14 +184,19 @@ pub fn parse_openai(text: &str) -> Result<Parsed, String> {
     if b.pointer("/chat_template_kwargs/enable_thinking") == Some(&Value::Bool(false)) { effort = Effort::Off; }
     if let Some(s) = b.pointer("/chat_template_kwargs/reasoning_effort").and_then(Value::as_str) { effort = effort_of(s)?; }
     let tj: Vec<String> = tools.iter().map(pyjson).collect();
+    // o primeiro limite presente vale; -1 (a UI do llama.cpp manda) = sem limite; `n_predict: 0` so processa o prompt
+    let lim = ["max_completion_tokens", "max_tokens", "n_predict"].into_iter().find(|k| b.get(*k).is_some_and(|v| !v.is_null()));
+    let stream = b.get("stream") == Some(&Value::Bool(true));
     let req = Req {
         prompt: king_tok::format_chat(&out, &tj, effort, true),
         params: params(&b)?,
-        max_tokens: num::<usize>(&b, "max_completion_tokens")?.or(num::<usize>(&b, "max_tokens")?),
+        max_tokens: match lim { Some(k) => count(&b, k)?, None => None },
         stop: strings(b.get("stop")),
         debug: b.get("king_debug") == Some(&Value::Bool(true)),
+        progress: stream && b.get("return_progress") == Some(&Value::Bool(true)),
+        think_budget: count(&b, "thinking_budget_tokens")?,
     };
-    Ok(Parsed { req, stream: b.get("stream") == Some(&Value::Bool(true)), tools })
+    Ok(Parsed { req, stream, tools, per_token: b.get("timings_per_token") == Some(&Value::Bool(true)) })
 }
 
 /// `/v1/messages`. `system` no topo e mensagens `role: "system"` no meio (o Claude Code manda) viram turnos de system.
@@ -251,8 +269,9 @@ pub fn parse_anthropic(text: &str) -> Result<Parsed, String> {
         max_tokens: num::<usize>(&b, "max_tokens")?,
         stop: strings(b.get("stop_sequences")),
         debug: b.get("king_debug") == Some(&Value::Bool(true)),
+        ..Req::default()
     };
-    Ok(Parsed { req, stream: b.get("stream") == Some(&Value::Bool(true)), tools })
+    Ok(Parsed { req, stream: b.get("stream") == Some(&Value::Bool(true)), tools, per_token: false })
 }
 
 /// Texto entre `<tool_call>` e `</tool_call>` (`<function=N>\n<parameter=P>\nV\n</parameter>\n...</function>`) -> (nome,
@@ -291,9 +310,18 @@ pub fn chunk(s: &str) -> String { format!("{:x}\r\n{s}\r\n", s.len()) }
 fn finish_openai(f: &Finish) -> &'static str { match f { Finish::Stop | Finish::StopSeq(_) => "stop", Finish::Length => "length", Finish::Tool => "tool_calls" } }
 fn finish_anthropic(f: &Finish) -> &'static str { match f { Finish::Stop => "end_turn", Finish::StopSeq(_) => "stop_sequence", Finish::Length => "max_tokens", Finish::Tool => "tool_use" } }
 
-fn timings(start: (usize, usize), d: &Done) -> Value {
-    json!({"prompt_n": start.0 - start.1, "cache_n": start.1, "prompt_ms": d.prompt_ms, "predicted_n": d.ntok, "predicted_ms": d.gen_ms,
-           "predicted_per_second": if d.gen_ms > 0.0 { d.ntok as f64 / d.gen_ms * 1e3 } else { 0.0 }, "decode_step_ms_median": d.step_ms})
+/// `timings` do llama-server: `start` = (tokens do prompt, do cache), `n` tokens gerados em `gen_ms`.
+fn timings(start: (usize, usize), prompt_ms: f64, n: usize, gen_ms: f64) -> Value {
+    let rate = |n: usize, ms: f64| if ms > 0.0 { n as f64 / ms * 1e3 } else { 0.0 };
+    let pn = start.0 - start.1;
+    json!({"cache_n": start.1, "prompt_n": pn, "prompt_ms": prompt_ms, "prompt_per_second": rate(pn, prompt_ms),
+           "predicted_n": n, "predicted_ms": gen_ms, "predicted_per_second": rate(n, gen_ms)})
+}
+
+fn timings_done(start: (usize, usize), d: &Done) -> Value {
+    let mut t = timings(start, d.prompt_ms, d.ntok, d.gen_ms);
+    t["decode_step_ms_median"] = json!(d.step_ms);
+    t
 }
 
 /// Uma chamada de ferramenta pronta: (nome, argumentos) ou, se nao deu para ler, `None` (o texto cru vai como resposta).
@@ -309,7 +337,10 @@ pub struct Out {
     pub model: String,
     pub created: u64,
     pub tools: Vec<Value>,
+    /// `timings` em todo pedaco de texto (OpenAI stream).
+    pub per_token: bool,
     start: (usize, usize),
+    prompt_ms: f64,
     think: String,
     text: String,
     calls: Vec<(String, Map<String, Value>)>,
@@ -320,7 +351,7 @@ pub struct Out {
 
 impl Out {
     pub fn new(anthropic: bool, id: String, model: String, created: u64, tools: Vec<Value>) -> Self {
-        Self { anthropic, id, model, created, tools, start: (0, 0), think: String::new(), text: String::new(), calls: vec![], open: 0, idx: 0 }
+        Self { anthropic, id, model, created, tools, per_token: false, start: (0, 0), prompt_ms: 0.0, think: String::new(), text: String::new(), calls: vec![], open: 0, idx: 0 }
     }
 
     fn chunk_oa(&self, delta: Value, finish: Option<&str>) -> Value {
@@ -354,8 +385,15 @@ impl Out {
     pub fn on(&mut self, e: Ev) -> Vec<String> {
         let mut ev = vec![];
         match e {
-            Ev::Start { prompt, cached } => {
-                self.start = (prompt, cached);
+            Ev::Progress { total, cache, processed, ms } => {
+                if !self.anthropic {
+                    let mut c = self.chunk_oa(json!({"role": "assistant", "content": null}), None);
+                    c["prompt_progress"] = json!({"total": total, "cache": cache, "processed": processed, "time_ms": ms});
+                    ev.push(sse(None, &c.to_string()));
+                }
+            }
+            Ev::Start { prompt, cached, prompt_ms } => {
+                (self.start, self.prompt_ms) = ((prompt, cached), prompt_ms);
                 if self.anthropic {
                     let msg = json!({"id": self.id, "type": "message", "role": "assistant", "model": self.model, "content": [], "stop_reason": null,
                                      "stop_sequence": null, "usage": {"input_tokens": prompt - cached, "output_tokens": 0, "cache_read_input_tokens": cached, "cache_creation_input_tokens": 0}});
@@ -364,7 +402,7 @@ impl Out {
                     ev.push(sse(None, &self.chunk_oa(json!({"role": "assistant", "content": ""}), None).to_string()));
                 }
             }
-            Ev::Text { think, text } => {
+            Ev::Text { think, text, n, ms } => {
                 if text.is_empty() { return ev; }
                 if think { self.think.push_str(&text) } else { self.text.push_str(&text) }
                 if self.anthropic {
@@ -373,11 +411,13 @@ impl Out {
                     ev.push(sse(Some("content_block_delta"), &json!({"type": "content_block_delta", "index": self.idx - 1, "delta": d}).to_string()));
                 } else {
                     let d = if think { json!({"reasoning_content": text}) } else { json!({"content": text}) };
-                    ev.push(sse(None, &self.chunk_oa(d, None).to_string()));
+                    let mut c = self.chunk_oa(d, None);
+                    if self.per_token && n > 0 { c["timings"] = timings(self.start, self.prompt_ms, n, ms); }
+                    ev.push(sse(None, &c.to_string()));
                 }
             }
             Ev::Tool(raw) => match tool_or_text(&raw, &self.tools) {
-                Err(t) => return self.on(Ev::Text { think: false, text: t }),
+                Err(t) => return self.on(Ev::Text { think: false, text: t, n: 0, ms: 0.0 }),
                 Ok((name, args)) => {
                     let n = self.calls.len();
                     if self.anthropic {
@@ -402,12 +442,12 @@ impl Out {
                     self.block(0, &mut ev);
                     let sseq = match &d.finish { Finish::StopSeq(s) => json!(s), _ => Value::Null };
                     ev.push(sse(Some("message_delta"), &json!({"type": "message_delta", "delta": {"stop_reason": finish_anthropic(&d.finish), "stop_sequence": sseq},
-                        "usage": self.usage_an(&d), "timings": timings(self.start, &d)}).to_string()));
+                        "usage": self.usage_an(&d), "timings": timings_done(self.start, &d)}).to_string()));
                     ev.push(sse(Some("message_stop"), &json!({"type": "message_stop"}).to_string()));
                 } else {
                     let mut c = self.chunk_oa(json!({}), Some(finish_openai(&d.finish)));
                     c["usage"] = self.usage_oa(&d);
-                    c["timings"] = timings(self.start, &d);
+                    c["timings"] = timings_done(self.start, &d);
                     if let Some(x) = &d.debug { c["king"] = x.clone(); }
                     ev.push(sse(None, &c.to_string()));
                     ev.push(sse(None, "[DONE]"));
@@ -437,7 +477,7 @@ impl Out {
             }
             let sseq = match &d.finish { Finish::StopSeq(s) => json!(s), _ => Value::Null };
             json!({"id": self.id, "type": "message", "role": "assistant", "model": self.model, "content": content,
-                   "stop_reason": finish_anthropic(&d.finish), "stop_sequence": sseq, "usage": self.usage_an(d), "timings": timings(self.start, d)})
+                   "stop_reason": finish_anthropic(&d.finish), "stop_sequence": sseq, "usage": self.usage_an(d), "timings": timings_done(self.start, d)})
         } else {
             let mut msg = json!({"role": "assistant", "content": if text.is_empty() && !self.calls.is_empty() { Value::Null } else { json!(text) }});
             if !think.is_empty() { msg["reasoning_content"] = json!(think); }
@@ -447,11 +487,67 @@ impl Out {
             }
             let mut r = json!({"id": self.id, "object": "chat.completion", "created": self.created, "model": self.model,
                                "choices": [{"index": 0, "message": msg, "finish_reason": finish_openai(&d.finish)}],
-                               "usage": self.usage_oa(d), "timings": timings(self.start, d)});
+                               "usage": self.usage_oa(d), "timings": timings_done(self.start, d)});
             if let Some(x) = &d.debug { r["king"] = x.clone(); }
             r
         }
     }
+}
+
+/// O modelo servido, para `/props` e `/v1/models`.
+pub struct Info {
+    pub alias: String,
+    pub path: String,
+    pub n_ctx: usize,
+    pub n_ctx_train: u64,
+    pub n_vocab: usize,
+    /// `tokenizer.chat_template` do GGUF (a UI le dele se o modelo raciocina).
+    pub template: String,
+    pub bos: String,
+    pub eos: String,
+}
+
+/// `GET /props` no formato do llama-server (`get_res_props`), um slot, so texto. Os parametros sao os padroes do King; os
+/// samplers que ele nao tem aparecem desligados.
+pub fn props(i: &Info) -> Value {
+    let p = Params::default();
+    let params = json!({
+        "seed": -1, "temperature": p.temperature, "dynatemp_range": 0.0, "dynatemp_exponent": 1.0, "top_k": p.top_k, "top_p": p.top_p,
+        "min_p": p.min_p, "top_n_sigma": -1.0, "xtc_probability": 0.0, "xtc_threshold": 0.1, "typical_p": 1.0, "repeat_last_n": p.repeat_last_n,
+        "repeat_penalty": p.repeat_penalty, "presence_penalty": 0.0, "frequency_penalty": 0.0, "dry_multiplier": 0.0, "dry_base": 1.75,
+        "dry_allowed_length": 2, "dry_penalty_last_n": -1, "mirostat": 0, "mirostat_tau": 5.0, "mirostat_eta": 0.1, "max_tokens": -1,
+        "n_predict": -1, "n_keep": 0, "n_discard": 0, "ignore_eos": false, "stream": true, "n_probs": 0, "min_keep": 0,
+        "reasoning_format": "auto", "reasoning_in_content": false, "samplers": ["penalties", "temperature", "top_k", "min_p", "top_p"],
+        "timings_per_token": false, "post_sampling_probs": false, "backend_sampling": false, "lora": [],
+    });
+    json!({
+        "default_generation_settings": {"params": params, "n_ctx": i.n_ctx},
+        "total_slots": 1,
+        "model_alias": i.alias,
+        "model_path": i.path,
+        "modalities": {"vision": false, "video": false, "audio": false},
+        "endpoint_slots": false,
+        "endpoint_props": false,
+        "endpoint_metrics": false,
+        "ui": true,
+        "ui_settings": {},
+        "chat_template": i.template,
+        "bos_token": i.bos,
+        "eos_token": i.eos,
+        "build_info": concat!("king-server ", env!("CARGO_PKG_VERSION")),
+        "is_sleeping": false,
+        "cors_proxy_enabled": false,
+        "ui_agent": false,
+    })
+}
+
+/// `GET /v1/models`: o modelo, com a arquitetura (so texto) e o `meta` que a UI mostra.
+pub fn models(i: &Info, created: u64) -> Value {
+    json!({"object": "list", "data": [{
+        "id": i.alias, "object": "model", "created": created, "owned_by": "king", "aliases": [], "tags": [],
+        "architecture": {"input_modalities": ["text"], "output_modalities": ["text"]},
+        "meta": {"n_ctx": i.n_ctx, "n_ctx_train": i.n_ctx_train, "n_vocab": i.n_vocab},
+    }]})
 }
 
 /// Erro no formato de cada protocolo.
@@ -531,9 +627,9 @@ If you choose to call a function, use exactly this format:\n<tool_call>\n<functi
     fn openai_stream_sequence() {
         let mut o = Out::new(false, "x".into(), "king".into(), 1, vec![]);
         let mut all = vec![];
-        all.extend(o.on(Ev::Start { prompt: 10, cached: 4 }));
-        all.extend(o.on(Ev::Text { think: true, text: "hm".into() }));
-        all.extend(o.on(Ev::Text { think: false, text: "oi".into() }));
+        all.extend(o.on(Ev::Start { prompt: 10, cached: 4, prompt_ms: 3.0 }));
+        all.extend(o.on(Ev::Text { think: true, text: "hm".into(), n: 1, ms: 5.0 }));
+        all.extend(o.on(Ev::Text { think: false, text: "oi".into(), n: 2, ms: 10.0 }));
         all.extend(o.on(Ev::Done(done(Finish::Stop))));
         let d = data(&all);
         assert_eq!(d[0]["choices"][0]["delta"]["role"], "assistant");
@@ -547,14 +643,63 @@ If you choose to call a function, use exactly this format:\n<tool_call>\n<functi
     }
 
     #[test]
+    fn ui_request_is_accepted() {
+        // o corpo que a UI do llama.cpp manda (chat.service.ts: sendMessage), com os samplers que o King ignora
+        let p = parse_openai(r#"{"messages": [{"role": "user", "content": [{"type": "text", "text": "oi"}]}], "stream": true,
+            "return_progress": true, "sse_ping_interval": 1, "reasoning_format": "auto", "chat_template_kwargs": {"enable_thinking": true},
+            "thinking_budget_tokens": 512, "reasoning_control": true, "temperature": 0.8, "max_tokens": -1, "dynatemp_range": 0,
+            "dynatemp_exponent": 1, "top_k": 40, "top_p": 0.95, "min_p": 0.05, "xtc_probability": 0, "xtc_threshold": 0.1, "typ_p": 1,
+            "repeat_last_n": -1, "repeat_penalty": 1, "presence_penalty": 0, "frequency_penalty": 0, "dry_multiplier": 0, "dry_base": 1.75,
+            "dry_allowed_length": 2, "dry_penalty_last_n": -1, "samplers": ["top_k", "top_p"], "backend_sampling": false,
+            "timings_per_token": true, "model": "king"}"#).unwrap();
+        assert_eq!((p.stream, p.per_token, p.req.progress, p.req.max_tokens, p.req.think_budget), (true, true, true, None, Some(512)));
+        assert_eq!((p.req.params.top_k, p.req.params.repeat_last_n), (40, usize::MAX));
+        // pre-encode: so o prompt; sem stream nao ha progresso
+        let p = parse_openai(r#"{"messages": [{"role": "user", "content": "oi"}], "n_predict": 0, "stream": false, "return_progress": true}"#).unwrap();
+        assert_eq!((p.req.max_tokens, p.req.progress), (Some(0), false));
+        let p = parse_openai(r#"{"messages": [{"role": "user", "content": "oi"}], "max_tokens": 7, "n_predict": 0, "seed": -1}"#).unwrap();
+        assert_eq!((p.req.max_tokens, p.req.params.seed), (Some(7), None));
+    }
+
+    #[test]
+    fn openai_progress_and_per_token_timings() {
+        let mut o = Out::new(false, "x".into(), "king".into(), 1, vec![]);
+        o.per_token = true;
+        let mut all = o.on(Ev::Progress { total: 10, cache: 4, processed: 10, ms: 2.5 });
+        all.extend(o.on(Ev::Start { prompt: 10, cached: 4, prompt_ms: 3.0 }));
+        all.extend(o.on(Ev::Text { think: false, text: "oi".into(), n: 2, ms: 10.0 }));
+        let d = data(&all);
+        assert_eq!(d[0]["prompt_progress"], json!({"total": 10, "cache": 4, "processed": 10, "time_ms": 2.5}));
+        assert_eq!(d[0]["choices"][0]["delta"]["content"], Value::Null);
+        let t = &d[2]["timings"];
+        assert_eq!((t["prompt_n"].clone(), t["cache_n"].clone(), t["predicted_n"].clone(), t["predicted_per_second"].clone()), (json!(6), json!(4), json!(2), json!(200.0)));
+        // no Anthropic o progresso nao sai
+        assert!(Out::new(true, "m".into(), "king".into(), 1, vec![]).on(Ev::Progress { total: 1, cache: 0, processed: 1, ms: 1.0 }).is_empty());
+    }
+
+    #[test]
+    fn props_and_models_like_llama_server() {
+        let i = Info { alias: "king".into(), path: "m.gguf".into(), n_ctx: 4096, n_ctx_train: 262144, n_vocab: 7, template: "{% if x %}<think>{% endif %}".into(),
+                       bos: "".into(), eos: "<|im_end|>".into() };
+        let p = props(&i);
+        assert_eq!((p["default_generation_settings"]["n_ctx"].clone(), p["total_slots"].clone(), p["model_path"].clone()), (json!(4096), json!(1), json!("m.gguf")));
+        assert_eq!(p["modalities"], json!({"vision": false, "video": false, "audio": false}));
+        assert_eq!(p["default_generation_settings"]["params"]["top_k"], 40);
+        assert!(p["chat_template"].as_str().unwrap().contains("<think>") && p.get("role").is_none());
+        let m = models(&i, 5);
+        assert_eq!((m["data"][0]["id"].clone(), m["data"][0]["meta"]["n_ctx_train"].clone()), (json!("king"), json!(262144)));
+        assert_eq!(m["data"][0]["architecture"]["input_modalities"], json!(["text"]));
+    }
+
+    #[test]
     fn anthropic_stream_sequence() {
         let tools = vec![json!({"type": "function", "function": {"name": "get"}})];
         let mut o = Out::new(true, "m".into(), "king".into(), 1, tools);
         let mut all = vec![];
-        all.extend(o.on(Ev::Start { prompt: 10, cached: 4 }));
-        all.extend(o.on(Ev::Text { think: true, text: "a".into() }));
-        all.extend(o.on(Ev::Text { think: true, text: "b".into() }));
-        all.extend(o.on(Ev::Text { think: false, text: "c".into() }));
+        all.extend(o.on(Ev::Start { prompt: 10, cached: 4, prompt_ms: 3.0 }));
+        all.extend(o.on(Ev::Text { think: true, text: "a".into(), n: 1, ms: 1.0 }));
+        all.extend(o.on(Ev::Text { think: true, text: "b".into(), n: 1, ms: 1.0 }));
+        all.extend(o.on(Ev::Text { think: false, text: "c".into(), n: 1, ms: 1.0 }));
         all.extend(o.on(Ev::Tool("<function=get>\n<parameter=x>\n1\n</parameter>\n</function>".into())));
         all.extend(o.on(Ev::Done(done(Finish::Tool))));
         let names: Vec<&str> = all.iter().map(|e| e.lines().next().unwrap().strip_prefix("event: ").unwrap()).collect();

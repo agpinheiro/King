@@ -2,11 +2,15 @@
 //! um pedido por vez (os outros esperam na fila do canal). Cache de prompt de um slot: o KV e truncado por posicao e o
 //! estado recorrente (GDN, PLE, anel do QSA) volta do retrato tirado no fim do ultimo prompt.
 //!
+//! Em `/` serve a web UI do llama.cpp (embutida, `ui.rs`) e o que ela pede: `/props`, `/v1/models`, progresso do prefill,
+//! `timings` por token e o fim do raciocinio por `/v1/chat/completions/control`.
+//!
 //! king-server [--model GGUF] [--ctx 32768] [--kv f16|q4_0] [--host 127.0.0.1] [--port 8090] [--alias king]
 mod api;
 mod sample;
+mod ui;
 
-use api::{chunk, error_json, Done, Ev, Finish, Out, Req};
+use api::{chunk, error_json, Done, Ev, Finish, Info, Out, Req};
 use king_cuda::PinnedBuf;
 use king_gguf::{Gguf, Value as GV};
 use king_model::forward::{resident_bytes, Mode, Model, Snapshot};
@@ -16,15 +20,25 @@ use serde_json::json;
 use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
-use tiny_http::{Header, Method, Request, Response, Server};
+use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
 type Res<T> = Result<T, String>;
 
 /// Linhas do `output.weight` (logits por token).
 const VOCAB: usize = 248320;
 
-struct Job { req: Req, tx: Sender<Ev> }
+struct Job { req: Req, tx: Sender<Ev>, id: String }
+
+/// `POST /v1/chat/completions/control` com `reasoning_end`: o id da resposta cujo raciocinio deve fechar agora.
+static END_THINK: Mutex<Option<String>> = Mutex::new(None);
+
+/// O pedido de fechar o raciocinio de `id` (consumido aqui).
+fn end_think(id: &str) -> bool {
+    let mut g = END_THINK.lock().unwrap_or_else(|e| e.into_inner());
+    if g.as_deref() == Some(id) { *g = None; true } else { false }
+}
 
 fn strs(g: &Gguf, k: &str) -> Res<Vec<String>> {
     let a = g.metadata().get(k).and_then(GV::as_arr).ok_or(format!("{k} ausente"))?;
@@ -89,8 +103,30 @@ impl Engine<'_> {
         if p.is_empty() || p.len() >= self.ctx { return Err(format!("prompt de {} tokens nao cabe no contexto de {}", p.len(), self.ctx)); }
         if std::env::var("KING_NO_CACHE").is_ok_and(|v| v == "1") { self.m.reset()?; }
         let cached = self.reuse(&p)?;
-        let (mut next, _) = self.m.prefill(&p[cached..], None, &mut |_, _| Ok(()))?;
+        // com progresso, um `Ev::Progress` por bloco do prefill; se o cliente saiu, o prefill para ali e o estado vivo fica
+        // com o prefixo ja processado (que o proximo pedido aproveita)
+        let mut gone = false;
+        let pf = self.m.prefill(&p[cached..], None, &mut |n, _| {
+            if !r.progress { return Ok(()); }
+            let ev = Ev::Progress { total: p.len(), cache: cached, processed: n, ms: t0.elapsed().as_secs_f64() * 1e3 };
+            if job.tx.send(ev).is_err() { gone = true; return Err(format!("cliente saiu no prefill ({n} de {} tokens)", p.len())); }
+            Ok(())
+        });
+        let mut next = match pf {
+            Ok((x, _)) => x,
+            Err(m) if gone => { eprintln!("{m}"); return Ok(()); }
+            Err(m) => return Err(m),
+        };
         self.m.save_state(&mut self.snap)?;
+        if r.max_tokens == Some(0) {
+            // so o prompt (o pre-encode da UI: `n_predict: 0`)
+            let prompt_ms = t0.elapsed().as_secs_f64() * 1e3;
+            eprintln!("prompt {} tokens ({cached} do cache) em {prompt_ms:.1} ms; nada a gerar", p.len());
+            if job.tx.send(Ev::Start { prompt: p.len(), cached, prompt_ms }).is_ok() {
+                let _ = job.tx.send(Ev::Done(Done { finish: Finish::Length, ntok: 0, prompt_ms, gen_ms: 0.0, step_ms: 0.0, debug: None }));
+            }
+            return Ok(());
+        }
         let pp = &r.params;
         let greedy = pp.temperature <= 0.0 && pp.repeat_penalty == 1.0;
         let mut rng = Rng::new(pp.seed.unwrap_or_else(|| SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64)));
@@ -100,20 +136,24 @@ impl Engine<'_> {
         if !greedy { self.m.logits_into(f32s(&mut self.lg))?; next = sample(f32s(&mut self.lg), &hist, pp, &mut rng, &mut cand); }
         let prompt_ms = t0.elapsed().as_secs_f64() * 1e3;
         eprintln!("prompt {} tokens ({cached} do cache) em {prompt_ms:.1} ms", p.len());
-        if job.tx.send(Ev::Start { prompt: p.len(), cached }).is_err() { self.cand = cand; return Ok(()); }
+        if job.tx.send(Ev::Start { prompt: p.len(), cached, prompt_ms }).is_err() { self.cand = cand; return Ok(()); }
         let [think_on, think_off, tool_on, tool_off] = self.sp;
         let mut think = p.last() == Some(&think_on);
         let (mut lead, mut tool, mut had_tool) = ([true, true], None::<String>, false);
         let (mut dec, mut stop) = (StreamDecoder::default(), Stopper::new(r.stop.clone()));
-        let (t1, mut ntok, mut steps, mut ids) = (Instant::now(), 0usize, Vec::new(), Vec::new());
-        // texto novo de um canal; o comeco de cada canal perde o espaco inicial
-        let push = |emit: &mut Vec<Ev>, lead: &mut bool, think: bool, text: String| {
+        let (t1, mut ntok, mut nthink, mut steps, mut ids) = (Instant::now(), 0usize, 0usize, Vec::new(), Vec::new());
+        // texto novo de um canal; o comeco de cada canal perde o espaco inicial. `at` = (tokens gerados, ms)
+        let push = |emit: &mut Vec<Ev>, lead: &mut bool, think: bool, text: String, at: (usize, f64)| {
             let t = if *lead { text.trim_start() } else { &text };
             if t.is_empty() { return; }
             *lead = false;
-            emit.push(Ev::Text { think, text: t.to_string() });
+            emit.push(Ev::Text { think, text: t.to_string(), n: at.0, ms: at.1 });
         };
         let finish = loop {
+            // o raciocinio fecha no orcamento (`thinking_budget_tokens`) ou a pedido da UI: o token sorteado, que o modelo
+            // ainda nao viu, vira `</think>`
+            if think && next != think_off && (r.think_budget.is_some_and(|b| nthink >= b) || end_think(&job.id)) { next = think_off; }
+            if think { nthink += 1; }
             ntok += 1;
             ids.push(next);
             hist.push(next);
@@ -125,9 +165,10 @@ impl Engine<'_> {
             else if next == tool_off { if let Some(t) = tool.take() { emit.push(Ev::Tool(t)); had_tool = true; } }
             else {
                 let text = dec.push(&self.tok, next);
+                let at = (ntok, t1.elapsed().as_secs_f64() * 1e3);
                 if let Some(t) = tool.as_mut() { t.push_str(&text); }
-                else if think { push(&mut emit, &mut lead[0], true, text); }
-                else { let (o, h) = stop.push(&text); push(&mut emit, &mut lead[1], false, o); hit = h; }
+                else if think { push(&mut emit, &mut lead[0], true, text, at); }
+                else { let (o, h) = stop.push(&text); push(&mut emit, &mut lead[1], false, o, at); hit = h; }
             }
             for e in emit { if job.tx.send(e).is_err() { eprintln!("cliente saiu depois de {ntok} tokens"); self.cand = cand; return Ok(()); } }
             if let Some(s) = hit { break Finish::StopSeq(s); }
@@ -145,10 +186,10 @@ impl Engine<'_> {
         self.cand = cand;
         if !matches!(finish, Finish::StopSeq(_)) {
             let mut emit = vec![];
-            let tail = dec.finish();
+            let (tail, at) = (dec.finish(), (ntok, t1.elapsed().as_secs_f64() * 1e3));
             if tool.is_none() {
-                if think { push(&mut emit, &mut lead[0], true, tail); }
-                else { let (o, _) = stop.push(&tail); let o = o + &stop.finish(); push(&mut emit, &mut lead[1], false, o); }
+                if think { push(&mut emit, &mut lead[0], true, tail, at); }
+                else { let (o, _) = stop.push(&tail); let o = o + &stop.finish(); push(&mut emit, &mut lead[1], false, o, at); }
             }
             for e in emit { let _ = job.tx.send(e); }
         }
@@ -163,9 +204,34 @@ impl Engine<'_> {
     }
 }
 
+fn hdr(k: &str, v: &str) -> Header { Header::from_bytes(k.as_bytes(), v.as_bytes()).unwrap() }
+
 fn reply(rq: Request, code: u16, v: &serde_json::Value) -> std::io::Result<()> {
-    let h = Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
-    rq.respond(Response::from_string(v.to_string()).with_status_code(code).with_header(h))
+    rq.respond(Response::from_string(v.to_string()).with_status_code(code).with_header(hdr("Content-Type", "application/json")))
+}
+
+/// Um arquivo da UI, em gzip como esta guardado (como o llama-server: 415 para quem nao aceita gzip).
+fn static_file(rq: Request, a: &ui::Asset) -> std::io::Result<()> {
+    let gz = rq.headers().iter().any(|h| h.field.equiv("Accept-Encoding") && h.value.as_str().contains("gzip"));
+    if !gz { return rq.respond(Response::from_string("Error: gzip is not supported by this browser").with_status_code(415)); }
+    let mut hs = vec![hdr("Content-Type", a.mime), hdr("Content-Encoding", "gzip"), hdr("Cache-Control", ui::cache_control(a))];
+    if a.path == "index.html" { hs.extend([hdr("Cross-Origin-Embedder-Policy", "credentialless"), hdr("Cross-Origin-Opener-Policy", "same-origin")]); }
+    rq.respond(Response::new(StatusCode(200), hs, a.gz, Some(a.gz.len()), None))
+}
+
+/// `POST /v1/chat/completions/control`: so `{"action": "reasoning_end", "id": <id da resposta>}` (o botao de pular o
+/// raciocinio da UI). O motor fecha o raciocinio no proximo token, se a resposta ainda estiver raciocinando.
+fn control(mut rq: Request) -> std::io::Result<()> {
+    let mut body = String::new();
+    let _ = rq.as_reader().read_to_string(&mut body);
+    let b: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+    match (b.get("action").and_then(|v| v.as_str()), b.get("id").and_then(|v| v.as_str())) {
+        (Some("reasoning_end"), Some(id)) => {
+            *END_THINK.lock().unwrap_or_else(|e| e.into_inner()) = Some(id.to_string());
+            reply(rq, 200, &json!({"success": true}))
+        }
+        _ => reply(rq, 400, &error_json(false, "esperado {\"action\": \"reasoning_end\", \"id\": ...}")),
+    }
 }
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -181,8 +247,9 @@ fn generate(mut rq: Request, anthropic: bool, jobs: &Sender<Job>, alias: &str) -
     };
     let (tx, rx) = mpsc::channel();
     let id = format!("{}{:x}{:04}", if anthropic { "msg_" } else { "chatcmpl-" }, now_s(), NEXT_ID.fetch_add(1, Ordering::Relaxed));
-    let (stream, mut out) = (p.stream, Out::new(anthropic, id, alias.to_string(), now_s(), p.tools));
-    if jobs.send(Job { req: p.req, tx }).is_err() { return reply(rq, 503, &error_json(anthropic, "motor parado")); }
+    let (stream, mut out) = (p.stream, Out::new(anthropic, id.clone(), alias.to_string(), now_s(), p.tools));
+    out.per_token = p.per_token;
+    if jobs.send(Job { req: p.req, tx, id }).is_err() { return reply(rq, 503, &error_json(anthropic, "motor parado")); }
     // o primeiro evento decide entre erro (JSON) e resposta
     let first = match rx.recv() {
         Ok(Ev::Err(m)) => return reply(rq, 400, &error_json(anthropic, &m)),
@@ -213,13 +280,21 @@ fn generate(mut rq: Request, anthropic: bool, jobs: &Sender<Job>, alias: &str) -
     w.flush()
 }
 
-fn handle(rq: Request, jobs: &Sender<Job>, alias: &str) {
+fn handle(rq: Request, jobs: &Sender<Job>, info: &Info) {
     let url = rq.url().split('?').next().unwrap_or("").to_string();
     let r = match (rq.method(), url.as_str()) {
         (Method::Get, "/health") => reply(rq, 200, &json!({"status": "ok"})),
-        (Method::Get, "/v1/models" | "/models") => reply(rq, 200, &json!({"object": "list", "data": [{"id": alias, "object": "model", "created": 0, "owned_by": "king"}]})),
-        (Method::Post, "/v1/chat/completions" | "/chat/completions") => generate(rq, false, jobs, alias),
-        (Method::Post, "/v1/messages") => generate(rq, true, jobs, alias),
+        (Method::Get, "/props") => reply(rq, 200, &api::props(info)),
+        (Method::Get, "/v1/models" | "/models") => reply(rq, 200, &api::models(info, now_s())),
+        (Method::Post, "/v1/chat/completions" | "/chat/completions") => generate(rq, false, jobs, &info.alias),
+        (Method::Post, "/v1/messages") => generate(rq, true, jobs, &info.alias),
+        (Method::Post, "/v1/chat/completions/control") => control(rq),
+        // a UI pergunta por streams retomaveis e por ferramentas do servidor; o King nao tem nenhum dos dois (o 403 e o
+        // do llama-server sem `--tools`, que a UI entende como desligado)
+        (Method::Post, "/v1/streams/lookup") => reply(rq, 200, &json!([])),
+        (_, "/tools") => reply(rq, 403, &json!({"error": {"message": "sem ferramentas no servidor", "type": "not_supported_error"}})),
+        (Method::Get, "/sw.js") => rq.respond(Response::from_string(ui::SW_JS).with_header(hdr("Content-Type", "application/javascript")).with_header(hdr("Cache-Control", "no-cache"))),
+        (Method::Get, u) if ui::find(u).is_some() => static_file(rq, ui::find(u).unwrap()),
         _ => reply(rq, 404, &json!({"error": {"message": format!("rota {url} nao existe"), "type": "not_found"}})),
     };
     if let Err(e) = r { eprintln!("http {url}: {e}"); }
@@ -273,15 +348,23 @@ fn main() -> Res<()> {
         if m.mk_level() == 2 { "King Engine" } else { "graph" }, free >> 20);
     if free < (1536 + 350) << 20 { return Err(format!("sobram {} MiB de VRAM; o minimo e 1536 + o workspace do prefill (350)", free >> 20)); }
     let lg = PinnedBuf::new(VOCAB * 4).map_err(|e| e.to_string())?;
+    let meta = |k: &str| g.metadata().get(k);
+    let info = Arc::new(Info {
+        alias, path: model.clone(), n_ctx: ctx, n_vocab: VOCAB,
+        n_ctx_train: meta("qwen4exp.context_length").and_then(GV::as_u64).unwrap_or(0),
+        template: meta("tokenizer.chat_template").and_then(GV::as_str).unwrap_or("").to_string(),
+        bos: meta("tokenizer.ggml.bos_token_id").and_then(GV::as_u64).map_or(String::new(), |b| tok.decode(&[b as u32])),
+        eos: tok.decode(&[eos]),
+    });
     let mut eng = Engine { m, tok, snap, lg, cand: Vec::new(), ctx, stops, sp };
 
     let server = Server::http(format!("{host}:{port}")).map_err(|e| format!("{host}:{port}: {e}"))?;
-    eprintln!("ouvindo em http://{host}:{port} (modelo `{alias}`)");
+    eprintln!("ouvindo em http://{host}:{port} (modelo `{}`; a UI esta em /)", info.alias);
     let (jobs, rx) = mpsc::channel::<Job>();
     std::thread::spawn(move || {
         for rq in server.incoming_requests() {
-            let (jobs, alias) = (jobs.clone(), alias.clone());
-            std::thread::spawn(move || handle(rq, &jobs, &alias));
+            let (jobs, info) = (jobs.clone(), info.clone());
+            std::thread::spawn(move || handle(rq, &jobs, &info));
         }
     });
     for job in rx { eng.run(job); }

@@ -127,7 +127,11 @@ target/release/king-server --ctx 32768 --kv q4_0 --port 8090
 curl localhost:8090/v1/chat/completions -d '{"messages":[{"role":"user","content":"oi"}],"stream":true}'
 ```
 
-`/v1/chat/completions` (OpenAI) e `/v1/messages` (Anthropic), stream e não-stream, mais `/health` e `/v1/models`.
+`/v1/chat/completions` (OpenAI) e `/v1/messages` (Anthropic), stream e não-stream, mais `/health`, `/props` e `/v1/models`.
+Em `http://127.0.0.1:8090/` fica a web UI do llama.cpp, embutida no binário (2,9 MB em gzip): conversa, raciocínio,
+velocidade ao vivo, progresso do prompt e o botão de pular o raciocínio (`/v1/chat/completions/control`). Fora: anexos
+de imagem/áudio (o King é só texto), ferramentas e MCP do servidor, streams retomáveis, `/slots` e o "continuar" de uma
+resposta.
 Um modelo, batch 1, pedidos em fila; o decode vai pelo King Engine, como no `king` (`QR_MK=0` troca pelo graph).
 Flags: `--model`, `--ctx` (32768), `--kv f16|q4_0`, `--host` (127.0.0.1), `--port` (8090), `--alias` (`king`, o nome
 em `/v1/models`).
@@ -142,6 +146,9 @@ em `/v1/models`).
 - Cache de um slot: se o prompt começa com o anterior inteiro (a conversa cresceu), só o sufixo passa pelo prefill;
   `cached_tokens` (OpenAI) / `cache_read_input_tokens` (Anthropic) dizem quanto veio do cache. Um prefixo comum parcial
   não aproveita nada: o estado recorrente só existe nos pontos salvos.
+- Também aceitos, do formato do llama-server: `n_predict` (0 = só processa o prompt), `max_tokens: -1` (sem limite),
+  `thinking_budget_tokens`, `return_progress` (`prompt_progress` a cada bloco do prefill, de 1024 tokens) e
+  `timings_per_token`; os samplers que o King não tem (`dry_*`, `xtc_*`, `typ_p`, `samplers`, ...) são ignorados.
 - `"king_debug": true` devolve o prompt renderizado e os ids gerados. `python tools/server-check.py` confere tudo pela API.
 
 ## Estrutura

@@ -1,11 +1,14 @@
 """Confere o king-server pela API (so stdlib). Uso: python tools/server-check.py [porta] [teste ...]
 
 Testes: basic (OpenAI e Anthropic, stream e nao-stream, temp 0: o texto do stream == o do nao-stream), seed, cache,
-tools, disconnect, greedy (grava logs/srv-prompt.txt e logs/srv-greedy.json para comparar com `king --prompt`),
+tools, disconnect, ui (a web UI: arquivos, /props, /v1/models e o pedido de chat como a UI manda, com progresso, timings
+por token e o botao de pular o raciocinio), greedy (grava logs/srv-prompt.txt e logs/srv-greedy.json para comparar com `king --prompt`),
 speed (300 tokens, passo mediano e custo do sampling). Sem teste: todos menos speed e greedy.
 """
+import gzip
 import http.client
 import json
+import re
 import sys
 import time
 
@@ -203,7 +206,119 @@ def speed():
         print(f"speed {name}: {t['predicted_n']} tokens, {t['predicted_per_second']:.1f} t/s, passo mediano {t['decode_step_ms_median']:.3f} ms")
 
 
-TESTS = {"basic": basic, "seed": seed, "cache": cache, "tools": tools, "disconnect": disconnect, "greedy": greedy, "speed": speed}
-for t in [a for a in ARGS if a in TESTS] or ["basic", "seed", "cache", "tools", "disconnect"]:
+def get(path, gz=True):
+    c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=60)
+    c.request("GET", path, headers={"Accept-Encoding": "gzip, deflate, br"} if gz else {})
+    r = c.getresponse()
+    d = r.read()
+    if r.getheader("Content-Encoding") == "gzip":
+        d = gzip.decompress(d)
+    return r.status, r.getheader("Content-Type"), d
+
+
+def ui_body(text, **kw):
+    """O corpo de `ChatService.sendMessage` da UI do llama.cpp com os padroes dela (stores/chat: stream e timings_per_token)."""
+    return {"messages": [{"role": "user", "content": text}], "stream": True, "return_progress": True, "sse_ping_interval": 1,
+            "reasoning_format": "auto", "reasoning_control": True, "temperature": 0.8, "max_tokens": -1, "dynatemp_range": 0,
+            "dynatemp_exponent": 1, "top_k": 40, "top_p": 0.95, "min_p": 0.05, "xtc_probability": 0, "xtc_threshold": 0.1, "typ_p": 1,
+            "repeat_last_n": 64, "repeat_penalty": 1, "presence_penalty": 0, "frequency_penalty": 0, "dry_multiplier": 0, "dry_base": 1.75,
+            "dry_allowed_length": 2, "dry_penalty_last_n": -1, "samplers": ["penalties", "dry", "top_n_sigma", "top_k", "typ_p", "top_p",
+            "min_p", "xtc", "temperature"], "backend_sampling": False, "timings_per_token": True, **kw}
+
+
+def ui():
+    st, ty, html = get("/")
+    assert st == 200 and ty.startswith("text/html"), (st, ty)
+    assert get("/", gz=False)[0] == 415
+    html = html.decode()
+    refs = set(re.findall(r'(?:href|src)="(?:\./)?([^"#?]+)"', html)) | set(re.findall(r'import\("\./([^"]+)"\)', html))
+    js = [r for r in refs if r.endswith(".js")]
+    assert js, refs
+    for r in sorted(refs):
+        st, ty, d = get("/" + r)
+        assert st == 200, (r, st)
+        print(f"  /{r}: {st} {ty} {len(d)} bytes")
+        if r.endswith(".js"):
+            # o que o bundle busca sozinho: favicons do tema, sw.js, build.json, _app/version.json (o pdf.worker.mjs so com
+            # anexo de PDF, e o dist do llama.cpp tambem nao o traz)
+            more = set(re.findall(r'(favicon(?:-dark)?\.(?:ico|svg)|\./sw\.js|/_app/version\.json|/build\.json)', d.decode()))
+            for m in sorted(more):
+                st2, ty2, d2 = get("/" + m.lstrip("./"))
+                assert st2 == 200, (m, st2)
+                print(f"  {m} (do bundle): {st2} {ty2} {len(d2)} bytes")
+    st, _, d = get("/props?autoload=false")
+    p = json.loads(d)
+    assert st == 200 and p["total_slots"] == 1 and p["default_generation_settings"]["n_ctx"] > 0 and p["modalities"]["vision"] is False
+    assert "<think>" in p["chat_template"], "a UI detecta o raciocinio pelo template"
+    print(f"  /props: n_ctx {p['default_generation_settings']['n_ctx']}, alias {p['model_alias']}, build {p['build_info']}, "
+          f"template {len(p['chat_template'])} chars")
+    st, _, d = get("/v1/models")
+    m = json.loads(d)["data"][0]
+    assert st == 200 and m["architecture"]["input_modalities"] == ["text"], m
+    print(f"  /v1/models: {m['id']}, meta {m['meta']}")
+    c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=60)
+    c.request("POST", "/tools", json.dumps({"tool": "file_glob_search", "params": {}}), {"Content-Type": "application/json"})
+    assert get("/tools")[0] == 403 and c.getresponse().status == 403, "/tools deve dar 403 (sem ferramentas no servidor)"
+    assert post("/v1/streams/lookup", {"conversation_ids": ["x"]})[0] == []
+
+    # o pedido de chat da UI, com raciocinio; um prompt de ~3k tokens para ver o progresso em blocos de 1024
+    doc = open("README.md", encoding="utf-8").read()[:9000]
+    evs, ttft, total = post("/v1/chat/completions", ui_body("Here is a document:\n\n" + doc + "\n\nIn two sentences, what is it about?"), True)
+    assert evs[-1][1] == "[DONE]", evs[-1]
+    ds = [d for _, d in evs[:-1]]
+    prog = [d["prompt_progress"] for d in ds if "prompt_progress" in d]
+    think = "".join(d["choices"][0]["delta"].get("reasoning_content") or "" for d in ds)
+    text = "".join(d["choices"][0]["delta"].get("content") or "" for d in ds)
+    per_tok = [d["timings"] for d in ds[:-1] if "timings" in d]
+    fin = ds[-1]
+    assert prog and prog[-1]["processed"] == prog[-1]["total"] and all(a["processed"] < b["processed"] for a, b in zip(prog, prog[1:])), prog
+    assert think and text and per_tok and fin["choices"][0]["finish_reason"] == "stop", (think[:80], text[:80], fin)
+    t = fin["timings"]
+    print(f"  chat: progresso {[x['processed'] for x in prog]} de {prog[-1]['total']}; {len(think)} chars de raciocinio, "
+          f"{len(text)} de resposta; timings em {len(per_tok)} pedacos; final prompt_n {t['prompt_n']} cache_n {t['cache_n']} "
+          f"prompt_ms {t['prompt_ms']:.0f} predicted_n {t['predicted_n']} {t['predicted_per_second']:.1f} t/s")
+    print(f"  resposta: {text.strip()[:200]!r}")
+
+    # botao de pular o raciocinio: control com o id da resposta no primeiro pedaco de raciocinio
+    c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=600)
+    c.request("POST", "/v1/chat/completions", json.dumps(ui_body("Prove that there are infinitely many primes, carefully.", temperature=0)),
+              {"Content-Type": "application/json"})
+    r = c.getresponse()
+    nthink, sent, ntext, fin = 0, False, 0, None
+    for line in r:
+        line = line.decode().strip()
+        if not line.startswith("data: ") or line == "data: [DONE]":
+            continue
+        d = json.loads(line[6:])
+        dl = d["choices"][0]["delta"]
+        nthink += bool(dl.get("reasoning_content"))
+        ntext += bool(dl.get("content"))
+        if nthink == 20 and not sent:
+            sent = post("/v1/chat/completions/control", {"action": "reasoning_end", "id": d["id"]})[0]["success"]
+        if d["choices"][0]["finish_reason"]:
+            fin = d
+    assert sent and ntext > 0 and nthink < 60, (sent, nthink, ntext)
+    print(f"  pular raciocinio: {nthink} pedacos de raciocinio, depois {ntext} de resposta ({fin['timings']['predicted_n']} tokens)")
+    print("ui: ok")
+
+
+def disconnect_prefill():
+    """Sai no primeiro bloco de progresso de um prompt longo: o motor para o prefill ('cliente saiu no prefill' no log)."""
+    doc = open("PLAN.md", encoding="utf-8").read()[:60000]
+    c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=600)
+    c.request("POST", "/v1/chat/completions", json.dumps(ui_body(doc + "\n\nSummarize.")), {"Content-Type": "application/json"})
+    r = c.getresponse()
+    for line in r:
+        if b"prompt_progress" in line:
+            print("  primeiro progresso:", json.loads(line[6:])["prompt_progress"])
+            break
+    r.close()
+    _, s = post("/v1/chat/completions", {"messages": [{"role": "user", "content": "Say OK."}], "max_tokens": 5, "temperature": 0, "reasoning_effort": "off"})
+    print(f"disconnect_prefill: proximo pedido respondeu em {s:.2f} s")
+
+
+TESTS = {"basic": basic, "seed": seed, "cache": cache, "tools": tools, "disconnect": disconnect, "ui": ui, "disconnect_prefill": disconnect_prefill,
+         "greedy": greedy, "speed": speed}
+for t in [a for a in ARGS if a in TESTS] or ["basic", "seed", "cache", "tools", "disconnect", "ui", "disconnect_prefill"]:
     print(f"== {t}")
     TESTS[t]()

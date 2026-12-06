@@ -211,8 +211,6 @@ __device__ __forceinline__ void topk8r(const float* yp, int* ids, float* vals, i
 // Por rodada: V pedido primeiro (registradores), K e os scores, softmax online, P*V; o V chega enquanto os scores rodam.
 // KQ (KV q4_0, kvq4.cuh): K16/V16 apontam os nibbles da cabeca kv (128 B por celula) e KS/VS as escalas (8 por celula);
 // com rot o q das 8 cabecas e o V novo vao para a base rodada, igual ao que o SM escritor gravou.
-template <bool KQ> struct UT { typedef unsigned short T; };
-template <> struct UT<true> { typedef unsigned T; };
 template <bool KQ>
 __device__ __noinline__ void attn_gqa_part(const float* GQ8, const float* qw, const __half* K16, const __half* V16, const float* VN,
                                            float* part, int n, int pos, int w, float* q8, float* x64, int tid, int wid, int lane,
@@ -253,11 +251,14 @@ __device__ __noinline__ void attn_gqa_part(const float* GQ8, const float* qw, co
     float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
     for (int base = j0; base < j1; base += GCH) {
         const int cnt = j1 - base < GCH ? j1 - base : GCH;
-        // V da rodada (posicoes hv, hv + 2, ...): pedido antes dos scores, chega durante eles. KQ: escala << 16 | byte
-        typename UT<KQ>::T u[GCH / 2];
+        // V da rodada (posicoes hv, hv + 2, ...): pedido antes dos scores, chega durante eles. KQ: u = o byte dos nibbles da
+        // dim d; o warp cobre um bloco q4_0 (32 dims), entao a lane b guarda a escala da posicao hv + 2 b (difundida no uso)
+        unsigned short u[GCH / 2];
+        unsigned sq = 0u;
+        if (KQ) { const int jj = hv + 2 * lane, j = base + jj; if (jj < cnt && j != pos) sq = __ldcs((const unsigned short*)VS + (size_t)j * 8 + (d >> 5)); }
 #pragma unroll
         for (int b = 0; b < GCH / 2; b++) { const int jj = hv + 2 * b, j = base + jj;
-            if (KQ) u[b] = jj < cnt && j != pos ? (unsigned)__ldcs((const unsigned short*)VS + (size_t)j * 8 + (d >> 5)) << 16 | __ldcs((const unsigned char*)V16 + (size_t)j * 128 + 16 * (d >> 5) + (d & 15)) : 0u;
+            if (KQ) u[b] = jj < cnt && j != pos ? __ldcs((const unsigned char*)V16 + (size_t)j * 128 + 16 * (d >> 5) + (d & 15)) : (unsigned short)0;
             else u[b] = jj < cnt && j != pos ? __ldcs((const unsigned short*)(V16 + (size_t)j * 256 + d)) : (unsigned short)0; }
         {   // scores: warp por posicao (lane = 8 dims), as 8 cabecas de uma vez; GCH = 4 NWP: uma rodada
             uint4 v[4];
@@ -307,8 +308,8 @@ __device__ __noinline__ void attn_gqa_part(const float* GQ8, const float* qw, co
 #pragma unroll
         for (int b = 0; b < GCH / 2; b++) {
             const int jj = hv + 2 * b; if (jj >= cnt) break;
-            const float vv = base + jj == pos ? vn[d] : KQ ? __half2float(__ushort_as_half((unsigned short)(u[b] >> 16))) * q4n(u[b], d & 16 ? 4 : 0)
-                                                     : __half2float(__ushort_as_half((unsigned short)u[b]));
+            const float vv = base + jj == pos ? vn[d] : KQ ? __half2float(__ushort_as_half((unsigned short)__shfl_sync(0xffffffffu, sq, b))) * q4n(u[b], d & 16 ? 4 : 0)
+                                                     : __half2float(__ushort_as_half(u[b]));
             const float4 p0 = ld4(S + jj * 8), p1 = ld4(S + jj * 8 + 4);
             acc[0] += p0.x * vv; acc[1] += p0.y * vv; acc[2] += p0.z * vv; acc[3] += p0.w * vv; acc[4] += p1.x * vv; acc[5] += p1.y * vv; acc[6] += p1.z * vv; acc[7] += p1.w * vv;
         }

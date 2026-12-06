@@ -131,9 +131,10 @@ Sem `KING_MODEL` (ou com o arquivo ausente) os testes que precisam do modelo imp
 vale para `KING_GOLDEN` nos que comparam com o llama.cpp. O `king` e o `king-server` exigem `--model` ou `KING_MODEL`.
 
 O modelo é o GGUF em dois shards: o segundo guarda a tabela PLE, lida do disco via mmap com prefetch. No King Engine o
-host só calcula o hash antes do lançamento; as 16 linhas cruas (1152 B) vão para a memória pinned enquanto a camada 0
-roda, e o kernel as espera na camada da PLE e faz o dequant. Com RAM sobrando, a tabela inteira vai para o cache de
-páginas numa thread na carga (~25 s num SSD SATA frio, ~1 s se já está lá), e nenhum token paga falta de página.
+host só calcula o hash antes do lançamento; o kernel faz o dequant das 16 linhas cruas (1152 B) que o host põe na
+memória pinned. Com RAM sobrando, a tabela inteira vai para o cache de páginas numa thread na carga (~25 s num SSD SATA
+frio, ~1 s se já está lá), e daí em diante as linhas são copiadas enquanto a camada 0 roda (o kernel as espera na
+camada da PLE) e nenhum token paga falta de página. Antes disso a cópia vem antes do lançamento.
 Antes de carregar, o `king` confere a VRAM livre e recusa subir sem 1,5 GiB de folga. Ele não encolhe o bloco do prefill como o
 servidor: acima de ~300k de `--ctx`, um prompt que enche o contexto deixa menos de 1,5 GiB livres em blocos de 1024; use
 `QR_PREFILL_T=128` (o King Engine recusa subir a partir de ~370k).

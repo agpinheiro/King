@@ -71,7 +71,7 @@ O gargalo hoje é a latência de cálculo por warp, não a banda.
 
 ## Uso
 
-Requisitos: RTX 3090 (o código é compilado só para `sm_86`), Windows 11 com MSVC, CUDA 13.2 e Rust
+Requisitos: RTX 3090 (`sm_86`; a RTX 5090, `sm_120`, compila e carrega, mas não foi medida), Windows 11 com MSVC, CUDA 13.2 e Rust
 stable. O `build.rs` chama o `nvcc` e gera os cubins.
 
 ```sh
@@ -92,6 +92,8 @@ $K --ppl texto.txt --ctx 4096
 |---|---|
 | `QR_MK=2` | liga o King Engine (sem ela roda o CUDA graph) |
 | `QR_S6_X8R=1` | vetor de entrada em int8 nas linhas Q8_0 (`dp4a`) |
+| `QR_KV=q4_0` | KV cache em q4_0 com rotação de Hadamard (o mesmo que `--kv q4_0`) |
+| `QR_CUDA_ARCHS` | arquiteturas compiladas, padrão `86,120` (3090 e 5090); `86` compila na metade do tempo |
 
 O modelo é o GGUF em dois shards: o segundo guarda a tabela PLE, lida do disco via mmap com prefetch.
 Antes de carregar, o `king` confere a VRAM livre e recusa subir sem 1,5 GiB de folga.
@@ -117,7 +119,9 @@ O plano e o histórico de medições estão em [`PLAN.md`](PLAN.md). O forward p
 - [x] Paridade com o llama.cpp (PPL e KLD)
 - [x] CUDA graph, um por token
 - [x] King Engine, contexto > 2048
-- [ ] KV cache q4_0 com rotação de Hadamard (hoje o KV é f16, ~20 KiB por token)
+- [x] KV cache q4_0 com rotação de Hadamard (`--kv q4_0`): contexto de ~63k (f16) para ~216k no
+  King Engine, PPL +0,16 % (ctx 1k) / +0,59 % (ctx 4k), 1–2 % mais lento
+- [x] Kernels também para RTX 5090 (sm_120); o King Engine lá ainda usa o layout de 82 SMs
 - [ ] Indexer QSA (a atenção é densa nos dois caminhos)
 - [ ] King Engine como padrão
 

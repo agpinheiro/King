@@ -196,9 +196,29 @@ prosa difícil. O King Engine puro (194 t/s) já supera o graph+MTP n=1 (138–1
 um jeito de não pagar 8T experts (p. ex. experts comuns entre os tokens do lote, que são poucos).
 **King Engine como padrão (branch `ke-cleanup`, 2026-12-06):** `king` e `king-server` decodificam pelo King Engine com x
 int8 nas linhas (`QR_S6_X8R=0` desliga) sem variável nenhuma; `QR_MK=0` volta ao graph, que também é escolhido sozinho
-numa GPU com menos de 82 SMs (o lançamento cooperativo precisa de um bloco por SM). O King Engine não tem limite de
+numa GPU com menos de 65 SMs (o lançamento cooperativo precisa de um bloco por SM; ver o parágrafo do `nsm` abaixo). O King Engine não tem limite de
 contexto próprio além do KV; quem para em `attn::MAX_CELLS` (24.576) é o graph. `--mtp`, `--mtp-acc` e `--vtest` rodavam
 sobre o graph (removidos em 2026-12-06, ver F6).
+**Número de SMs em tempo de execução (branch `ke-nsm`, 2026-12-06):** `Cfg.nsm` = SMs do dispositivo (atributo 16),
+grade = `nsm` blocos; `QR_S6_NSM=n` força menos. Constantes de compilação são só máximos e o que o modelo fixa: **64
+donos** (`NWK`: resíduo 2048 = 64 × 32, 16 cabeças q/k da GDN × 4, 2 cabeças kv × 32 SMs de flash-decoding, 8 experts
+× 8 SMs, indexer 640 = 64 × 10) e **até 16 SMs com o shared expert** (`NSH`: 512 dims = 16 blocos Q8_0 de 32). Regra:
+os `nsm − 64` restantes são auxiliares; o bloco b do shared expert vai para o aux `b % min(16, nsm − 64)`, e router (257
+linhas F32) e cabeça (62.080 tiles) se dividem por todos os `nsm`. Por que não mudar os donos: a fatia de cada dono é
+o que mantém o intermediário no SM (dono da linha = consumidor da coluna), e ela vem das dimensões do modelo, não da
+placa; mais donos pedem fatias menores (128 donos = 16 por SM), outro desenho. Mínimo **65** (`NSM_MIN`): um aux e o
+prefetch do router (`ceil(257/nsm)` linhas de 8 KiB) cabendo em `HCD`. Co-residência conferida pelos atributos do
+dispositivo (lançamento cooperativo, threads, registradores e shared por SM, opt-in e reservada); abaixo do mínimo
+ou sem co-residência, uma linha no stderr e o graph. Saída idêntica para qualquer `nsm` (uma `red` por (bloco, linha)
+em ponto fixo): greedy 64 tokens e ids de 200 tokens após prompt de 7.852 (flash-decoding + QSA) iguais em 65/67/71/76/82,
+PPL token a token ctx 4096 **2,3502** em main, 82, 65, 71 e 76. Mediana bench 300 ctx 4096 (µs): 82 → **4898** (main 5050, alternados), 80
+4954, 76 4949, 71 4982, 67 5649, 65 7849 (graph 6431); com prompt de 8k: 82 **6226–6279** (main 6426), 76 5848, 71 5717, 65 8443: em
+contexto longo menos aux sai mais rápido (−8% em 71), a investigar (barreiras do `s6_run_long` com mais blocos?). O
+shared expert vira caminho crítico quando cada aux leva muitos blocos: 3 por aux (71 SMs) custa ~30 µs, 6 (67)
+~700 µs, 16 (65) ~2,9 ms; em 65 o King Engine perde para o
+graph, mas nenhuma placa de consumo tem 65–66 SMs. O split-K do MMQ usa os SMs do dispositivo (pp4096 3907 contra
+3910 t/s). Na 5090 (170 SMs) sobram 106 aux que só aceleram router e cabeça; a medida lá é que decide se vale o
+segundo nível de donos.
 S4 no modelo real (2026-12-05, `QR_MK=1`, opt-in): correto (PPL 5,3359), mas **7,04 ms contra 6,55 do
 graph** na mesma sessão; 54% do token é sincronia e cola. **Removido em 2026-12-06** (`s4.rs`, `s4.cu`; `QR_MK=1` avisa
 e roda o King Engine). Detalhes em `docs/banda-possibilidades.md` §9–11.

@@ -160,6 +160,7 @@ impl<'g> Model<'g> {
             snap_host: Cell::new(std::env::var("QR_SNAP_HOST").is_ok_and(|v| v == "1")),
         };
         m.vram_mark("contexto, modulos, PLE, buffers");
+        m.table.warm();
         let kt = KvType::from_env()?;
         for il in 0..N_LAYER {
             if m.hp.recurrent_layers[il] { m.gdn[il] = Some(GdnState::new(&m.s).map_err(e)?); }

@@ -120,6 +120,8 @@ $K --ppl texto.txt --ctx 4096
 | `QR_PREFILL=0` / `QR_MMQ=0` | prefill token a token / prefill em lote sem MMQ |
 | `QR_PREFILL_T=n` | colunas por bloco do prefill (padrão e máximo 1024): menos VRAM, prefill mais lento |
 | `QR_VRAM=1` | imprime na carga a VRAM pedida e usada por parte (pesos, KV, King Engine, workspace) |
+| `QR_PLE_WARM=1` / `0` | sempre / nunca leva a tabela PLE inteira (10,7 GiB) para o cache de páginas numa thread na carga; sem a variável, só com RAM disponível ≥ 2× a tabela |
+| `QR_PLE_PRE=1` | o King Engine volta a montar o `ple_embd` no host antes do lançamento (em vez das 16 linhas cruas com o kernel já rodando), para A/B |
 | `QR_CUDA_ARCHS` | arquiteturas compiladas, padrão `86,120` (3090 e 5090); `86` compila na metade do tempo |
 | `KING_MODEL` | primeiro shard do GGUF; padrão do `--model` no `king`, no `king-server` e no `gemv_bench`, e o modelo dos testes |
 | `KING_GOLDEN` | diretório dos dumps do `tools/golden` (`ref64`, `dec160`, `dec8`, `ref600`) e do vocab do tokenizer (`tok/`), usado pelos testes |
@@ -128,7 +130,10 @@ $K --ppl texto.txt --ctx 4096
 Sem `KING_MODEL` (ou com o arquivo ausente) os testes que precisam do modelo imprimem `SKIP: ...` e passam; o mesmo
 vale para `KING_GOLDEN` nos que comparam com o llama.cpp. O `king` e o `king-server` exigem `--model` ou `KING_MODEL`.
 
-O modelo é o GGUF em dois shards: o segundo guarda a tabela PLE, lida do disco via mmap com prefetch.
+O modelo é o GGUF em dois shards: o segundo guarda a tabela PLE, lida do disco via mmap com prefetch. No King Engine o
+host só calcula o hash antes do lançamento; as 16 linhas cruas (1152 B) vão para a memória pinned enquanto a camada 0
+roda, e o kernel as espera na camada da PLE e faz o dequant. Com RAM sobrando, a tabela inteira vai para o cache de
+páginas numa thread na carga (~25 s num SSD SATA frio, ~1 s se já está lá), e nenhum token paga falta de página.
 Antes de carregar, o `king` confere a VRAM livre e recusa subir sem 1,5 GiB de folga. Ele não encolhe o bloco do prefill como o
 servidor: acima de ~300k de `--ctx`, um prompt que enche o contexto deixa menos de 1,5 GiB livres em blocos de 1024; use
 `QR_PREFILL_T=128` (o King Engine recusa subir a partir de ~370k).

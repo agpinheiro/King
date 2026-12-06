@@ -291,9 +291,12 @@ impl<'g> Model<'g> {
         if fw.pending() { return Err("King Engine com um graph pendente do caminho rapido".into()); }
         if fw.s6.get().is_none() { let k = self.s6_build(fw)?; let _ = fw.s6.set(k); }
         let k = fw.s6.get().unwrap();
-        // PLE: o host so calcula o hash aqui; as 16 linhas saem do mmap depois do lancamento, enquanto a camada 0 roda, e o
-        // kernel as espera na camada da PLE (QR_PLE_PRE=1: o ple_embd inteiro antes do lancamento, como era)
+        // PLE: o host so calcula o hash aqui; com a tabela quente (`PleTable::warm`) as 16 linhas cruas saem do mmap depois
+        // do lancamento, enquanto a camada 0 roda, e o kernel as espera na camada da PLE. Fria, a copia vem antes (uma falta
+        // de pagina de disco passa do que a camada 0 leva, e o kernel nao pode esperar o disco: TIMEOUT_CYC, TDR).
+        // QR_PLE_PRE=1: o ple_embd inteiro montado no host antes do lancamento, como era.
         let (pre, rows) = (fw.ple_pre.get(), self.ple_rows(tok));
+        let late = !pre && self.table.hot();
         let emb = if pre { self.table.gather(&rows)? } else { self.table.check(&rows)?; vec![] };
         self.tokens.push(tok);
         let (s, b, p) = (&self.s, &self.b, &self.ple);
@@ -310,9 +313,18 @@ impl<'g> Model<'g> {
         let (mut t, mut tp, mut v, mut r) = (t, tp, v, b.r.ptr);
         // SAFETY: embed_q5k(const uchar*, const int*, int, float*); grid 8 x 256 = 2048 elementos.
         unsafe { s.launch(self.embed, Launch { grid: (8, 1, 1), block: (256, 1, 1), smem: 0 }, &mut [arg!(t), arg!(tp), arg!(v), arg!(r)]).map_err(e)?; }
+        let sq = fw.pseq.get().wrapping_add(1);
+        // as linhas na area pinned e a sequencia publicada (store release): o kernel so le as linhas depois de ver `sq`
+        let rows_out = || {
+            // SAFETY: area pinned com STAGE_BYTES; o passo anterior sincronizou, nenhum kernel le as linhas antes de `sq`.
+            self.table.copy_raw(&rows, unsafe { std::slice::from_raw_parts_mut(st.add(OFF_PROWS), PROWS_BYTES) });
+            fw.pseq.set(sq);
+            // SAFETY: OFF_PSEQ alinhado a 4, dentro da area; do lado do host so este thread escreve nela.
+            unsafe { std::sync::atomic::AtomicU32::from_ptr(st.add(OFF_PSEQ).cast()) }.store(sq, std::sync::atomic::Ordering::Release);
+        };
+        if !pre && !late { rows_out(); }
         let t1 = Instant::now();
         k.epoch.set(k.epoch.get() + 1);
-        let sq = fw.pseq.get().wrapping_add(1);
         let mut c = Cfg { lp: k.lp.ptr, acc: k.acc.ptr, ctr0: k.ctr0.ptr, err: k.err.ptr, r: b.r.ptr, logits: b.logits.ptr, scr: k.scr.ptr,
                           dbg: if hook.is_some() { k.dbg.ptr } else { 0 }, tl: k.tl.as_ref().map_or(0, |p| p.ptr),
                           emb: p.emb.ptr, pk: p.key_w.ptr, pv: p.val_w.ptr, pnk: p.nk.ptr, pnq: p.nq.ptr, pnc: p.nc.ptr, pcw: p.conv_w.ptr, phist: p.hist.ptr,
@@ -320,15 +332,14 @@ impl<'g> Model<'g> {
                           nsm: k.ly.nsm as i32, pseq: sq, prow: if pre { 0 } else { fw.stage.dev_ptr + OFF_PROWS as u64 }, pflag: fw.stage.dev_ptr + OFF_PSEQ as u64 };
         // SAFETY: s6_run(Cfg) recebe a struct por valor; `Cfg` e repr(C) e espelha a de s6.cu.
         unsafe { s.launch_cooperative(if pos >= S6_MAX_POS { k.fl } else { k.f }, Launch { grid: (k.ly.nsm as u32, 1, 1), block: (NT as u32, 1, 1), smem: SMEM as u32 }, &mut [arg!(c)]).map_err(e)?; }
-        if !pre {
+        if late {
             s.query().map_err(e)?;   // o kernel comeca agora (WDDM), nao no sync
             let tp = Instant::now();
-            // SAFETY: area pinned; o kernel so le as linhas depois de ver `sq` na flag, gravada por ultimo (release).
-            self.table.copy_raw(&rows, unsafe { std::slice::from_raw_parts_mut(st.add(OFF_PROWS), PROWS_BYTES) });
-            fw.pseq.set(sq);
-            // SAFETY: OFF_PSEQ alinhado a 4, dentro da area; do lado do host so este thread escreve nela.
-            unsafe { std::sync::atomic::AtomicU32::from_ptr(st.add(OFF_PSEQ).cast()) }.store(sq, std::sync::atomic::Ordering::Release);
-            let mut tm = self.timing.get(); tm.ple += tp.elapsed().as_secs_f64(); self.timing.set(tm);
+            rows_out();
+            let dt = tp.elapsed().as_secs_f64();
+            // 1 ms = leitura de disco: o sistema devolveu paginas da tabela; as proximas copias voltam para antes do lancamento
+            if dt > 1e-3 { self.table.cooled(); }
+            let mut tm = self.timing.get(); tm.ple += dt; self.timing.set(tm);
         }
         if k.qsa && pos < S6_MAX_POS {
             // QSA abaixo de S6_MAX_POS: o s6_run fica como era; o k_raw (e o pool que fecha) das 10 camadas vem depois dele.
@@ -597,6 +608,40 @@ mod tests {
             assert_eq!(&t[l * 16..][..16], &b[2..18]);
             assert_eq!(&t[512 + l * 16..][..16], &b[18..34]);
             assert_eq!(&t[1024 + l * 2..][..2], &b[..2]);
+        }
+    }
+
+    /// As 16 linhas cruas pela area pinned com dequant na GPU, copiadas antes do lancamento (tabela fria) e com o kernel
+    /// rodando (quente), contra o `ple_embd` do host antes do lancamento (`QR_PLE_PRE=1`): mesmos ids e logits bit a bit,
+    /// abaixo e acima de S6_MAX_POS (s6_run e s6_run_long). O `warm` da carga pode ligar `hot` no meio da passada fria; o
+    /// resultado tem de ser o mesmo de qualquer jeito.
+    /// `KING_MODEL=... cargo test --release -p king-model ple_overlap -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn ple_overlap_matches_host() {
+        let Some(model) = crate::test_model() else { return };
+        let g = king_gguf::Gguf::open(&model).unwrap();
+        let n = S6_MAX_POS + 40;
+        let mut m = crate::forward::Model::with_path(&g, crate::forward::Mode::Resident, n + 8, true).unwrap();
+        if m.mk_level() != 2 { eprintln!("SKIP: sem King Engine nesta GPU"); return; }
+        let toks: Vec<u32> = (0..n as u32).map(|i| 100 + i.wrapping_mul(7919) % 150_000).collect();
+        let check = |p: usize| p < 24 || p + 24 >= n;
+        let mut run = |pre: bool, hot: bool| {
+            m.reset().unwrap();
+            m.fast.as_ref().unwrap().ple_pre.set(pre);
+            m.table.set_hot(hot);
+            let mut out = (vec![], vec![]);
+            for (p, &t) in toks.iter().enumerate() {
+                out.0.push(m.decode(t).unwrap());
+                if check(p) { out.1.push(m.logits().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>()); }
+            }
+            out
+        };
+        let a = run(true, false);
+        for (nm, b) in [("antes do lancamento", run(false, false)), ("com o kernel rodando", run(false, true))] {
+            assert_eq!(a.0, b.0, "{nm}: ids");
+            for (i, (x, y)) in a.1.iter().zip(&b.1).enumerate() { assert!(x == y, "{nm}: logits diferentes na amostra {i}"); }
+            eprintln!("linhas {nm}: {n} posicoes, ids iguais; logits iguais bit a bit em {} posicoes", a.1.len());
         }
     }
 }

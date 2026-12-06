@@ -528,8 +528,9 @@ mod tests {
         // atributos da 3090 / 4090 / 5090: 1536 threads, 64 Ki registradores, 100 KiB de smem por SM, 99 KiB opt-in, 1 KiB reservado
         assert!(coresident(1, 1536, 65536, 102400, 101376, 1024).is_ok());
         assert!(coresident(0, 1536, 65536, 102400, 101376, 1024).is_err());
+        assert!(coresident(1, 1536, 65536, 96256, 101376, 1024).is_ok());   // justo: SMEM + reservada
         assert!(coresident(1, 1536, 65536, 65536, 65536, 1024).is_err());   // 64 KiB de smem (sm_75)
-        assert!(coresident(1, 1536, 65536, 96256, 101376, 1024).is_err());  // smem por SM abaixo de SMEM + reservada
+        assert!(coresident(1, 1536, 65536, 96255, 101376, 1024).is_err());  // smem por SM 1 B abaixo de SMEM + reservada
         assert!(coresident(1, 1536, 32768, 102400, 101376, 1024).is_err());
         assert!(coresident(1, 256, 65536, 102400, 101376, 1024).is_err());
     }

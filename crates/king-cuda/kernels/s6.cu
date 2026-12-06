@@ -140,6 +140,29 @@ __device__ __forceinline__ void rows(const u8* w, int nt, int U, const void* x, 
         }
     }
 }
+// gate e up IQ4_XS da fatia de um expert (16 tiles de 4 linhas cada, um tile de cada por warp; x int8 com U = 8): as duas
+//  cargas saem juntas e a conta do gate corre enquanto o up chega. Com rows<23> uma depois da outra eram duas idas a DRAM em
+//  serie, cada uma seguida da conta parada. Mesma conta e mesma ordem de soma do rows<23, true, true>; out[0, 64) = gate, [64, 128) = up.
+__device__ __forceinline__ void gu23(const u8* wg, const u8* wu, const void* x, float* out, int wid, int lane) {
+    constexpr int TB = T23, U = 8, UEL = 256, DS = 17;
+    u32 c[2][32]; uint2 t[2];
+#pragma unroll
+    for (int b = 0; b < 2; b++) {
+        const u8* tp = (b ? wu : wg) + (size_t)wid * TB;
+#pragma unroll
+        for (int i = 0; i < 8; i++) { const uint4 v = __ldcs((const uint4*)(tp + i * 512) + lane); c[b][4 * i] = v.x; c[b][4 * i + 1] = v.y; c[b][4 * i + 2] = v.z; c[b][4 * i + 3] = v.w; }
+        t[b] = __ldcs((const uint2*)(tp + 8 * 512) + lane);
+    }
+    const int uu = lane & (U - 1);
+    const int* xw = (const int*)((const char*)x + uu * (UEL + 16)); const float* ds = (const float*)x + (U * (UEL + 16) + 3) / 4 + uu * DS;
+#pragma unroll
+    for (int b = 0; b < 2; b++) {
+        float acc = 0.f;
+        acc += unit_dot8<23>(c[b], t[b].x, t[b].y, xw, ds);
+        for (int o = U / 2; o; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+        if ((lane & (U - 1)) == 0) out[64 * b + wid * 4 + (lane >> 3)] = acc;
+    }
+}
 // 1/4 de bloco Q6_K (64 elementos: metade n, faixa cc) de uma linha de um tile em smem; mesma conta do unit_dot<14>
 __device__ __forceinline__ float q6q(const u8* tile, int row, int p, const float* xu) {
     const int n = p >> 1, cc = p & 1;
@@ -944,8 +967,7 @@ __device__ __forceinline__ void s6_body(const Cfg& C) {
                     ST(20);
                     const int ex = ids[eb >> 3], p = eb & 7;
                     const u8* ew = PTR(const u8*, egu) + (size_t)ex * (256 * T23);
-                    rows<23, true, true>(ew + (size_t)(16 * p) * T23, 16, 8, xi8, la, wid, lane);                // gate das minhas 64 dims ffn
-                    rows<23, true, true>(ew + (size_t)(128 + 16 * p) * T23, 16, 8, xi8, la + 64, wid, lane);     // up
+                    gu23(ew + (size_t)(16 * p) * T23, ew + (size_t)(128 + 16 * p) * T23, xi8, la, wid, lane);   // gate e up das minhas 64 dims ffn
                     __syncthreads();
                     if (tid < 64) {   // h local, ja com o peso do router; int8 por sub-bloco de 32 (um warp)
                         const float hv = silu(la[tid]) * la[64 + tid] * wts[eb >> 3];

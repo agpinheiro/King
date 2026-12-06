@@ -396,7 +396,8 @@ __device__ __forceinline__ void poll_g(const u32* c, u32 target, int* err, int L
 #define IXR 640          // linhas do indexer por camada
 #define IXK 512          // pools escolhidos: top_k 2048 / kpool 4
 #define SCR_IX (1024 + 16 * MAXP + 2 * 32 * 8 * GPART)   // scr: saida das 640 linhas (s6.rs: scr)
-#define SCR_SC (SCR_IX + IXR)                          // scr: chaves u32 dos pools (max_ctx / 4)
+#define SCR_HG (SCR_IX + IXR)                          // scr: histograma dos 11 bits de cima das chaves, 2048 por camada de atencao
+#define SCR_SC (SCR_HG + (NLAY / 4) * 2048)             // scr: chaves u32 dos pools (max_ctx / 4)
 enum { F_QSA = 16 };
 // linha BF16 de 2048 . x (f32 em smem), soma do warp
 __device__ __forceinline__ float ix_row(const u8* rw, const float* x, int lane) {
@@ -426,8 +427,9 @@ __device__ __forceinline__ void ix_pool(const float* const r[4], const float* kw
     ix_norm_rope(v, kw, p0, lane);
 }
 // score[j] = sum_h max(0, q_h . pooled_j) / sqrt(128) dos pools da faixa `part` de `nparts`, como chave u32 (score >= 0:
-// a ordem dos bits e a dos valores). O pool novo (newj) vem de pn (smem), ainda nao lido do cache.
-__device__ __forceinline__ void ix_scores(const float* qi, const __half* PK, const float* pn, int nv, int newj, u32* SC, int part, int nparts, int wid, int lane) {
+// a ordem dos bits e a dos valores). O pool novo (newj) vem de pn (smem), ainda nao lido do cache. hl (smem, 2048 u32):
+// conta os 11 bits de cima de cada chave (o histograma que a selecao junta dos 64 SMs).
+__device__ __forceinline__ void ix_scores(const float* qi, const __half* PK, const float* pn, int nv, int newj, u32* SC, int part, int nparts, int wid, int lane, u32* hl) {
     const int per = (nv + nparts - 1) / nparts, j0 = part * per, j1 = nv < j0 + per ? nv : j0 + per;
     float q[4][4];
 #pragma unroll
@@ -439,7 +441,7 @@ __device__ __forceinline__ void ix_scores(const float* qi, const __half* PK, con
         float sc = 0.f;
 #pragma unroll
         for (int h = 0; h < 4; h++) sc += fmaxf(wsum(k[0] * q[h][0] + k[1] * q[h][1] + k[2] * q[h][2] + k[3] * q[h][3]), 0.f);
-        if (lane == 0) SC[j] = __float_as_uint(sc * 0.08838834764831845f) & 0x7fffffffu;
+        if (lane == 0) { const u32 key = __float_as_uint(sc * 0.08838834764831845f) & 0x7fffffffu; SC[j] = key; atomicAdd(hl + (key >> 21), 1u); }
     }
 }
 // somas exclusivas no bloco (NT threads): de baixo (prefixo) ou de cima (sufixo); tmp >= NWP ints
@@ -456,39 +458,109 @@ __device__ __forceinline__ int blk_scan_ex(int v, bool up, int* tmp, int wid, in
 }
 // top-IXK das nv chaves (empate: menor indice) e a fatia [w * per, w * per + per) da lista de celulas: pools escolhidos
 // em ordem de indice (4 celulas cada), depois a cauda 4 nv .. n - 1; per = ceil(ncell / 32). Devolve o tamanho da fatia.
-// hist: 2048 u32 de smem; tmp: NWP + 2 ints.
-__device__ __forceinline__ int ix_select(const u32* SC, int nv, int n, int w, u32* hist, int* tmp, int* cl, int tid, int wid, int lane) {
-    u32 pre = 0u, pm = 0u; int need = IXK;
-    for (int ps = 0; ps < 3; ps++) {   // radix select: bits 31..21, 20..10, 9..0
-        const int sh = ps == 0 ? 21 : ps == 1 ? 10 : 0; const u32 nb = ps == 2 ? 1024u : 2048u;
-        for (int i = tid; i < 2048; i += NT) hist[i] = 0u;
-        __syncthreads();
-        for (int j = tid; j < nv; j += NT) { const u32 k = __ldcg(SC + j); if ((k & pm) == pre) atomicAdd(hist + ((k >> sh) & (nb - 1)), 1u); }
-        __syncthreads();
-        u32 b4[4]; int loc = 0;
-#pragma unroll
-        for (int i = 0; i < 4; i++) { b4[i] = hist[4 * tid + i]; loc += (int)b4[i]; }
+// HG: histograma global dos 11 bits de cima (os 64 SMs no ix_scores) -> o bin b0 do limiar sem reler as chaves. Warp wid
+// fica com os indices [b0w, b1w). Com c0 = HG[b0] <= capc, um passe pelas chaves conta as de bin > b0 da faixa do warp e
+// guarda as do bin b0 em cand (smem: 21 bits de baixo | warp << 21); o resto do radix (8, 8, 5 bits; hs: 256 u32) e a
+// contagem > / == limiar por faixa rodam so sobre elas. Com c0 > capc, os passes de 11 e 10 bits e a contagem releem as
+// nv chaves (hist: 2048 u32). Depois, so o warp cujos pools caem na fatia relê a sua faixa e monta. tmp: 2 NWP + 3 + 32.
+__device__ __forceinline__ int ix_select(const u32* SC, const u32* HG, int nv, int n, int w, u32* cand, int capc, u32* hs, u32* hist, int* tmp, int* cl, int tid, int wid, int lane) {
+    const unsigned lt = (1u << lane) - 1u;
+    const int cw = (nv + NWP * 32 - 1) / (NWP * 32) * 32, b0 = min(nv, wid * cw), b1 = min(nv, b0 + cw);
+    int need = IXK, c0, gt = 0, eq = 0;
+    u32 pre, pm = 0x7ffu << 21;
+    {   // passo 0 pelo histograma global: 4 bins por thread
+        const uint4 h = __ldcg((const uint4*)HG + tid); const u32 b4[4] = {h.x, h.y, h.z, h.w};
+        const int loc = (int)(h.x + h.y + h.z + h.w);
         const int above = blk_scan_ex(loc, true, tmp, wid, lane);
         if (above < need && above + loc >= need) { int a = above;
-            for (int i = 3; i >= 0; i--) { if (a + (int)b4[i] >= need) { tmp[NWP] = 4 * tid + i; tmp[NWP + 1] = need - a; break; } a += (int)b4[i]; } }
+            for (int i = 3; i >= 0; i--) { if (a + (int)b4[i] >= need) { tmp[2 * NWP] = 4 * tid + i; tmp[2 * NWP + 1] = need - a; tmp[2 * NWP + 2] = (int)b4[i]; break; } a += (int)b4[i]; } }
+        if (tid < 2 * NWP) tmp[2 * NWP + 3 + tid] = 0;   // contagens > / == limiar das candidatas, por faixa
         __syncthreads();
-        pre |= (u32)tmp[NWP] << sh; pm |= (nb - 1) << sh; need = tmp[NWP + 1];
+        pre = (u32)tmp[2 * NWP] << 21; need = tmp[2 * NWP + 1]; c0 = tmp[2 * NWP + 2];
         __syncthreads();
     }
-    const int cp = (nv + NT - 1) / NT, a0 = min(nv, tid * cp), a1 = min(nv, a0 + cp);
-    int gt = 0, eq = 0;
-    for (int j = a0; j < a1; j++) { const u32 k = __ldcg(SC + j); gt += k > pre; eq += k == pre; }
-    const int eqb = blk_scan_ex(eq, false, tmp, wid, lane), te = max(0, min(eq, need - eqb));
-    int r = blk_scan_ex(gt + te, false, tmp, wid, lane);
-    const int ncell = 4 * IXK + (n - 4 * nv), per = (ncell + 31) >> 5, lo = w * per, hi = min(ncell, lo + per);
-    for (int j = a0, e = 0; j < a1; j++) {
-        const u32 k = __ldcg(SC + j);
-        bool s = k > pre;
-        if (k == pre) { s = e < te; e++; }
-        if (s) {
+    if (c0 <= capc) {
+        int* const ct = tmp + 2 * NWP + 3;
+        if (tid == 0) tmp[2 * NWP + 2] = 0;
+        __syncthreads();
+        for (int jb = b0; jb < b1; jb += 128) {
+            u32 k[4];
 #pragma unroll
-            for (int m = 0; m < 4; m++) { const int ix = 4 * r + m; if (ix >= lo && ix < hi) cl[ix - lo] = 4 * j + m; }
-            r++;
+            for (int i = 0; i < 4; i++) { const int j = jb + 32 * i + lane; k[i] = j < b1 ? __ldcg(SC + j) : 0u; }
+#pragma unroll
+            for (int i = 0; i < 4; i++) { const bool v = jb + 32 * i + lane < b1, ok = v && (k[i] & pm) == pre;
+                gt += __popc(__ballot_sync(0xffffffffu, v && (k[i] & pm) > pre));
+                const unsigned m = __ballot_sync(0xffffffffu, ok);
+                if (m) { int o = 0; if (lane == 0) o = atomicAdd(tmp + 2 * NWP + 2, __popc(m)); o = __shfl_sync(0xffffffffu, o, 0); if (ok) cand[o + __popc(m & lt)] = (k[i] & 0x1fffffu) | (u32)wid << 21; } }
+        }
+        __syncthreads();
+        for (int ps = 0; ps < 3; ps++) {   // bits 20..13, 12..5, 4..0
+            const int sh = ps == 0 ? 13 : ps == 1 ? 5 : 0, nb = ps == 2 ? 32 : 256;
+            if (tid < 256) hs[tid] = 0u;
+            __syncthreads();
+            for (int i = tid; i < c0; i += NT) { const u32 k = (cand[i] & 0x1fffffu) | (pre & 0xffe00000u); if ((k & pm) == pre) atomicAdd(hs + ((k >> sh) & (nb - 1)), 1u); }
+            __syncthreads();
+            const int loc = tid < nb ? (int)hs[tid] : 0;
+            const int above = blk_scan_ex(loc, true, tmp, wid, lane);
+            if (tid < nb && above < need && above + loc >= need) { tmp[2 * NWP] = tid; tmp[2 * NWP + 1] = need - above; }
+            __syncthreads();
+            pre |= (u32)tmp[2 * NWP] << sh; pm |= (u32)(nb - 1) << sh; need = tmp[2 * NWP + 1];
+            __syncthreads();
+        }
+        for (int i = tid; i < c0; i += NT) { const u32 v = cand[i], k = (v & 0x1fffffu) | (pre & 0xffe00000u);
+            if (k > pre) atomicAdd(ct + (v >> 21), 1); else if (k == pre) atomicAdd(ct + NWP + (v >> 21), 1); }
+        __syncthreads();
+        gt += ct[wid]; eq = ct[NWP + wid];
+    } else {
+        for (int ps = 1; ps < 3; ps++) {   // bits 20..10, 9..0 sobre as nv chaves
+            const int sh = ps == 1 ? 10 : 0; const u32 nb = ps == 2 ? 1024u : 2048u;
+            for (int i = tid; i < 2048; i += NT) hist[i] = 0u;
+            __syncthreads();
+            for (int j = tid; j < nv; j += NT) { const u32 k = __ldcg(SC + j); if ((k & pm) == pre) atomicAdd(hist + ((k >> sh) & (nb - 1)), 1u); }
+            __syncthreads();
+            u32 b4[4]; int loc = 0;
+#pragma unroll
+            for (int i = 0; i < 4; i++) { b4[i] = hist[4 * tid + i]; loc += (int)b4[i]; }
+            const int above = blk_scan_ex(loc, true, tmp, wid, lane);
+            if (above < need && above + loc >= need) { int a = above;
+                for (int i = 3; i >= 0; i--) { if (a + (int)b4[i] >= need) { tmp[2 * NWP] = 4 * tid + i; tmp[2 * NWP + 1] = need - a; break; } a += (int)b4[i]; } }
+            __syncthreads();
+            pre |= (u32)tmp[2 * NWP] << sh; pm |= (nb - 1) << sh; need = tmp[2 * NWP + 1];
+            __syncthreads();
+        }
+        for (int jb = b0; jb < b1; jb += 128) {
+            u32 k[4];
+#pragma unroll
+            for (int i = 0; i < 4; i++) { const int j = jb + 32 * i + lane; k[i] = j < b1 ? __ldcg(SC + j) : 0u; }
+#pragma unroll
+            for (int i = 0; i < 4; i++) { const bool v = jb + 32 * i + lane < b1;
+                gt += __popc(__ballot_sync(0xffffffffu, v && k[i] > pre)); eq += __popc(__ballot_sync(0xffffffffu, v && k[i] == pre)); }
+        }
+    }
+    // pre = a chave limiar; entram as > pre e as `need` primeiras == pre em ordem de indice
+    if (lane == 0) { tmp[wid] = gt; tmp[NWP + wid] = eq; }
+    __syncthreads();
+    int gtb = 0, eqb = 0;
+    for (int v = 0; v < wid; v++) { gtb += tmp[v]; eqb += tmp[NWP + v]; }
+    const int ncell = 4 * IXK + (n - 4 * nv), per = (ncell + 31) >> 5, lo = w * per, hi = min(ncell, lo + per);
+    int r = gtb + min(eqb, need);                             // posto do 1o pool escolhido do warp
+    const int rend = r + gt + max(0, min(eq, need - eqb));
+    if (r * 4 < hi && rend * 4 > lo) {                        // so o warp cujos pools caem na minha fatia remonta
+        for (int jb = b0, e = eqb; jb < b1 && r * 4 < hi; jb += 128) {
+            u32 k[4];
+#pragma unroll
+            for (int i = 0; i < 4; i++) { const int j = jb + 32 * i + lane; k[i] = j < b1 ? __ldcg(SC + j) : 0u; }
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+                const int j = jb + 32 * i + lane;
+                const unsigned mg = __ballot_sync(0xffffffffu, j < b1 && k[i] > pre), me = __ballot_sync(0xffffffffu, j < b1 && k[i] == pre);
+                const bool s = (mg >> lane & 1u) || ((me >> lane & 1u) && e + __popc(me & lt) < need);
+                const unsigned ms = __ballot_sync(0xffffffffu, s);
+                if (s) { const int rr = r + __popc(ms & lt);
+#pragma unroll
+                    for (int m = 0; m < 4; m++) { const int ix = 4 * rr + m; if (ix >= lo && ix < hi) cl[ix - lo] = 4 * j + m; } }
+                r += __popc(ms); e += __popc(me);
+            }
         }
     }
     if (tid < n - 4 * nv) { const int ix = 4 * IXK + tid; if (ix >= lo && ix < hi) cl[ix - lo] = 4 * nv + tid; }
@@ -497,8 +569,9 @@ __device__ __forceinline__ int ix_select(const u32* SC, int nv, int n, int w, u3
 }
 // Indexer da camada no s6_run_long, depois que as 640 linhas chegaram (contador OCH + 32): q das 4 cabecas, k_raw no anel,
 // pool novo, scores nas faixas dos 64 SMs (contador OCH + 40) e a selecao. Devolve -1 (densa: nv <= IXK) ou o tamanho da
-// fatia em cl. smem: x64[512, 1024) q, [1280, 1408) k_raw, [1408, 1536) pool novo, cl em [1600, 1672), tmp em [1700, 1720);
-// xp vira o histograma (o `a` ja foi consumido). x64[0, 512) (k e v novos) fica intacto.
+// fatia em cl. smem: x64[512, 1024) q, [1280, 1408) k_raw, [1408, 1536) pool novo, cl em [1600, 1672), tmp em [1700, 1767),
+// hist de 256 em [1792, 2048); xp (o `a` ja foi consumido) e o histograma local dos scores, depois as chaves do bin do
+// limiar (ou o histograma de 2048 da selecao pelo L2). x64[0, 512) (k e v novos) fica intacto.
 __device__ __noinline__ int qsa_layer(const LP* lp, u32* A_, float* scr, int* err, int L, int n, int pos, int eb, int w, float* xp, float* x64) {
     const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
     float *qi = x64 + 512, *kr = x64 + 1280, *pn = x64 + 1408; int *cl = (int*)(x64 + 1600), *tmp = (int*)(x64 + 1700);
@@ -522,12 +595,16 @@ __device__ __noinline__ int qsa_layer(const LP* lp, u32* A_, float* scr, int* er
     __syncthreads();
     const int nv = n >> 2;
     if (nv <= IXK) return -1;
-    u32* SC = (u32*)(scr + SCR_SC);
-    ix_scores(qi, PK, pn, nv, np ? nv - 1 : -1, SC, eb, NWK, wid, lane);
+    u32 *SC = (u32*)(scr + SCR_SC), *HG = (u32*)(scr + SCR_HG) + (L >> 2) * 2048, *hl = (u32*)xp;
+    for (int i = tid; i < 2048; i += NT) hl[i] = 0u;
+    __syncthreads();
+    ix_scores(qi, PK, pn, nv, np ? nv - 1 : -1, SC, eb, NWK, wid, lane, hl);
+    __syncthreads();
+    for (int i = tid; i < 2048; i += NT) { const u32 v = hl[i]; if (v) atomicAdd(HG + i, v); }   // HG zerado no inicio do token
     __syncthreads();
     if (tid == 0) { red_rel(A_ + OCH + 40); poll_g(A_ + OCH + 40, NWK, err, L); }
     __syncthreads();
-    return ix_select(SC, nv, n, w, (u32*)xp, tmp, cl, tid, wid, lane);
+    return ix_select(SC, HG, nv, n, w, (u32*)xp, 2048, (u32*)(x64 + 1792), (u32*)xp, tmp, cl, tid, wid, lane);
 }
 
 // Contexto longo inteiro numa chamada (um ponto de chamada em s6_run: cada um custa spill do estado vivo): espera o q das
@@ -595,6 +672,7 @@ __device__ __forceinline__ void s6_body(const Cfg& C) {
 #define PTR(T, f) ((T)__ldcg(&lp->f))
     // zera os acumuladores e contadores (por camada, usados uma vez por token), carrega o residuo e alinha a grade
     for (int i = sm * NT + tid; i < (NLAY + 1) * LZ; i += nsm * NT) C.acc[(size_t)(i / LZ) * LW + i % LZ] = 0;
+    if (LG && (C.flags & F_QSA)) for (int i = sm * NT + tid; i < (NLAY / 4) * 2048; i += nsm * NT) ((u32*)(C.scr + SCR_HG))[i] = 0u;   // QSA: HG
     if (tl) for (int i = tid; i < (NLAY + 1) * NST; i += NT) tls[i] = 0;
     if (wk && tid < 128) Rl[tid] = __ldcg(C.R + (tid >> 5) * 2048 + eb * 32 + lane);
     if (tid < 32) sc[tid] = 1.f;
@@ -1022,8 +1100,9 @@ extern "C" __global__ void __launch_bounds__(32) s6_idx_pool(Cfg C) {
 }
 // Teste (s6.rs): o indexer de uma camada num bloco, sobre entradas sinteticas. IX = 640 saidas cruas das linhas, nw =
 // normas, ring = anel com as 3 posicoes anteriores, PK = pooled [nv][128]; sai SC (chaves), a lista inteira de celulas
-// (32 fatias concatenadas, cada uma em out + w * 72, tamanho em cnt[w]) e o q normado/rodado em qo.
-extern "C" __global__ void __launch_bounds__(NT, 1) s6_qsa_test(const float* IX, const float* nw, float* ring, __half* PK, u32* SC, int n, int* out, int* cnt, float* qo) {
+// (32 fatias concatenadas, cada uma em out + w * 72, tamanho em cnt[w]; nas impares a selecao pelo L2, sem a smem das
+// chaves do bin), o q normado/rodado em qo e o histograma em HG (2048 u32).
+extern "C" __global__ void __launch_bounds__(NT, 1) s6_qsa_test(const float* IX, const float* nw, float* ring, __half* PK, u32* SC, int n, int* out, int* cnt, float* qo, u32* HG) {
     __shared__ __align__(16) float xp[2048];
     __shared__ __align__(16) float x64[2176];
     const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31, pos = n - 1, nv = n >> 2;
@@ -1039,10 +1118,14 @@ extern "C" __global__ void __launch_bounds__(NT, 1) s6_qsa_test(const float* IX,
         float v[4]; ix_pool(rr, nw + 128, pos - 3, lane, v);
         for (int i = 0; i < 4; i++) { const __half hv = __float2half(v[i]); pn[lane + 32 * i] = __half2float(hv); PK[(size_t)(pos >> 2) * 128 + lane + 32 * i] = hv; } }
     __syncthreads();
-    for (int p = 0; p < 64; p++) ix_scores(qi, PK, pn, nv, np ? nv - 1 : -1, SC, p, 64, wid, lane);
+    for (int i = tid; i < 2048; i += NT) ((u32*)xp)[i] = 0u;
+    __syncthreads();
+    for (int p = 0; p < 64; p++) ix_scores(qi, PK, pn, nv, np ? nv - 1 : -1, SC, p, 64, wid, lane, (u32*)xp);
+    __syncthreads();
+    for (int i = tid; i < 2048; i += NT) HG[i] = ((u32*)xp)[i];
     __threadfence(); __syncthreads();
     for (int w = 0; w < 32; w++) {
-        const int k = ix_select(SC, nv, n, w, (u32*)xp, tmp, cl, tid, wid, lane);
+        const int k = ix_select(SC, HG, nv, n, w, (u32*)xp, w & 1 ? 0 : 2048, (u32*)(x64 + 1792), (u32*)xp, tmp, cl, tid, wid, lane);   // w impar: pelo L2
         for (int i = tid; i < k; i += NT) out[w * 72 + i] = cl[i];
         if (tid == 0) cnt[w] = k;
         __syncthreads();

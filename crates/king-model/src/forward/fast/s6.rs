@@ -35,6 +35,8 @@ const MIN_FREE: usize = 1536 << 20;
 /// s6.cu: SCR_IX (saida das 640 linhas do indexer; depois as chaves dos pools)
 const SCR_IX: usize = 1024 + 16 * S6_MAX_POS + 2 * 32 * 8 * 260;
 const IXR: usize = 640;
+/// s6.cu: SCR_HG (histograma das chaves, 2048 u32 por camada de atencao); as chaves vem depois (SCR_SC)
+const IXH: usize = NLAY / 4 * 2048;
 
 
 
@@ -248,7 +250,7 @@ impl<'g> Model<'g> {
         }
         let s = &self.s;
         let d_lp = upload(s, &lp).map_err(e)?;
-        let (acc, scr, dbg) = (DevBuf::new((NLAY + 1) * LW * 4).map_err(e)?, f32buf(SCR_IX + if qsa { IXR + kv_ctx / 4 + 64 } else { 0 })?, f32buf(NLAY * R_LEN)?);
+        let (acc, scr, dbg) = (DevBuf::new((NLAY + 1) * LW * 4).map_err(e)?, f32buf(SCR_IX + if qsa { IXR + IXH + kv_ctx / 4 + 64 } else { 0 })?, f32buf(NLAY * R_LEN)?);
         let (ctr0, err) = (DevBuf::new(64).map_err(e)?, DevBuf::new(16).map_err(e)?);
         let tl = if ev("QR_S6_PROF") { Some(DevBuf::new(ly.nsm * (NLAY + 1) * NST * 4).map_err(e)?) } else { None };
         for b in [&acc, &scr, &dbg, &ctr0, &err] { s.memset(b, 0).map_err(e)?; }
@@ -338,7 +340,7 @@ impl<'g> Model<'g> {
             let mut v = vec![0u32; k.scr.bytes / 4];
             s.copy_dtoh(&mut v, &k.scr).map_err(e)?;
             s.sync().map_err(e)?;
-            std::fs::write(f, v[SCR_IX + IXR..][..nv].iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).map_err(|x| x.to_string())?;
+            std::fs::write(f, v[SCR_IX + IXR + IXH..][..nv].iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).map_err(|x| x.to_string())?;
         }
         let from = std::env::var("QR_S6_PROF_FROM").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);   // so posicoes >= from
         if let Some(tl) = k.tl.as_ref().filter(|_| pos >= from) {
@@ -453,10 +455,10 @@ mod tests {
             for j in [10, 20, 30] { let src = pk[5 * 128..6 * 128].to_vec(); pk[j * 128..(j + 1) * 128].copy_from_slice(&src); }   // empates
             for j in 100..400.min(nv) { pk[j * 128..(j + 1) * 128].fill(0); }                                                         // score 0
             let (dix, dnw, dring, dpk) = (upload(&s, &ix).unwrap(), upload(&s, &nw).unwrap(), upload(&s, &ring).unwrap(), upload(&s, &pk).unwrap());
-            let (dsc, dout, dcnt, dq) = (DevBuf::new(nv * 4 + 4).unwrap(), DevBuf::new(32 * 72 * 4).unwrap(), DevBuf::new(32 * 4).unwrap(), DevBuf::new(512 * 4).unwrap());
-            let (mut a0, mut a1, mut a2, mut a3, mut a4, mut nn, mut a5, mut a6, mut a7) = (dix.ptr, dnw.ptr, dring.ptr, dpk.ptr, dsc.ptr, n as i32, dout.ptr, dcnt.ptr, dq.ptr);
-            // SAFETY: s6_qsa_test(const float*, const float*, float*, __half*, u32*, int, int*, int*, float*).
-            unsafe { s.launch(f, Launch { grid: (1, 1, 1), block: (512, 1, 1), smem: 0 }, &mut [arg!(a0), arg!(a1), arg!(a2), arg!(a3), arg!(a4), arg!(nn), arg!(a5), arg!(a6), arg!(a7)]).unwrap(); }
+            let (dsc, dout, dcnt, dq, dhg) = (DevBuf::new(nv * 4 + 4).unwrap(), DevBuf::new(32 * 72 * 4).unwrap(), DevBuf::new(32 * 4).unwrap(), DevBuf::new(512 * 4).unwrap(), DevBuf::new(2048 * 4).unwrap());
+            let (mut a0, mut a1, mut a2, mut a3, mut a4, mut nn, mut a5, mut a6, mut a7, mut a8) = (dix.ptr, dnw.ptr, dring.ptr, dpk.ptr, dsc.ptr, n as i32, dout.ptr, dcnt.ptr, dq.ptr, dhg.ptr);
+            // SAFETY: s6_qsa_test(const float*, const float*, float*, __half*, u32*, int, int*, int*, float*, u32*).
+            unsafe { s.launch(f, Launch { grid: (1, 1, 1), block: (512, 1, 1), smem: 0 }, &mut [arg!(a0), arg!(a1), arg!(a2), arg!(a3), arg!(a4), arg!(nn), arg!(a5), arg!(a6), arg!(a7), arg!(a8)]).unwrap(); }
             let (mut sc, mut out, mut cnt, mut q, mut pk2) = (vec![0u32; nv], vec![0i32; 32 * 72], vec![0i32; 32], vec![0f32; 512], vec![0u16; pk.len()]);
             s.copy_dtoh(&mut sc, &dsc).unwrap(); s.copy_dtoh(&mut out, &dout).unwrap(); s.copy_dtoh(&mut cnt, &dcnt).unwrap();
             s.copy_dtoh(&mut q, &dq).unwrap(); s.copy_dtoh(&mut pk2, &dpk).unwrap(); s.sync().unwrap();

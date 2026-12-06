@@ -5,7 +5,8 @@
 //!   --kv: tipo do KV cache (= QR_KV; q4_0 com rotacao de Hadamard, QR_KV_ROT=0 desliga a rotacao).
 //!   sem --check: tokeniza o arquivo (tokens especiais literais), roda o prompt token a token, gera N tokens.
 //!   --bench N [--prompt FILE]: prompt curto (padrao embutido) e N tokens greedy cronometrados; t/s, us/token, host us e
-//!                GB/s efetivos (bytes do GGUF, ver `token_bytes`) contra o teto de 884.
+//!                GB/s efetivos (bytes do GGUF, ver `token_bytes`) contra o teto de 884. QR_BENCH_PF=1: o prompt pelo
+//!                prefill em lote (bench numa posicao funda; sem ele o prompt vai token a token).
 //!   com --check: teacher-forcing do prompt + tokens do golden; imprime a concordancia top-1 por posicao e a
 //!                primeira divergencia (= onde o greedy livre divergiria, pois antes dela as entradas sao iguais).
 use king_gguf::{Gguf, Value};
@@ -306,7 +307,9 @@ fn main() -> Result<(), String> {
         let p = tok.encode(&text, true);
         if p.is_empty() || p.len() + nb > ctx { return Err(format!("prompt {} + bench {nb} nao cabe em ctx {ctx}", p.len())); }
         let mut next = 0;
-        for &t in &p { next = m.decode(t)?; } // aquece (o 1o token captura o graph)
+        // QR_BENCH_PF=1: o prompt pelo prefill em lote (bench numa posicao funda sem decodificar o prompt token a token)
+        if std::env::var("QR_BENCH_PF").is_ok_and(|v| v == "1") && m.prefill_on() { next = m.prefill(&p, None, &mut |_, _| Ok(()))?.0; }
+        else { for &t in &p { next = m.decode(t)?; } } // aquece (o 1o token captura o graph)
         let (tm0, t0) = (m.timing.get(), Instant::now());
         let mut per = Vec::with_capacity(nb);
         let chain = !std::env::var("QR_NO_CHAIN").is_ok_and(|v| v == "1");

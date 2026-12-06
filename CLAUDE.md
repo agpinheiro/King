@@ -23,6 +23,10 @@ GGUF nem checagem de erro CUDA.
   (`...\VC\Auxiliary\Build\vcvars64.bat`) e de `-std=c++17 -Xcompiler /Zc:preprocessor` quando
   incluir headers do CCCL (cooperative_groups etc.).
 - Rust stable 1.100, MSVC.
+- Linux: testar no WSL2 (Ubuntu 22.04, gcc 11, CUDA 13.2 em `/usr/local/cuda`, rustup no usuário). Clonar para o disco
+  do Linux (`git clone -b <branch> /mnt/e/DEV/King ~/King`; compilar em `/mnt/e` é lento) e o modelo em `~/models` (o
+  mmap via `/mnt/e` custa ~1 ms por página fria). A GPU e a VRAM são as mesmas do Windows: o mesmo lock
+  (`KING_GPU_LOCK=/mnt/e/DEV/King/logs/gpu.lock tools/gpulock.sh ...`) e as mesmas regras abaixo.
 - Modelo: `E:/models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf` (+ `-00002`, a tabela PLE).
 - Referência: llama.cpp em `E:\DEV\turboquant\llama.cpp`, `build/bin/Release/`.
 

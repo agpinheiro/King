@@ -4,8 +4,9 @@
 //! experts (Q4_K), que o kernel le por colunas NO LUGAR. Pesos por COLUNAS: so os tensores Q8_0 (hc_down, ssm_out,
 //! attn_output, down do shared expert) ganham uma copia empacotada por colunas, feita aqui a partir do GGUF (~560 MiB).
 //! Estado GDN, KV, historico da PLE e `tokens` sao os do modelo: os caminhos podem ser trocados entre tokens.
-//! A atencao e densa (como no caminho com graph; o indexer QSA nao esta implementado em nenhum dos dois) e vai ate o
-//! `--ctx` do modelo; acima de `S6_MAX_POS` vai por flash-decoding por cabeca kv (s6.cu: `attn_gqa_part`). MTP/spec continuam no graph.
+//! A atencao vai ate o `--ctx` do modelo; acima de `S6_MAX_POS` vai por flash-decoding por cabeca kv (s6.cu: `attn_gqa_part`)
+//! sobre as celulas que o indexer QSA escolhe (top 512 pools de 4 + cauda; abaixo de 2048 isso e a atencao densa). O
+//! indexer so existe aqui (o graph segue denso); `QR_QSA=0` desliga (densa em qualquer contexto). MTP/spec continuam no graph.
 //! Env: QR_S6_X8R=1 / QR_S6_X8C=1 (x em int8 nas linhas / colunas Q8_0), QR_S6_PERT=1 (atrasos aleatorios antes de cada
 //! arrive: teste de determinismo), QR_S6_PROF=1 (tempo por fase, impresso no fim;
 //! QR_S6_PROF_FROM=N: so as posicoes >= N).
@@ -23,6 +24,11 @@ const SMEM: usize = 95232;
 /// Posicoes do softmax em registradores (s6.cu: MAXP); acima disso o kernel usa `attn_gqa_part` / `attn_gqa_comb`.
 pub(in crate::forward) const S6_MAX_POS: usize = 2048;
 const MIN_FREE: usize = 1536 << 20;
+/// s6.cu: SCR_IX (saida das 640 linhas do indexer; depois as chaves dos pools)
+const SCR_IX: usize = 1024 + 16 * S6_MAX_POS + 2 * 32 * 8 * 260;
+const IXR: usize = 640;
+
+
 
 /// Espelha `struct LP` de s6.cu.
 #[repr(C)] #[derive(Clone, Copy, Default)]
@@ -34,7 +40,7 @@ struct Cfg { lp: u64, acc: u64, ctr0: u64, err: u64, r: u64, logits: u64, scr: u
              emb: u64, pk: u64, pv: u64, pnk: u64, pnq: u64, pnc: u64, pcw: u64, phist: u64,
              pos: u32, max_ctx: u32, epoch: u32, nht: u32, flags: i32, ple_il: i32, eps: f32, peps: f32 }
 
-pub(super) struct S6 { _m: Module, f: Function, fl: Function, lp: DevBuf, acc: DevBuf, ctr0: DevBuf, err: DevBuf, scr: DevBuf, dbg: DevBuf, tl: Option<DevBuf>, _cols: Vec<DevBuf>,
+pub(super) struct S6 { _m: Module, f: Function, fl: Function, fi: Function, fpool: Function, qsa: bool, lp: DevBuf, acc: DevBuf, ctr0: DevBuf, err: DevBuf, scr: DevBuf, dbg: DevBuf, tl: Option<DevBuf>, _cols: Vec<DevBuf>,
                       epoch: Cell<u32>, flags: i32, eps: f32, max_ctx: u32, nht: u32,
                       /// QR_S6_PROF=1: soma dos trechos (ns, media dos 64 SMs trabalhadores) por (tipo de camada, carimbo) e tokens
                       prof: RefCell<(Vec<f64>, u64)> }
@@ -77,6 +83,22 @@ impl<'g> Model<'g> {
         upload(&self.s, &v).map_err(e)
     }
 
+    /// Indexer QSA da camada `il`: 640 linhas BF16 [2048] (q_proj 512 ; k_proj 128), normas f32 (q 128 ; k 128) e o estado
+    /// (anel f32 [4][128] + pooled f16 [ceil(ctx / 4)][128]), zerado.
+    fn s6_qsa_bufs(&self, il: usize, ctx: usize) -> Res<(DevBuf, DevBuf, DevBuf)> {
+        let t = |n: &str, ty: king_gguf::GgmlType, shape: &[u64]| -> Res<&'g [u8]> {
+            let name = format!("blk.{il}.indexer.{n}.weight");
+            let t = self.g.tensor(&name).ok_or(format!("{name} ausente"))?;
+            if t.info.ty != ty || t.info.shape != shape { return Err(format!("QSA: {name} {:?} {:?}, esperado {ty:?} {shape:?}", t.info.ty, t.info.shape)); }
+            Ok(t.data)
+        };
+        let w = [t("q_proj", king_gguf::GgmlType::BF16, &[2048, 512])?, t("k_proj", king_gguf::GgmlType::BF16, &[2048, 128])?].concat();
+        let nw = [t("q_norm", king_gguf::GgmlType::F32, &[128])?, t("k_norm", king_gguf::GgmlType::F32, &[128])?].concat();
+        let st = DevBuf::new(2048 + ctx.div_ceil(4) * 256).map_err(e)?;
+        self.s.memset(&st, 0).map_err(e)?;
+        Ok((upload(&self.s, &w).map_err(e)?, upload(&self.s, &nw).map_err(e)?, st))
+    }
+
     pub(super) fn s6_build(&self, fw: &FastW) -> Res<S6> {
         let ev = |n: &str| std::env::var(n).is_ok_and(|v| v == "1");
         let free0 = self.free_vram()?;
@@ -86,6 +108,9 @@ impl<'g> Model<'g> {
         chk(&fw.head_out, GgmlType::Q6K, fw.head_out.rows / 4 * 6720, "output.weight")?;
         let (mut lp, mut cols) = (vec![Lp::default(); NLAY + 1], Vec::new());
         let mut eps = 1e-6f32;
+        let kv_ctx = self.kv.iter().flatten().next().map_or(0, |k| k.max_ctx);
+        // QSA: so faz diferenca acima de S6_MAX_POS posicoes (abaixo, top 512 pools = todas as celulas)
+        let qsa = std::env::var("QR_QSA").map_or(true, |v| v != "0") && kv_ctx > S6_MAX_POS;
         for (il, p) in lp.iter_mut().enumerate() {
             if il == NLAY {
                 let d = self.s6_hcd("output_hc_down.weight", 256)?;
@@ -117,6 +142,11 @@ impl<'g> Model<'g> {
                     let kv = self.kv[il].as_ref().ok_or(format!("camada {il}: sem KV"))?;
                     if kv.k.bytes != N_KV * kv.max_ctx * kv.ty.cell_bytes() { return Err("S6: KV com tamanho inesperado".into()); }
                     p.mw = qkv.buf.ptr; p.st = kv.k.ptr; p.cst = kv.v.ptr; p.cw = qn.ptr; p.dt = kn.ptr;
+                    if qsa {   // indexer (s6.cu: LP.pad): linhas BF16 q_proj ; k_proj, normas, anel + pooled
+                        let (w, nw, st) = self.s6_qsa_bufs(il, kv.max_ctx)?;
+                        p.pad[0] = w.ptr; p.pad[1] = nw.ptr; p.pad[2] = st.ptr;
+                        cols.extend([w, nw, st]);
+                    }
                     self.s6_ocols(&format!("blk.{il}.attn_output.weight"), |eb| eb * 2)?
                 }
             };
@@ -133,7 +163,7 @@ impl<'g> Model<'g> {
         }
         let s = &self.s;
         let d_lp = upload(s, &lp).map_err(e)?;
-        let (acc, scr, dbg) = (DevBuf::new((NLAY + 1) * LW * 4).map_err(e)?, f32buf(1024 + 16 * S6_MAX_POS + 2 * 32 * 8 * 260)?, f32buf(NLAY * R_LEN)?);
+        let (acc, scr, dbg) = (DevBuf::new((NLAY + 1) * LW * 4).map_err(e)?, f32buf(SCR_IX + if qsa { IXR + kv_ctx / 4 + 64 } else { 0 })?, f32buf(NLAY * R_LEN)?);
         let (ctr0, err) = (DevBuf::new(64).map_err(e)?, DevBuf::new(16).map_err(e)?);
         let tl = if ev("QR_S6_PROF") { Some(DevBuf::new(NSM * (NLAY + 1) * NST * 4).map_err(e)?) } else { None };
         for b in [&acc, &scr, &dbg, &ctr0, &err] { s.memset(b, 0).map_err(e)?; }
@@ -143,13 +173,14 @@ impl<'g> Model<'g> {
         let (f, fl) = if q4 { (m.function("s6_run_q4").map_err(e)?, m.function("s6_run_long_q4").map_err(e)?) }
                       else { (m.function("s6_run").map_err(e)?, m.function("s6_run_long").map_err(e)?) };
         for g in [&f, &fl] { g.set_max_dynamic_smem(SMEM as u32).map_err(e)?; }
+        let (fi, fpool) = (m.function("s6_idx").map_err(e)?, m.function("s6_idx_pool").map_err(e)?);
         s.sync().map_err(e)?;
         let free = self.free_vram()?;
-        let flags = ev("QR_S6_X8R") as i32 | (ev("QR_S6_X8C") as i32) << 1 | (ev("QR_S6_PERT") as i32) << 2 | ((q4 && kv0.rot) as i32) << 3;
-        eprintln!("S6 (QR_MK=2): copias por colunas {} MiB; VRAM livre {} MiB; KV {:?}; flags {flags} (1 = linhas Q8_0 em int8, 2 = colunas, 4 = atrasos, 8 = rotacao)",
+        let flags = ev("QR_S6_X8R") as i32 | (ev("QR_S6_X8C") as i32) << 1 | (ev("QR_S6_PERT") as i32) << 2 | ((q4 && kv0.rot) as i32) << 3 | (qsa as i32) << 4;
+        eprintln!("S6 (QR_MK=2): copias por colunas {} MiB; VRAM livre {} MiB; KV {:?}; flags {flags} (1 = linhas Q8_0 em int8, 2 = colunas, 4 = atrasos, 8 = rotacao, 16 = QSA)",
                   cols.iter().map(|b| b.bytes).sum::<usize>() >> 20, free >> 20, kv0.ty);
         if free < MIN_FREE { return Err(format!("S6: sobram {} MiB de VRAM (tinha {} antes das copias por colunas); o minimo e 1536", free >> 20, free0 >> 20)); }
-        Ok(S6 { _m: m, f, fl, lp: d_lp, acc, ctr0, err, scr, dbg, tl, _cols: cols, epoch: Cell::new(0), flags, eps,
+        Ok(S6 { _m: m, f, fl, fi, fpool, qsa, lp: d_lp, acc, ctr0, err, scr, dbg, tl, _cols: cols, epoch: Cell::new(0), flags, eps,
                 max_ctx: self.kv.iter().flatten().next().map_or(0, |k| k.max_ctx) as u32, nht: (fw.head_out.rows / 4) as u32,
                 prof: RefCell::new((vec![0f64; 3 * NST], 0)) })
     }
@@ -182,6 +213,12 @@ impl<'g> Model<'g> {
                           pos: pos as u32, max_ctx: k.max_ctx, epoch: k.epoch.get(), nht: k.nht, flags: k.flags, ple_il: self.ple_il as i32, eps: k.eps, peps: p.eps };
         // SAFETY: s6_run(Cfg) recebe a struct por valor; `Cfg` e repr(C) e espelha a de s6.cu.
         unsafe { s.launch_cooperative(if pos >= S6_MAX_POS { k.fl } else { k.f }, Launch { grid: (NSM as u32, 1, 1), block: (512, 1, 1), smem: SMEM as u32 }, &mut [arg!(c)]).map_err(e)?; }
+        if k.qsa && pos < S6_MAX_POS {
+            // QSA abaixo de S6_MAX_POS: o s6_run fica como era; o k_raw (e o pool que fecha) das 10 camadas vem depois dele.
+            // SAFETY: s6_idx(Cfg) / s6_idx_pool(Cfg), a mesma struct por valor.
+            unsafe { s.launch(k.fi, Launch { grid: (160, 1, 1), block: (256, 1, 1), smem: 0 }, &mut [arg!(c)]).map_err(e)?; }
+            if pos & 3 == 3 { unsafe { s.launch(k.fpool, Launch { grid: (10, 1, 1), block: (32, 1, 1), smem: 0 }, &mut [arg!(c)]).map_err(e)?; } }
+        }
         if let Some(hk) = hook.as_mut() {
             // R depois de cada camada: da area de depuracao para b.r (a ultima copia e o R que o kernel ja deixou la)
             for il in 0..NLAY {
@@ -205,6 +242,14 @@ impl<'g> Model<'g> {
             return Err(format!("S6: kernel abortou (espera sem resposta na camada {}) na posicao {pos}", er[0] - 1));
         }
         let t3 = Instant::now();
+        if k.qsa && pos >= S6_MAX_POS && let Ok(f) = std::env::var("QR_QSA_DUMP") {
+            // depuracao: scores do indexer da ultima camada (il 39) deste token, f32 [pos + 1) / 4 (sobrescrito a cada token)
+            let nv = (pos + 1) / 4;
+            let mut v = vec![0u32; k.scr.bytes / 4];
+            s.copy_dtoh(&mut v, &k.scr).map_err(e)?;
+            s.sync().map_err(e)?;
+            std::fs::write(f, v[SCR_IX + IXR..][..nv].iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).map_err(|x| x.to_string())?;
+        }
         let from = std::env::var("QR_S6_PROF_FROM").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);   // so posicoes >= from
         if let Some(tl) = k.tl.as_ref().filter(|_| pos >= from) {
             let mut st = vec![0u32; NSM * (NLAY + 1) * NST];
@@ -263,6 +308,91 @@ impl Drop for S6 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use king_cuda::{Device, Stream};
+
+    fn h2f(h: u16) -> f32 {
+        let (sg, ex, mn) = ((h >> 15) as u32, ((h >> 10) & 31) as i32, (h & 1023) as f32);
+        let v = if ex == 0 { mn * 2f32.powi(-24) } else { (1.0 + mn / 1024.0) * 2f32.powi(ex - 15) };
+        if sg == 1 { -v } else { v }
+    }
+    fn rnd(x: f32) -> f32 { h2f(crate::forward::f32_to_f16(x)) }
+    /// rms_norm * w + IMROPE (pares (p, p + 32), p < 32) de 128, em f64
+    fn norm_rope(x: &[f32], w: &[f32], p0: usize) -> Vec<f64> {
+        let r = 1.0 / (x.iter().map(|&v| (v as f64).powi(2)).sum::<f64>() / 128.0 + 1e-6).sqrt();
+        let mut v: Vec<f64> = x.iter().zip(w).map(|(&a, &b)| a as f64 * r * b as f64).collect();
+        for p in 0..32 {
+            let th = (p0 as f32 * 1e7f32.powf(-(p as f32) / 32.0)) as f64;   // theta em f32, como o kernel e o rope.cu
+            let (a, b) = (v[p], v[p + 32]);
+            v[p] = a * th.cos() - b * th.sin(); v[p + 32] = a * th.sin() + b * th.cos();
+        }
+        v
+    }
+
+    /// s6_qsa_test (o mesmo codigo do s6_run_long: ix_norm_rope, ix_pool, ix_scores, ix_select) contra uma referencia na
+    /// CPU: q normado/rodado, pool novo, scores (f64, tolerancia) e a lista de celulas (exata, sobre as chaves da GPU:
+    /// top 512 por chave, empate -> menor indice, depois a cauda), com empates e zeros de proposito.
+    #[test]
+    fn qsa_indexer_matches_cpu() {
+        let _dev = Device::new().unwrap();
+        let s = Stream::new().unwrap();
+        let m = Module::load(king_cuda::cubin::S6).unwrap();
+        let f = m.function("s6_qsa_test").unwrap();
+        let mut seed = 12345u64;
+        let mut r = move || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; ((seed >> 11) as f64 / (1u64 << 53) as f64) as f32 * 2.0 - 1.0 };
+        for &n in &[2051usize, 3000, 8192, 8195, 20003, 20000] {
+            let nv = n / 4;
+            let ix: Vec<f32> = (0..IXR).map(|_| r() * 3.0).collect();
+            let nw: Vec<f32> = (0..256).map(|_| 0.5 + r().abs()).collect();
+            let ring: Vec<f32> = (0..512).map(|_| rnd(r() * 2.0)).collect();
+            let mut pk: Vec<u16> = (0..nv.max(1) * 128).map(|_| crate::forward::f32_to_f16(r())).collect();
+            for j in [10, 20, 30] { let src = pk[5 * 128..6 * 128].to_vec(); pk[j * 128..(j + 1) * 128].copy_from_slice(&src); }   // empates
+            for j in 100..400.min(nv) { pk[j * 128..(j + 1) * 128].fill(0); }                                                         // score 0
+            let (dix, dnw, dring, dpk) = (upload(&s, &ix).unwrap(), upload(&s, &nw).unwrap(), upload(&s, &ring).unwrap(), upload(&s, &pk).unwrap());
+            let (dsc, dout, dcnt, dq) = (DevBuf::new(nv * 4 + 4).unwrap(), DevBuf::new(32 * 72 * 4).unwrap(), DevBuf::new(32 * 4).unwrap(), DevBuf::new(512 * 4).unwrap());
+            let (mut a0, mut a1, mut a2, mut a3, mut a4, mut nn, mut a5, mut a6, mut a7) = (dix.ptr, dnw.ptr, dring.ptr, dpk.ptr, dsc.ptr, n as i32, dout.ptr, dcnt.ptr, dq.ptr);
+            // SAFETY: s6_qsa_test(const float*, const float*, float*, __half*, u32*, int, int*, int*, float*).
+            unsafe { s.launch(f, Launch { grid: (1, 1, 1), block: (512, 1, 1), smem: 0 }, &mut [arg!(a0), arg!(a1), arg!(a2), arg!(a3), arg!(a4), arg!(nn), arg!(a5), arg!(a6), arg!(a7)]).unwrap(); }
+            let (mut sc, mut out, mut cnt, mut q, mut pk2) = (vec![0u32; nv], vec![0i32; 32 * 72], vec![0i32; 32], vec![0f32; 512], vec![0u16; pk.len()]);
+            s.copy_dtoh(&mut sc, &dsc).unwrap(); s.copy_dtoh(&mut out, &dout).unwrap(); s.copy_dtoh(&mut cnt, &dcnt).unwrap();
+            s.copy_dtoh(&mut q, &dq).unwrap(); s.copy_dtoh(&mut pk2, &dpk).unwrap(); s.sync().unwrap();
+            let pos = n - 1;
+            // q
+            let qr: Vec<f64> = (0..4).flat_map(|h| norm_rope(&ix[h * 128..][..128], &nw[..128], pos)).collect();
+            let eq = qr.iter().zip(&q).map(|(a, &b)| (a - b as f64).abs()).fold(0f64, f64::max);
+            assert!(eq < 1e-3 + n as f64 * 1.5e-7, "n {n}: q max err {eq}");   // theta ~ pos rad em f32: 1 ulp do angulo ja e ~1e-4
+            // pool novo
+            if pos % 4 == 3 {
+                let rows: Vec<&[f32]> = (0..3).map(|m| &ring[((pos - 3 + m) & 3) * 128..][..128]).collect();
+                let kr: Vec<f32> = ix[512..640].iter().map(|&v| rnd(v)).collect();
+                let mean: Vec<f32> = (0..128).map(|d| (((rows[0][d] + rows[1][d]) + rows[2][d]) + kr[d]) * 0.25).collect();
+                let want = norm_rope(&mean, &nw[128..], pos - 3);
+                let got = &pk2[(nv - 1) * 128..][..128];
+                let ep = want.iter().zip(got).map(|(a, &b)| (a - h2f(b) as f64).abs()).fold(0f64, f64::max);
+                assert!(ep < 3e-3 + n as f64 * 1.5e-7, "n {n}: pool novo max err {ep}");
+            }
+            // scores (contra o pk que a GPU usou)
+            let mut emax = 0f64;
+            for j in 0..nv {
+                let k = &pk2[j * 128..][..128];
+                let sc_ref: f64 = (0..4).map(|h| (0..128).map(|d| q[h * 128 + d] as f64 * h2f(k[d]) as f64).sum::<f64>().max(0.0)).sum::<f64>() / 128f64.sqrt();
+                emax = emax.max((sc_ref - f32::from_bits(sc[j]) as f64).abs() / (1.0 + sc_ref.abs()));
+            }
+            assert!(emax < 1e-4, "n {n}: score max err rel {emax}");
+            // selecao exata sobre as chaves
+            let mut idx: Vec<usize> = (0..nv).collect();
+            idx.sort_by(|&a, &b| sc[b].cmp(&sc[a]).then(a.cmp(&b)));
+            let mut top: Vec<usize> = idx[..nv.min(512)].to_vec();
+            top.sort();
+            let mut want: Vec<i32> = top.iter().flat_map(|&j| (0..4).map(move |m| (4 * j + m) as i32)).collect();
+            want.extend((4 * nv..n).map(|c| c as i32));
+            let got: Vec<i32> = (0..32).flat_map(|w| out[w * 72..][..cnt[w] as usize].to_vec()).collect();
+            assert_eq!(got.len(), want.len(), "n {n}: tamanho da lista");
+            assert!(got == want, "n {n}: lista de celulas difere");
+            let ties = sc.iter().filter(|&&k| k == sc[idx[511.min(nv - 1)]]).count();
+            eprintln!("n {n}: nv {nv}, {} celulas, q err {eq:.1e}, score err {emax:.1e}, chaves iguais ao limiar {ties}", got.len());
+        }
+    }
+
     /// `col_tile` poe o bloco (linha, bloco de colunas) certo em cada lane: 16 B, 16 B e a escala, e deixa a lane vazia zerada.
     #[test]
     fn col_tile_layout() {

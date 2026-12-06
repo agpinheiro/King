@@ -220,6 +220,16 @@ Velocidade King Engine X8R, mesma sessão, mínimo q4/f16 (µs): ctx 1024 4958/4
 6210/6139, 32k 7077/6966 (+1–2% acima de 2k; as medianas oscilam ±10% entre execuções iguais). Contexto máximo com ≥1,5
 GiB livres no nvidia-smi (desktop ~1 GiB): King Engine f16 63.488, q4_0 ~216k (225.280 deixa 1490 MiB); graph+MTP
 f16 58.368, q4_0 ~208k pela VRAM, mas o graph para em 24.576 células (MAX_CELLS).
+*Indexer QSA no King Engine (branch `ke-qsa`, 2026-12-05, padrão ligado acima de 2048; `QR_QSA=0` volta à densa):* top-512
+pools de 4 + cauda, chave pooled f16 (k_raw em anel de 4), q/score/radix select redundantes por SM dentro do attn_gqa;
+abaixo de 2048 s6_run/s6_run_q4 com SASS idêntico ao main e top-1 idêntico à densa. Graph e MTP seguem densos. PPL novel
+QSA / densa / llama-perplexity: f16 ctx 8192 4,9807 / 5,0253 / 4,9310 (+1,01% / +1,91%); q4_0 8192 4,9805 / 5,0197 /
+4,9295 (+1,03% / +1,83%); f16 4096 4,4683 / 4,4585 / 4,4034; q4_0 4096 4,4695 / 4,4658 / 4,4139 (portão de 0,5% não
+atingido: o resíduo é deriva de ativação do King, pois a fórmula reproduz os scores do llama a 1,2e-6 e o top_k 512/512
+com q/chaves do golden; com as do King no il 39, cos 0,9996 e 501/512). Top-1 QSA contra a densa acima de 2048: 93–95%.
+Velocidade X8R f16, mínimo densa/QSA (µs): pos<300 4903/4987 (+1,7%, os 2 kernels de escrita), 4k 5599/5704, 16k
+6446/5944 (−8%), 32k 7377/6064 (−18%); q4_0 32k 7439/6035. Custo de VRAM: 640 B/token + pesos; f16 63.488 cai de 1636
+para 1501 MiB livres, q4_0 225.280 de 1591 para 1437, então os tetos caem um pouco (guardar pooled em q4_0 recupera).
 
 **F6 — MTP e servidor.** Cabeça `blk.40` com verificação de 2–3 tokens no mesmo passo (pesos densos
 lidos uma vez); endpoint OpenAI `/v1/chat/completions` com streaming, depois `/v1/messages`.

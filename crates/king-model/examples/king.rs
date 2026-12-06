@@ -69,7 +69,9 @@ fn main() -> Result<(), String> {
     // pre-voo: pesos + KV (10 camadas, +1 com MTP; f16 2 KiB/token/camada, q4_0 576 B) + estados GDN (2 MiB x 30) + 1.5 GiB de folga
     let kvt = king_model::attn::KvType::from_env()?;
     let n_kv = 10 + (mtp_spec.is_some() || mtp_acc.is_some()) as u64;
-    let need = resident_bytes(&g) + (ctx as u64) * n_kv * kvt.token_bytes() as u64 + (64 << 20) + (3 << 29);
+    // indexer QSA do King Engine (acima de 2048): pooled f16 [128] a cada 4 posicoes, 10 camadas = 640 B/token
+    let qsa = std::env::var("QR_QSA").map_or(true, |v| v != "0") && ctx > 2048 && std::env::var("QR_MK").is_ok_and(|v| v == "2");
+    let need = resident_bytes(&g) + (ctx as u64) * (n_kv * kvt.token_bytes() as u64 + if qsa { 640 } else { 0 }) + (64 << 20) + (3 << 29);
     let dev = king_cuda::Device::new().map_err(|e| e.to_string())?;
     // 16 = CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT. O King Engine lanca 82 blocos cooperativos (layout da 3090):
     // numa placa maior roda igual, mas usa so 82 SMs.
@@ -99,12 +101,13 @@ fn main() -> Result<(), String> {
         let mut lpw = dump_lp.as_ref().map(|p| std::io::BufWriter::new(std::fs::File::create(p).expect("dump-lp")));
         let t0 = Instant::now();
         let skip: usize = std::env::var("QR_PPL_SKIP").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let mut top1: Vec<u32> = vec![];   // QR_TOP1=arquivo: argmax de todas as posicoes (A/B de top-1 entre caminhos)
         for c in skip..skip + chunks {
             m.reset()?;
             let ch = &toks[c * ctx..(c + 1) * ctx];
             let (mut cn, mut cc) = (0f64, 0usize);
             for (pos, &t) in ch[..ctx - 1].iter().enumerate() {
-                m.decode(t)?;
+                top1.push(m.decode(t)?);
                 if pos >= first {
                     let l = m.logits()?;
                     let mx = l.iter().cloned().fold(f32::MIN, f32::max) as f64;
@@ -119,6 +122,7 @@ fn main() -> Result<(), String> {
         let (av, av2) = (nll / count as f64, nll2 / count as f64);
         let sd = ((av2 - av * av) / (count as f64 - 1.0)).sqrt();
         println!("Final estimate: PPL = {:.4} +/- {:.5}  ({count} tokens)", av.exp(), sd * av.exp());
+        if let Ok(f) = std::env::var("QR_TOP1") { std::fs::write(f, top1.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(" ")).ok(); }
         let nl: Vec<String> = all.iter().map(|v| format!("{v:.5}")).collect();
         std::fs::write("logs/ppl-ours-nll.txt", nl.join("
 ")).ok();
@@ -432,7 +436,7 @@ fn main() -> Result<(), String> {
         let us = |a: f64, b: f64| (a - b) / nb as f64 * 1e6;
         per.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let mean = wall / nb as f64 * 1e6;
-        println!("caminho: {}  tokens {nb}  prompt {}", if m.mk_level() == 2 { "S6 (QR_MK=2: intermediario local, um lancamento por token, atencao densa)" } else if m.is_mk() { "S4 (QR_MK=1: motor desacoplado, atencao densa)" } else if m.is_fast() { "rapido (gemv_fast, graph sem QR_NO_GRAPH=1)" } else { "F2 (QR_SLOW=1)" }, p.len());
+        println!("caminho: {}  tokens {nb}  prompt {}", if m.mk_level() == 2 { if std::env::var("QR_QSA").is_ok_and(|v| v == "0") { "S6 (QR_MK=2: intermediario local, um lancamento por token, atencao densa: QR_QSA=0)" } else { "S6 (QR_MK=2: intermediario local, um lancamento por token, QSA acima de 2048)" } } else if m.is_mk() { "S4 (QR_MK=1: motor desacoplado, atencao densa)" } else if m.is_fast() { "rapido (gemv_fast, graph sem QR_NO_GRAPH=1)" } else { "F2 (QR_SLOW=1)" }, p.len());
         println!("{:.1} t/s  | {mean:.0} us/token (mediana {:.0}, p95 {:.0}, min {:.0})", nb as f64 / wall, per[nb / 2], per[nb * 95 / 100], per[0]);
         println!("host por token: prep (PLE hash+gather+area) {:.1} us, lancamento {:.1} us, espera do id {:.1} us", us(tm.prep, tm0.prep), us(tm.launch, tm0.launch), us(tm.wait, tm0.wait));
         if tm.crit_n > tm0.crit_n { println!("caminho critico do host (id visto -> B lancado): {:.1} us/token em {} tokens", (tm.crit - tm0.crit) / (tm.crit_n - tm0.crit_n) as f64 * 1e6, tm.crit_n - tm0.crit_n); }

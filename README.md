@@ -21,8 +21,8 @@ token), RTX 3090 com o desktop do Windows na mesma placa.
 |---|---|---|---|
 | llama.cpp (`llama-server`, sem MTP) | ~9,0 | ~110 | ~37 % |
 | llama.cpp + MTP n=2 | — | 121–143 | — |
-| King, CUDA graph (padrão) | 6,52 | 153 | 48 % |
-| **King Engine** (`QR_MK=2 QR_S6_X8R=1`) | **5,09** | **197** | **62 %** |
+| King, CUDA graph (`QR_MK=0`) | 6,52 | 153 | 48 % |
+| **King Engine** (padrão) | **5,09** | **197** | **62 %** |
 
 Lado a lado na mesma sessão (2026-12-05, ctx 4096, 300 tokens, t/s; llama.cpp com KV q4_0 e média
 de duas rodadas, King com KV f16):
@@ -73,7 +73,7 @@ O King Engine (`kernels/s6.cu`, `forward/fast/s6.rs`) roda **um lançamento por 
 - **Lookahead com `cp.async`** para a shared memory e top-k compacto dos experts.
 - A projeção *down* dos experts é lida **por colunas, no lugar**, a partir do layout por linhas.
   Copiar tudo custaria 6,4 GiB; só as colunas Q8_0 são copiadas (560 MiB).
-- Variante `QR_S6_X8R=1`: o vetor de entrada vira int8 nas linhas Q8_0 e o produto usa `dp4a`.
+- O vetor de entrada vira int8 nas linhas Q8_0 e o produto usa `dp4a` (padrão; `QR_S6_X8R=0` volta ao f32).
 - Acima de 2048 posições a atenção vira flash-decoding por cabeça kv: 32 SMs por cabeça, parciais
   (m, z, o) no L2.
 
@@ -82,7 +82,8 @@ O gargalo hoje é a latência de cálculo por warp, não a banda.
 ## Uso
 
 Requisitos: RTX 3090 (`sm_86`; a RTX 5090, `sm_120`, compila e carrega, mas não foi medida), Windows 11 com MSVC, CUDA 13.2 e Rust
-stable. O `build.rs` chama o `nvcc` e gera os cubins.
+stable. O `build.rs` chama o `nvcc` e gera os cubins. O King Engine é o padrão e precisa de 82 SMs (um bloco cooperativo
+por SM); numa placa com menos o `king` avisa e roda o CUDA graph.
 
 ```sh
 cargo build --release --example king
@@ -91,8 +92,8 @@ K=target/release/examples/king
 # gerar a partir de um prompt (o arquivo pode ter tokens especiais literais, como <|im_start|>)
 $K --model Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --prompt prompt.txt -n 128 --ctx 4096
 
-# bench de decode com o King Engine
-QR_MK=2 QR_S6_X8R=1 $K --bench 300 --ctx 4096 --prompt prompt.txt
+# bench de decode (King Engine; com QR_MK=0, o CUDA graph)
+$K --bench 300 --ctx 4096 --prompt prompt.txt
 
 # perplexidade sobre um arquivo de texto
 $K --ppl texto.txt --ctx 4096
@@ -100,8 +101,8 @@ $K --ppl texto.txt --ctx 4096
 
 | variável | efeito |
 |---|---|
-| `QR_MK=2` | liga o King Engine (sem ela roda o CUDA graph) |
-| `QR_S6_X8R=1` | vetor de entrada em int8 nas linhas Q8_0 (`dp4a`) |
+| `QR_MK=0` | roda o CUDA graph no lugar do King Engine, que é o padrão (`--mtp`/`--vtest` sempre usam o graph) |
+| `QR_S6_X8R=0` | desliga o vetor de entrada em int8 nas linhas Q8_0 (`dp4a`), ligado por padrão |
 | `QR_KV=q4_0` | KV cache em q4_0 com rotação de Hadamard (o mesmo que `--kv q4_0`) |
 | `QR_PREFILL=0` / `QR_MMQ=0` | prefill token a token / prefill em lote sem MMQ |
 | `QR_CUDA_ARCHS` | arquiteturas compiladas, padrão `86,120` (3090 e 5090); `86` compila na metade do tempo |
@@ -118,9 +119,9 @@ curl localhost:8090/v1/chat/completions -d '{"messages":[{"role":"user","content
 ```
 
 `/v1/chat/completions` (OpenAI) e `/v1/messages` (Anthropic), stream e não-stream, mais `/health` e `/v1/models`.
-Um modelo, batch 1, pedidos em fila; o King Engine é o padrão (`QR_MK=2 QR_S6_X8R=1`; o ambiente manda se já estiver
-definido). Flags: `--model`, `--ctx` (32768), `--kv f16|q4_0`, `--host` (127.0.0.1), `--port` (8090), `--alias`
-(`king`, o nome em `/v1/models`).
+Um modelo, batch 1, pedidos em fila; o decode vai pelo King Engine, como no `king` (`QR_MK=0` troca pelo graph).
+Flags: `--model`, `--ctx` (32768), `--kv f16|q4_0`, `--host` (127.0.0.1), `--port` (8090), `--alias` (`king`, o nome
+em `/v1/models`).
 
 - Raciocínio sai em `reasoning_content` (OpenAI) ou num bloco `thinking` (Anthropic). Esforço por `reasoning_effort`
   (`off`, `low`, `high`, `xhigh`; padrão `high`) ou `chat_template_kwargs.enable_thinking: false`; no Anthropic,
@@ -162,7 +163,7 @@ O plano e o histórico de medições estão em [`PLAN.md`](PLAN.md). O forward p
 - [x] Indexer QSA no King Engine (atenção esparsa acima de 2048 tokens; `QR_QSA=0` desliga)
 - [x] Prefill em lote com MMQ (tensor cores int8): 2133 t/s em pp512, ~55 % do llama.cpp
 - [x] Servidor OpenAI/Anthropic com cache de prompt (`king-server`)
-- [ ] King Engine como padrão
+- [x] King Engine como padrão (o CUDA graph fica como alternativa, `QR_MK=0`)
 
 MTP foi testado e descartado: no verify com T=2 cada token traz 8 experts distintos, o passo custa
 ≥ 7,05 ms e o King Engine sozinho já é mais rápido.

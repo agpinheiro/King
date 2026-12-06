@@ -369,6 +369,9 @@ variante correta mudou a aritmética.
 
 ## 11. S4 no modelo real (f4-int, 2026-12-05)
 
+> Removido em 2026-12-06 (branch `ke-cleanup`): o King Engine (S6) virou o padrão e o S4 saiu do código. O texto
+> abaixo fica como registro.
+
 `QR_MK=1` roteia `decode`/`decode_chain` pelo motor desacoplado (`kernels/s4.cu`, `forward/fast/s4.rs`);
 o graph continua padrão. Correto: PPL 5,3359 ± 0,132 (graph 5,3253), top-1 278/300 (QR_SLOW 272/300
 na mesma conferência), testes passam. Velocidade, mesma sessão: **S4 7037 µs / 142,1 t/s / 44,5%**

@@ -193,9 +193,14 @@ ms. Com o rascunho de 1,4 ms e 1,59–1,83 tokens por passo (F6), o passo custa 
 ~4,9–6,0 ms na estimativa, contra 5,07 do King Engine puro: ganha no máximo ~3% em texto fácil e perde em
 prosa difícil. O King Engine puro (194 t/s) já supera o graph+MTP n=1 (138–163 t/s) nos três prompts do F6. Só volta com
 um jeito de não pagar 8T experts (p. ex. experts comuns entre os tokens do lote, que são poucos).
+**King Engine como padrão (branch `ke-cleanup`, 2026-12-06):** `king` e `king-server` decodificam pelo King Engine com x
+int8 nas linhas (`QR_S6_X8R=0` desliga) sem variável nenhuma; `QR_MK=0` volta ao graph, que também é escolhido sozinho
+numa GPU com menos de 82 SMs (o lançamento cooperativo precisa de um bloco por SM). O King Engine não tem limite de
+contexto próprio além do KV; quem para em `attn::MAX_CELLS` (24.576) é o graph. `--mtp`, `--mtp-acc` e `--vtest` rodam
+sobre o graph.
 S4 no modelo real (2026-12-05, `QR_MK=1`, opt-in): correto (PPL 5,3359), mas **7,04 ms contra 6,55 do
-graph** na mesma sessão; 54% do token é sincronia e cola. Graph segue padrão. Detalhes em
-`docs/banda-possibilidades.md` §9–11.
+graph** na mesma sessão; 54% do token é sincronia e cola. **Removido em 2026-12-06** (`s4.rs`, `s4.cu`; `QR_MK=1` avisa
+e roda o King Engine). Detalhes em `docs/banda-possibilidades.md` §9–11.
 Rodada 4 (`mk4.cu`, 403 níveis, uma barreira de grade por nível, bytes de cada nível divididos
 igualmente entre os 82×16 warps): **só o streaming com barreiras já leva 5,2–5,9 ms** (portão 4,0),
 parada antes do cômputo. Custo exposto por dependência medido ≈ 3,7 µs (barreira ≈ 0,9 µs; o resto é

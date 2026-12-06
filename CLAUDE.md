@@ -1,7 +1,8 @@
 # King
 
 Runner Rust + CUDA para Qwen4-35B-A3B (`qwen4exp`) numa RTX 3090, batch 1. Binário `king`;
-motor **King Engine** = S6 (`QR_MK=2`, `kernels/s6.cu`, `forward/fast/s6.rs`). Variáveis de
+motor **King Engine** = S6 (`kernels/s6.cu`, `forward/fast/s6.rs`), o padrão; `QR_MK=0` usa o CUDA graph
+(`forward/fast.rs`), que também é a volta automática numa GPU com menos de 82 SMs. Variáveis de
 ambiente mantêm o prefixo `QR_`. Plano e metas em
 `PLAN.md`; o forward passo a passo em `docs/qwen4exp-forward.md`.
 

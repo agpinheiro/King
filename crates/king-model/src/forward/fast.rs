@@ -52,8 +52,8 @@ pub(super) struct FastW {
     /// O A do proximo token ja foi lancado (o host nao sabia o id ainda); `last_id` = o id que ele usa.
     pending: Cell<bool>, last_id: Cell<u32>, seen: Cell<Option<Instant>>,
     /// `mk` = 2: o decode vai pelo King Engine (S6, `s6.rs`; padrao), montado no primeiro token sobre estes mesmos pesos;
-    /// 0: pelo graph (`QR_MK=0`, ou GPU com menos de 82 SMs). `ke` = a GPU roda o King Engine.
-    mk: u8, ke: bool, s6: std::cell::OnceCell<s6::S6>,
+    /// 0: pelo graph (`QR_MK=0`, ou GPU com menos de `s6::NSM_MIN` SMs). `ke` = o layout do King Engine nesta GPU.
+    mk: u8, ke: Option<s6::Layout>, s6: std::cell::OnceCell<s6::S6>,
     /// Kernels do prefill em lote (`prefill.rs`), carregados no primeiro uso.
     pf: std::cell::OnceCell<prefill::PfK>,
 }
@@ -61,7 +61,7 @@ impl FastW {
     pub(super) fn pending(&self) -> bool { self.pending.get() }
     pub(super) fn mk_level(&self) -> u8 { self.mk }
     /// Liga o King Engine (se a GPU o roda) ou volta para o graph.
-    pub(super) fn set_mk(&mut self, on: bool) { self.mk = if on && self.ke { 2 } else { 0 }; }
+    pub(super) fn set_mk(&mut self, on: bool) { self.mk = if on && self.ke.is_some() { 2 } else { 0 }; }
     /// Libera o `wait_flag` do graph B: o `ple_embd` na area ja esta escrito.
     fn release(&self) {
         // SAFETY: area pinned com STAGE_BYTES; OFF_FLAG alinhado a 4.
@@ -163,20 +163,20 @@ impl<'g> Model<'g> {
         let cnt = DevBuf::new(4).map_err(e)?;
         self.s.memset(&cnt, 0).map_err(e)?;
         // King Engine por padrao. Ele nao tem limite de contexto proprio (acima de 2048 vira flash-decoding, ate o KV);
-        // o que o impede e a GPU: o lancamento cooperativo precisa de 82 blocos residentes, um por SM.
+        // o que o impede e a GPU: o lancamento cooperativo precisa de um bloco residente por SM, e o layout de NSM_MIN SMs.
         let mk = match std::env::var("QR_MK").as_deref() {
             Ok("0") => 0,
             Ok("1") => { eprintln!("QR_MK=1: o motor S4 foi removido; usando o King Engine"); 2 }
             Ok("2") | Err(_) => 2,
             Ok(v) => return Err(format!("QR_MK={v}: use 0 (CUDA graph) ou 2 (King Engine, o padrao)")),
         };
-        let nsm = self.dev.attr(16).map_err(e)?; // CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT
-        let ke = nsm >= s6::NSM as i32;
-        if mk == 2 && !ke {
-            eprintln!("King Engine indisponivel: a GPU tem {nsm} SMs e o lancamento cooperativo precisa de {}; decode pelo CUDA graph{}", s6::NSM,
+        let ke = s6::pick_layout(&self.dev)?;
+        if mk == 2 && let Err(why) = &ke {
+            eprintln!("King Engine indisponivel ({why}); decode pelo CUDA graph{}",
                       if self.max_ctx > crate::attn::MAX_CELLS { format!(" (que so cobre {} posicoes)", crate::attn::MAX_CELLS) } else { String::new() });
         }
-        let mk = if ke { mk } else { 0 };
+        let ke = ke.ok();
+        let mk = if ke.is_some() { mk } else { 0 };
         Ok(FastW {
             fast: Fast::new().map_err(e)?, layers, head_hc, head_out, stage: PinnedBuf::new(STAGE_BYTES).map_err(e)?,
             use_graph: !std::env::var("QR_NO_GRAPH").is_ok_and(|v| v == "1"),

@@ -32,12 +32,12 @@ const CATS: [&str; NCAT] = ["hc (mix/norm/post)", "densos (gemv_t)", "GDN recorr
 pub(super) struct PfK { _m: Module, proj: Function, qk: Function, pool: Function, ring: Function, score: Function, select: Function, attn: Function, fa: Function,
     group: Function, gather: Function, scatter: Function, sgemm: Function, sgemm_bf: Function, mq: Option<Mmq> }
 impl PfK {
-    fn new() -> Res<Self> {
+    fn new(nsm: usize) -> Res<Self> {
         let m = Module::load(king_cuda::cubin::PREFILL).map_err(e)?;
         let f = |n: &str| m.function(n).map_err(e);
         let attn = f("pf_attn")?;
         attn.set_max_dynamic_smem(ATTN_SMEM as u32).map_err(e)?;
-        let mq = if mmq_on() { Some(Mmq::new().map_err(e)?) } else { None };
+        let mq = if mmq_on() { Some(Mmq::new(nsm).map_err(e)?) } else { None };
         Ok(Self { mq, fa: f("pf_fa")?, sgemm: f("pf_sgemm_nt")?, sgemm_bf: f("pf_sgemm_bf16")?, group: f("pf_moe_group")?, gather: f("pf_moe_gather")?, scatter: f("pf_moe_scatter")?, proj: f("pf_ix_proj")?, qk: f("pf_ix_qk")?, pool: f("pf_ix_pool")?, ring: f("pf_ix_ring")?, score: f("pf_ix_score")?, select: f("pf_ix_select")?, attn, _m: m })
     }
 }
@@ -131,7 +131,7 @@ impl<'g> Model<'g> {
         let kv0 = self.kv.iter().flatten().next().ok_or("sem KV")?;
         let max_ctx = kv0.max_ctx;
         if self.tokens.len() + toks.len() > max_ctx { return Err(format!("prefill: {} + {} tokens passa do KV ({max_ctx})", self.tokens.len(), toks.len())); }
-        if fw.pf.get().is_none() { let k = PfK::new()?; let _ = fw.pf.set(k); }
+        if fw.pf.get().is_none() { let k = PfK::new(self.dev.attr(king_cuda::ATTR_SM_COUNT).map_err(e)? as usize)?; let _ = fw.pf.set(k); }
         // QSA: o mesmo S6 que o decode vai usar (montado agora, se ainda nao foi), para o indexer ficar em dia
         let qsa = if fw.mk == 2 {
             if fw.s6.get().is_none() { let k = self.s6_build(fw)?; let _ = fw.s6.set(k); }

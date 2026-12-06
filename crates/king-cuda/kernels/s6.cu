@@ -1,9 +1,21 @@
 // S6 no modelo real (QR_MK=2): o motor "intermediario local" de tools/probe/s6_local.cu rodando o token do qwen4exp, um
-// lancamento cooperativo de 82 blocos x 512 threads por token. Cada SM e dono de uma fatia do modelo de ponta a ponta:
+// lancamento cooperativo de C.nsm blocos x 512 threads por token (82 na 3090; layout abaixo). Cada SM e dono de uma fatia do modelo de ponta a ponta:
 // GEMV por LINHAS que produz o intermediario, a conta pequena e o GEMV por COLUNAS que o consome ficam no mesmo SM.
 // Entre SMs so passam reducoes por red.global.add em acumuladores de ponto fixo e vetores pequenos difundidos.
 //
-// Donos (64 SMs "trabalhadores", eb = sm; os SMs 64..79 tem o shared expert; router e cabeca nos 82):
+// Layout por numero de SMs (C.nsm, um bloco por SM; s6.rs: `Layout`, testado para todo nsm de NSM_MIN a 512):
+//  - NWK = 64 donos, FIXO: a fatia de cada dono vem do modelo, nao da GPU (residuo 2048 = 64 x 32; 16 cabecas q/k do
+//    GDN x 4; 16 cabecas q da atencao x 4 = 2 cabecas kv x 32 SMs do flash-decoding; 8 experts x 8 SMs x 64 dims ffn;
+//    640 linhas do indexer = 64 x 10). Os donos fazem o caminho critico inteiro (HC, misturador, experts) e leem a maior
+//    parte dos bytes; mudar o numero deles e reparticionar tudo isso (fatias menores: um 2o nivel, nao um parametro).
+//  - nsm - 64 auxiliares: o shared expert (512 dims = 16 blocos Q8_0 de 32) em NSH = min(16, nsm - 64) SMs, bloco b
+//    no aux b % NSH (com 16 ou mais aux, um bloco cada: igual a 3090), em paralelo com os experts dos donos; com menos
+//    de 16, os aux pegam ate ceil(16 / NSH) blocos e o shared vira o caminho critico do MoE (mais lento, mesma conta).
+//  - router (257 linhas F32) e cabeca (output.weight) nos nsm SMs: as duas partes que escalam com a banda da placa.
+//  - NSM_MIN = 65: pelo menos um aux para o shared expert, e o router adiantado na smem cabe na regiao do hc_down
+//    (ceil(257 / nsm) <= 4 linhas de 8 KiB <= HCD). Abaixo disso o s6.rs volta ao CUDA graph.
+//  Toda reducao entre SMs e por (bloco, linha) em ponto fixo: a saida nao depende de nsm.
+// Donos (eb = sm < 64):
 //  - HC: 32 elementos do residuo x 4 streams. hc_down por colunas (copia por colunas feita na carga, s6.rs), hc_up por
 //    linhas (as 128 linhas e*4+s do SM sao 4 tiles contiguos do buffer permutado do caminho com graph).
 //  - GDN: g = eb/4 (cabeca q/k), c = eb%4: linhas q/k [32c, 32c+32) da cabeca g, linhas v/z e estado S das 64 colunas
@@ -25,8 +37,9 @@
 typedef unsigned long long u64;
 typedef long long s64;
 
-#define NSM 82
-#define NWK 64
+#define NWK 64         // donos (fixo, veja o layout acima); o numero de SMs e C.nsm
+#define NSM_MIN 65     // s6.rs: NSM_MIN
+#define NSH 16         // blocos de 32 dims do shared expert (512 / 32)
 #define NLAY 40
 #define NWP 16
 #define NT 512
@@ -60,6 +73,7 @@ struct Cfg {
     const LP* lp; u32* acc; u32* ctr0; int* err; float* R; float* logits; float* scr; float* dbg; u32* tl;
     const float* emb; const u8* pk; const u8* pv; const float* pnk; const float* pnq; const float* pnc; const float* pcw; float* phist;
     u32 pos, max_ctx, epoch, nht; int flags, ple_il; float eps, peps;
+    int nsm;   // blocos da grade = SMs usados (s6.rs: Layout)
 };
 
 __device__ __forceinline__ u64 gt() { u64 g; asm volatile("mov.u64 %0, %globaltimer;" : "=l"(g)); return g; }
@@ -527,8 +541,10 @@ __device__ __forceinline__ void s6_body(const Cfg& C) {
     float *Rl = ms, *gate = ms + 128, *la = ms + 256, *qn = ms + 384, *orw = ms + 640, *xo = ms + 704, *hds = ms + 848, *sc = ms + 856, *wts = ms + 896, *bm = ms + 904;
     int* hq8 = (int*)(ms + 832); int* ids = (int*)(ms + 888);
     enum { RS = 0, WC = 4, RQ = 8, BE = 10, SQ = 12 };
-    const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31, sm = blockIdx.x, eb = sm;
-    const bool wk = sm < NWK, sh = sm >= NWK && sm < NWK + 16, tl = C.tl != nullptr, x8r = C.flags & F_X8R, x8c = C.flags & F_X8C;
+    const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31, sm = blockIdx.x, eb = sm, nsm = C.nsm;
+    if ((int)gridDim.x != nsm || nsm < NSM_MIN) { if (sm == 0 && tid == 0) atomicCAS(C.err, 0, -1); return; }   // uniforme: todos saem
+    const int nsh = nsm - NWK < NSH ? nsm - NWK : NSH;   // aux com o shared expert: blocos sm - NWK, + nsh, ...
+    const bool wk = sm < NWK, sh = sm >= NWK && sm < NWK + nsh, tl = C.tl != nullptr, x8r = C.flags & F_X8R, x8c = C.flags & F_X8C;
     const u32 pos = C.pos; const int n = (int)pos + 1;
     int L = 0;
     auto poll = [&](const u32* c, u32 target) {
@@ -549,18 +565,19 @@ __device__ __forceinline__ void s6_body(const Cfg& C) {
     auto pref = [&](const u8* src, int nb) { for (int o = tid * 16; o < nb; o += NT * 16) cp16(hcb + o, src + o); };
 #define ROWS8(G, w_, nt_, out_, wd_) do { if (x8r) rows<8, true, G>(w_, nt_, 32, xq8, out_, wd_, lane); else rows<8, false, G>(w_, nt_, 32, x64, out_, wd_, lane); } while (0)
 // x de um GEMV por colunas Q8_0 (um elemento por thread, warp = bloco de 32): f32 em xo e, com F_X8C, int8 em hq8 / hds
-#define QX(v) do { const float v_ = (v); xo[tid] = v_; if (x8c) { const float am_ = __uint_as_float(__reduce_max_sync(0xffffffffu, __float_as_uint(fabsf(v_)))), d_ = am_ / 127.f; ((signed char*)hq8)[tid] = (signed char)(int)roundf(d_ ? v_ / d_ : 0.f); if (lane == 0) hds[wid] = d_; } } while (0)
+#define QXT(v, xo_, hq8_, hds_) do { const float v_ = (v); (xo_)[tid] = v_; if (x8c) { const float am_ = __uint_as_float(__reduce_max_sync(0xffffffffu, __float_as_uint(fabsf(v_)))), d_ = am_ / 127.f; ((signed char*)(hq8_))[tid] = (signed char)(int)roundf(d_ ? v_ / d_ : 0.f); if (lane == 0) (hds_)[wid] = d_; } } while (0)
+#define QX(v) QXT(v, xo, hq8, hds)
 #define C8P(b_, t_) (x8c ? c8dot8((b_) + (size_t)(2 * (t_)) * TC8, lane, hq8, hds[0]) + c8dot8((b_) + (size_t)(2 * (t_) + 1) * TC8, lane, hq8 + 8, hds[1]) : c8dot<true>((b_) + (size_t)(2 * (t_)) * TC8, lane, xo) + c8dot<true>((b_) + (size_t)(2 * (t_) + 1) * TC8, lane, xo + 32))
 #define ST(i) do { if (tl && tid == 0) tls[L * NST + (i)] = (u32)gt(); } while (0)
 #define PTR(T, f) ((T)__ldcg(&lp->f))
     // zera os acumuladores e contadores (por camada, usados uma vez por token), carrega o residuo e alinha a grade
-    for (int i = sm * NT + tid; i < (NLAY + 1) * LZ; i += NSM * NT) C.acc[(size_t)(i / LZ) * LW + i % LZ] = 0;
+    for (int i = sm * NT + tid; i < (NLAY + 1) * LZ; i += nsm * NT) C.acc[(size_t)(i / LZ) * LW + i % LZ] = 0;
     if (tl) for (int i = tid; i < (NLAY + 1) * NST; i += NT) tls[i] = 0;
     if (wk && tid < 128) Rl[tid] = __ldcg(C.R + (tid >> 5) * 2048 + eb * 32 + lane);
     if (tid < 32) sc[tid] = 1.f;
     if (wk) stage(0, 0, 0);
     __syncthreads();
-    if (tid == 0) { red_rel(C.ctr0); poll(C.ctr0, C.epoch * NSM); }
+    if (tid == 0) { red_rel(C.ctr0); poll(C.ctr0, C.epoch * nsm); }
     __syncthreads();
 
     for (L = 0; L <= NLAY; L++) {
@@ -572,7 +589,7 @@ __device__ __forceinline__ void s6_body(const Cfg& C) {
             float g4[4] = {1.f, 1.f, 1.f, 1.f};   // ganhos da norm do HC do meu bloco (carga emitida antes da espera)
             const float* hg = PTR(const float*, hg[mix]);
             if (wk && tid < 32) for (int s = 0; s < 4; s++) g4[s] = __ldcs(hg + s * 2048 + eb * 32 + tid);
-            if (L || mix) wait(mix ? A_ + OC + 16 * E4 : A_ - LW + OC + 16 * E6, mix ? NWK : NSM);
+            if (L || mix) wait(mix ? A_ + OC + 16 * E4 : A_ - LW + OC + 16 * E6, mix ? NWK : nsm);
             ST(mix * 12 + 0);
             u64* P = (u64*)(A_ + OP) + mix * 1044;
             if (wk) {
@@ -629,7 +646,7 @@ __device__ __forceinline__ void s6_body(const Cfg& C) {
             arrive(A_ + OC + 16 * (E1 + 2 * mix), wk); ST(mix * 12 + 1);
             // adianta em smem (na regiao que o hc_down liberou) a 1a parte da etapa seguinte
             const int g = eb >> 2, c = eb & 3;
-            const int r0 = sm * 257 / NSM, nr = (sm + 1) * 257 / NSM - r0;
+            const int r0 = sm * 257 / nsm, nr = (sm + 1) * 257 / nsm - r0;   // <= 4 linhas (nsm >= NSM_MIN): cabe em HCD
             const u8* mw = PTR(const u8*, mw);
             const u8* qw = mw + (size_t)(attn ? g * 512 + c * 64 : g * 32 + c * 8) * (attn ? T8 : T13);   // minhas linhas de q
             const u8* rt = PTR(const u8*, rt) + (size_t)r0 * 8192;
@@ -671,8 +688,8 @@ __device__ __forceinline__ void s6_body(const Cfg& C) {
             }
             cp_wait_all(); __syncthreads(); ST(mix * 12 + 5);   // os cp.async de todos (pref / stage) terminam antes desta barreira
 
-            if (head) {   // ---------------- cabeca: linhas do output.weight nos 82 SMs; os logits vao para a memoria global
-                const int t0 = (int)((long long)sm * C.nht / NSM), nt_ = (int)((long long)(sm + 1) * C.nht / NSM) - t0;
+            if (head) {   // ---------------- cabeca: linhas do output.weight nos nsm SMs; os logits vao para a memoria global
+                const int t0 = (int)((long long)sm * C.nht / nsm), nt_ = (int)((long long)(sm + 1) * C.nht / nsm) - t0;
                 rows<14, false, true>(mw + (size_t)t0 * T14, nt_, 8, x64, C.logits + (size_t)t0 * 4, wid, lane);
                 ST(6);
             } else if (mix == 0) {
@@ -904,17 +921,23 @@ __device__ __forceinline__ void s6_body(const Cfg& C) {
                 }
               }
               arrive(A_ + OC + 16 * E4, wk); ST(11);
-            } else {   // ---------------- MoE: router (82 SMs) -> shared expert (16 SMs) -> top-k -> 64 colunas de um expert
+            } else {   // ---------------- MoE: router (nsm SMs) -> shared expert (nsh SMs) -> top-k -> 64 colunas de um expert
                 float* LG = (float*)(A_ + OLG); u64* Z = (u64*)(A_ + OZ);
                 cp_wait_all(); rows<0, false, false>(hcb, nr * 16, 512, xp, la, wid, lane);
                 __syncthreads();
                 if (tid < nr) LG[r0 + tid] = la[tid];
                 arrive(A_ + OC + 16 * E5, true); ST(18);
+                // shared expert: blocos b = j, j + nsh, ... de 32 dims; o x de cada um (f32 e int8) no fim da hcb, que nos aux
+                // so recebe o router adiantado (<= 4 x 8 KiB, no inicio)
                 const int j = sm - NWK;
-                if (sh) { const u8* sg = PTR(const u8*, sgu); ROWS8(true, sg + (size_t)(j * 32) * T8, 32, la, wid); ROWS8(true, sg + (size_t)(512 + j * 32) * T8, 32, la + 32, wid);   // gate e up das minhas 32 dims
-                    __syncthreads(); if (tid < 32) QX(silu(la[tid]) * la[32 + tid]); }
+                float* sxo = (float*)(hcb + HCB - 4096); int* sq8 = (int*)(hcb + HCB - 4096 + NSH * 128); float* sds = (float*)(hcb + HCB - 4096 + NSH * 160);
+                if (sh) for (int b = j, k = 0; b < NSH; b += nsh, k++) {
+                    const u8* sg = PTR(const u8*, sgu);
+                    if (k) __syncthreads();   // la do bloco anterior ja consumido
+                    ROWS8(true, sg + (size_t)(b * 32) * T8, 32, la, wid); ROWS8(true, sg + (size_t)(512 + b * 32) * T8, 32, la + 32, wid);   // gate e up das 32 dims
+                    __syncthreads(); if (tid < 32) QXT(silu(la[tid]) * la[32 + tid], sxo + 32 * k, sq8 + 8 * k, sds + k); }
                 ST(19);
-                wait(A_ + OC + 16 * E5, NSM);
+                wait(A_ + OC + 16 * E5, nsm);
                 if (wk) {
                     if (wid == 0) { topk8r(LG, ids, wts, lane); if (lane < 8) { const float e = __expf(wts[lane] - wts[0]); float z = e; for (int o = 4; o; o >>= 1) z += __shfl_xor_sync(0xffu, z, o); wts[lane] = e / z; } }
                     __syncthreads();
@@ -935,8 +958,11 @@ __device__ __forceinline__ void s6_body(const Cfg& C) {
                     const u8* dw = PTR(const u8*, edn) + (size_t)ex * (128 * T12);
                     for (int t = wid; t < 64; t += NWP) { const int tile = 2 * t + (lane >> 4), row = lane & 15; red_s64(Z + tile * 16 + row, fx(c4dot_r(dw + (size_t)tile * T12, row * 2 + (p >> 2), p & 3, hq8, hds))); }
                 } else if (sh) {
-                    const float sg = sig(__ldcg(LG + 256)); const u8* sd = PTR(const u8*, sdn) + (size_t)j * (64 * TC8);
-                    for (int t = wid; t < 64; t += NWP) red_s64(Z + t * 32 + lane, fx(sg * (x8c ? c8dot8(sd + (size_t)t * TC8, lane, hq8, hds[0]) : c8dot<true>(sd + (size_t)t * TC8, lane, xo))));
+                    const float sg = sig(__ldcg(LG + 256));
+                    for (int b = j, k = 0; b < NSH; b += nsh, k++) {   // um red por (bloco, linha): a soma nao depende de nsh
+                        const u8* sd = PTR(const u8*, sdn) + (size_t)b * (64 * TC8);
+                        for (int t = wid; t < 64; t += NWP) red_s64(Z + t * 32 + lane, fx(sg * (x8c ? c8dot8(sd + (size_t)t * TC8, lane, sq8 + 8 * k, sds[k]) : c8dot<true>(sd + (size_t)t * TC8, lane, sxo + 32 * k))));
+                    }
                 }
                 arrive(A_ + OC + 16 * E6, true); ST(22);
                 if (wk) stage(L + 1, 0, 2);   // o hc_down da proxima camada entra na espera do z

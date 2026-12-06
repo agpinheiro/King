@@ -67,7 +67,7 @@ encher. Um grafo de kernels, por mais fundido que seja, para em torno de 85 %.
 
 O King Engine (`kernels/s6.cu`, `forward/fast/s6.rs`) roda **um lançamento por token**:
 
-- **64 SMs donos + 18 auxiliares.** Quem produz uma linha da saída é quem consome a coluna
+- **64 SMs donos + os auxiliares** (18 na 3090; todos os SMs que sobrarem em outra placa). Quem produz uma linha da saída é quem consome a coluna
   correspondente no passo seguinte, no mesmo SM, então o intermediário não sai do chip.
 - **Reduções no L2:** `red.global.add` mais um contador, em vez de barreira de grade.
 - **Lookahead com `cp.async`** para a shared memory e top-k compacto dos experts.
@@ -82,8 +82,8 @@ O gargalo hoje é a latência de cálculo por warp, não a banda.
 ## Uso
 
 Requisitos: RTX 3090 (`sm_86`; a RTX 5090, `sm_120`, compila e carrega, mas não foi medida), CUDA 13.2, Rust stable e
-Windows 11 com MSVC ou Linux com gcc. O `build.rs` chama o `nvcc` e gera os cubins. O King Engine é o padrão e precisa de
-82 SMs (um bloco cooperativo por SM); numa placa com menos o `king` avisa e roda o CUDA graph.
+Windows 11 com MSVC ou Linux com gcc. O `build.rs` chama o `nvcc` e gera os cubins. O King Engine é o padrão e usa um bloco
+cooperativo por SM do dispositivo, com no mínimo 65 SMs; numa placa com menos o `king` avisa e roda o CUDA graph.
 
 - **Windows:** CUDA 13.2 no caminho padrão e as build tools do MSVC (o `build.rs` acha o `cl.exe` pelo `vswhere`).
 - **Linux** (testado no WSL2, Ubuntu 22.04): driver da NVIDIA, `gcc`, CUDA 13.2 em `/usr/local/cuda` (ou `QR_NVCC`
@@ -111,6 +111,7 @@ $K --ppl texto.txt --ctx 4096
 | variável | efeito |
 |---|---|
 | `QR_MK=0` | roda o CUDA graph no lugar do King Engine, que é o padrão |
+| `QR_S6_NSM=n` | o King Engine usa só n SMs (65 ≤ n ≤ os do dispositivo): testa o layout de placas menores |
 | `QR_S6_X8R=0` | desliga o vetor de entrada em int8 nas linhas Q8_0 (`dp4a`), ligado por padrão |
 | `QR_KV=q4_0` | KV cache em q4_0 com rotação de Hadamard (o mesmo que `--kv q4_0`) |
 | `QR_PREFILL=0` / `QR_MMQ=0` | prefill token a token / prefill em lote sem MMQ |
@@ -183,14 +184,15 @@ Hoje o King compila para a 5090 (`sm_120` no fatbin, `QR_CUDA_ARCHS`) e deve car
    (comparar com a 3090), `king --bench 300 --ctx 4096` e `tools/bwtest` para achar o teto real de
    leitura da placa (na 3090 são 884 dos 936 GB/s nominais). Isso confirma que os kernels `sm_120`
    estão corretos e dá a linha de base.
-2. **King Engine para 170 SMs.** O layout é fixo em tempo de compilação para a 3090: `NSM 82`
-   (64 SMs donos, `NWK`, e 18 auxiliares) em `kernels/s6.cu` e `forward/fast/s6.rs`, e as linhas de
-   cada matriz são repartidas entre esses 82 blocos. Na 5090 o lançamento cooperativo usa só 82 dos
-   170 SMs e metade da placa fica parada. É preciso tornar `NSM`/`NWK` parâmetros por arquitetura (ou
-   de tempo de execução), conferir as divisões de linhas, a atenção em flash-decoding (32 SMs por
-   cabeça kv) e o anel de lookahead, e medir de novo a proporção donos × auxiliares.
-3. **Split-K do MMQ.** `crates/king-model/src/mmq.rs` também assume `NSM = 82` para escolher o
-   split-K do prefill. Basta ler o número de SMs do dispositivo.
+2. **King Engine para 170 SMs (feito, falta medir).** O número de SMs é parâmetro de execução
+   (`Cfg.nsm` = SMs do dispositivo; `QR_S6_NSM=n` usa menos). Os 64 donos são fixos: a fatia de
+   cada um vem do modelo (resíduo 2048 = 64 × 32, 16 cabeças × 4, 8 experts × 8 SMs), então o
+   flash-decoding continua com 32 SMs por cabeça kv. Os outros `nsm − 64` são auxiliares: o
+   shared expert em até 16 deles e o router e a cabeça divididos por todos. Na 5090 são 106
+   auxiliares, que só aceleram router e cabeça; usar a placa inteira no caminho crítico pede
+   fatias de dono menores (128 donos), um segundo passo depois da primeira medida. Saída
+   idêntica para qualquer `nsm` (as reduções são em ponto fixo por linha); na 3090, de 65 a 82.
+3. **Split-K do MMQ (feito).** `mmq.rs` usa o número de SMs do dispositivo.
 4. ~~**Linux.**~~ Feito: o King compila e roda no Linux (`libcuda.so`, `nvcc` com o `gcc`,
    `madvise` no prefetch da PLE), testado no WSL2 com saída greedy e PPL idênticas às do Windows
    (veja [Uso](#uso)). No WSL2 o decode fica ~7 % e o prefill ~3 % mais lentos, custo do WSL.
@@ -208,7 +210,7 @@ t/s. Só os passos 1 e 2 dizem o número de verdade.
 - [x] King Engine, contexto > 2048
 - [x] KV cache q4_0 com rotação de Hadamard (`--kv q4_0`): contexto de ~63k (f16) para ~216k no
   King Engine, PPL +0,16 % (ctx 1k) / +0,59 % (ctx 4k), 1–2 % mais lento
-- [x] Kernels também para RTX 5090 (sm_120); o King Engine lá ainda usa o layout de 82 SMs (veja [RTX 5090](#rtx-5090))
+- [x] Kernels também para RTX 5090 (sm_120); o King Engine usa todos os SMs da placa, não medido lá (veja [RTX 5090](#rtx-5090))
 - [x] Indexer QSA no King Engine (atenção esparsa acima de 2048 tokens; `QR_QSA=0` desliga)
 - [x] Prefill em lote com MMQ e flash-attention em tensor core: empata com o llama.cpp em 4k e passa em 32k
 - [x] Servidor OpenAI/Anthropic com cache de prompt (`king-server`)

@@ -10,8 +10,6 @@ use std::collections::HashMap;
 /// Bytes de um `block_q8_1_mmq` (128 valores int8 + 4 escalas).
 pub const YB: usize = 144;
 const MMQ_I: usize = 128;
-/// SMs da 3090 (ocupacao 1 bloco por SM nas instancias grandes); so entra na escolha do split-K.
-const NSM: usize = 82;
 
 fn kname(ty: GgmlType) -> Option<&'static str> {
     Some(match ty {
@@ -46,16 +44,18 @@ pub fn pick_j(ty: GgmlType, ncols: usize) -> usize {
     *w.iter().find(|&&j| j >= ncols).unwrap_or(w.last().unwrap())
 }
 
-/// Fatias de K: minimiza ondas por unidade de trabalho com 1 bloco por SM (`tiles` blocos sem split, `nit` iteracoes de 256).
-pub fn pick_split(tiles: usize, nit: usize, cap: usize) -> usize {
-    let cost = |s: usize| (tiles * s).div_ceil(NSM) as f64 / s as f64 + if s > 1 { 0.05 } else { 0.0 };
+/// Fatias de K: minimiza ondas por unidade de trabalho com 1 bloco por SM (`tiles` blocos sem split, `nit` iteracoes de 256,
+/// `nsm` SMs do dispositivo: a ocupacao das instancias grandes e 1 bloco por SM).
+pub fn pick_split(tiles: usize, nit: usize, cap: usize, nsm: usize) -> usize {
+    let cost = |s: usize| (tiles * s).div_ceil(nsm.max(1)) as f64 / s as f64 + if s > 1 { 0.05 } else { 0.0 };
     (1..=nit.min(16).min(cap.max(1))).min_by(|&a, &b| cost(a).partial_cmp(&cost(b)).unwrap()).unwrap_or(1)
 }
 
-pub struct Mmq { _m: Module, f: HashMap<String, Function>, quant: [Function; 2], reduce: Function, group: Function }
+pub struct Mmq { _m: Module, f: HashMap<String, Function>, quant: [Function; 2], reduce: Function, group: Function, nsm: usize }
 
 impl Mmq {
-    pub fn new() -> king_cuda::Result<Self> {
+    /// `nsm`: SMs do dispositivo (`Device::attr(ATTR_SM_COUNT)`), para o split-K.
+    pub fn new(nsm: usize) -> king_cuda::Result<Self> {
         let m = Module::load(cubin::MMQ)?;
         let mut f = HashMap::new();
         for ty in [GgmlType::Q8_0, GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K, GgmlType::IQ4XS] {
@@ -70,7 +70,7 @@ impl Mmq {
                 }
             }
         }
-        Ok(Self { quant: [m.function("mmq_quant_d4")?, m.function("mmq_quant_ds4")?], reduce: m.function("mmq_reduce")?, group: m.function("mmq_moe_group")?, f, _m: m })
+        Ok(Self { quant: [m.function("mmq_quant_d4")?, m.function("mmq_quant_ds4")?], reduce: m.function("mmq_reduce")?, group: m.function("mmq_moe_group")?, f, _m: m, nsm })
     }
 
     /// Quantiza `ncols` colunas de `k` valores para `y` (layout do `ty` que vai consumir). Coluna c le `x + src*ldx`, com
@@ -124,7 +124,7 @@ impl Mmq {
         let tiles = ncols.div_ceil(j) * rows.div_ceil(MMQ_I);
         let split = match std::env::var("QR_MMQ_SPLIT").ok().and_then(|v| v.parse::<usize>().ok()) {
             Some(v) => v.clamp(1, cols / 256),
-            None => pick_split(tiles, cols / 256, tmp.1 / (ncols * rows).max(1)),
+            None => pick_split(tiles, cols / 256, tmp.1 / (ncols * rows).max(1), self.nsm),
         };
         let split = if split > 1 && split * ncols * rows > tmp.1 { 1 } else { split };
         self.launch(s, ty, j, w, 0, rows, cols, y, ncols, ncols, dst, ldd, None, 0, tmp.0, split, perm4)
@@ -186,9 +186,9 @@ mod tests {
 
     #[test]
     fn mmq_matches_reference_on_random_blocks() {
-        let _d = Device::new().unwrap();
+        let d = Device::new().unwrap();
         let s = Stream::new().unwrap();
-        let mq = Mmq::new().unwrap();
+        let mq = Mmq::new(d.attr(king_cuda::ATTR_SM_COUNT).unwrap() as usize).unwrap();
         let mut r = Rng(12345);
         // linhas fora de multiplo de 128 e colunas fora de multiplo de J exercitam os limites
         for ty in [GgmlType::Q8_0, GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K, GgmlType::IQ4XS] {
@@ -218,9 +218,9 @@ mod tests {
     /// hc_up fundido (perm4), swiglu na quantizacao e MoE agrupado (gid/gcol/cmap) contra a referencia.
     #[test]
     fn mmq_perm_swiglu_and_groups() {
-        let _d = Device::new().unwrap();
+        let d = Device::new().unwrap();
         let s = Stream::new().unwrap();
-        let mq = Mmq::new().unwrap();
+        let mq = Mmq::new(d.attr(king_cuda::ATTR_SM_COUNT).unwrap() as usize).unwrap();
         let mut r = Rng(777);
         // perm4: 16 linhas permutadas como o fhc_up (linha e*4+s = original s*4+e)
         {

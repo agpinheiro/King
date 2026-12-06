@@ -1,5 +1,5 @@
 //! King Engine (padrao; `QR_MK=0` volta ao graph): o token do modelo real pelo motor S6 (`kernels/s6.cu`: intermediario local, um lancamento
-//! cooperativo de 82 blocos por token; linhas -> conta pequena -> colunas no mesmo SM, reducoes por `red` em ponto fixo).
+//! cooperativo de `nsm` blocos por token, um por SM (`Layout`); linhas -> conta pequena -> colunas no mesmo SM, reducoes por `red` em ponto fixo).
 //! Pesos por LINHAS: os mesmos buffers repacked do caminho com graph (`FastW`), lidos por ponteiro, inclusive o down dos
 //! experts (Q4_K), que o kernel le por colunas NO LUGAR. Pesos por COLUNAS: so os tensores Q8_0 (hc_down, ssm_out,
 //! attn_output, down do shared expert) ganham uma copia empacotada por colunas, feita aqui a partir do GGUF (~560 MiB).
@@ -9,18 +9,26 @@
 //! indexer so existe aqui (o graph segue denso); `QR_QSA=0` desliga (densa em qualquer contexto).
 //! Env: QR_S6_X8R=0 desliga o x em int8 nas linhas Q8_0 (ligado por padrao), QR_S6_X8C=1 (x em int8 nas colunas Q8_0), QR_S6_PERT=1 (atrasos aleatorios antes de cada
 //! arrive: teste de determinismo), QR_S6_PROF=1 (tempo por fase, impresso no fim;
-//! QR_S6_PROF_FROM=N: so as posicoes >= N).
+//! QR_S6_PROF_FROM=N: so as posicoes >= N), QR_S6_NSM=n (usa so n SMs, NSM_MIN <= n <= os do dispositivo: teste do layout
+//! de placas menores; abaixo de NSM_MIN o decode vai pelo graph).
 use super::*;
 use king_cuda::Module;
 
-pub(super) const NSM: usize = 82;
+/// Donos (s6.cu: NWK). Fixo: a fatia de cada dono vem do modelo (residuo 2048 = 64 x 32, 16 cabecas x 4, 8 experts x 8).
 const NWK: usize = 64;
+/// Menor numero de SMs do layout (s6.cu: NSM_MIN): um aux para o shared expert e o router adiantado (ceil(257 / nsm)
+/// linhas de 8 KiB) dentro da regiao do hc_down na smem.
+pub(super) const NSM_MIN: usize = 65;
+/// Blocos de 32 dims do shared expert (s6.cu: NSH).
+const NSH: usize = 16;
+const N_RT: usize = 257;
 const NLAY: usize = N_LAYER;
 const TC8: usize = 1088;
 const HCD: usize = 33 * TC8;
 const LW: usize = 21728;
 const NST: usize = 24;
 const SMEM: usize = 95232;
+const NT: usize = 512;
 /// Posicoes do softmax em registradores (s6.cu: MAXP); acima disso o kernel usa `attn_gqa_part` / `attn_gqa_comb`.
 pub(in crate::forward) const S6_MAX_POS: usize = 2048;
 const MIN_FREE: usize = 1536 << 20;
@@ -38,12 +46,82 @@ struct Lp { hd: [u64; 2], hu: [u64; 2], hg: [u64; 2], mw: u64, mb: u64, mo: u64,
 #[repr(C)]
 struct Cfg { lp: u64, acc: u64, ctr0: u64, err: u64, r: u64, logits: u64, scr: u64, dbg: u64, tl: u64,
              emb: u64, pk: u64, pv: u64, pnk: u64, pnq: u64, pnc: u64, pcw: u64, phist: u64,
-             pos: u32, max_ctx: u32, epoch: u32, nht: u32, flags: i32, ple_il: i32, eps: f32, peps: f32 }
+             pos: u32, max_ctx: u32, epoch: u32, nht: u32, flags: i32, ple_il: i32, eps: f32, peps: f32, nsm: i32 }
+
+/// Reparticao do King Engine para `nsm` SMs (s6.cu, comentario do topo). Os donos (`NWK`) sao fixos; o que muda com `nsm`
+/// e o que os auxiliares fazem e as divisoes por todos os SMs (router e cabeca). As funcoes espelham as contas do kernel
+/// e o teste `layout_partitions` confere todas para cada `nsm` de NSM_MIN a 512.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Layout { pub(super) nsm: usize }
+impl Layout {
+    pub(super) fn new(nsm: usize) -> Option<Self> { (nsm >= NSM_MIN).then_some(Self { nsm }) }
+    /// Auxiliares com o shared expert: min(16, nsm - 64).
+    fn nsh(&self) -> usize { (self.nsm - NWK).min(NSH) }
+    /// Linhas do router do SM (s6.cu: r0 / nr).
+    fn router(&self, sm: usize) -> std::ops::Range<usize> { sm * N_RT / self.nsm..(sm + 1) * N_RT / self.nsm }
+    /// Tiles do output.weight do SM (s6.cu: t0 / nt_).
+    fn head(&self, sm: usize, nht: usize) -> std::ops::Range<usize> { sm * nht / self.nsm..(sm + 1) * nht / self.nsm }
+    /// Blocos de 32 dims do shared expert do SM (vazio fora dos aux j < nsh).
+    fn shared(&self, sm: usize) -> impl Iterator<Item = usize> {
+        let (nsh, j) = (self.nsh(), sm.wrapping_sub(NWK));
+        (if sm >= NWK && j < nsh { j..NSH } else { 0..0 }).step_by(nsh.max(1))
+    }
+    /// Confere a reparticao: router, cabeca (`nht` tiles) e shared expert cobertos uma vez cada, em ordem; o router
+    /// adiantado cabe em HCD; nenhum SM sem trabalho; os x do shared cabem nos NSH slots da smem.
+    fn check(&self, nht: usize) -> Result<(), String> {
+        let n = self.nsm;
+        let cover = |what: &str, total: usize, r: &dyn Fn(usize) -> std::ops::Range<usize>| -> Result<(), String> {
+            let mut next = 0;
+            for sm in 0..n { let r = r(sm); if r.start != next || r.end < r.start { return Err(format!("nsm {n}: {what} do SM {sm} {r:?}, esperado a partir de {next}")); } next = r.end; }
+            if next != total { return Err(format!("nsm {n}: {what} cobre {next} de {total}")); }
+            Ok(())
+        };
+        cover("router", N_RT, &|sm| self.router(sm))?;
+        cover("cabeca", nht, &|sm| self.head(sm, nht))?;
+        let mut seen = [0usize; NSH];
+        for sm in 0..n {
+            let b: Vec<usize> = self.shared(sm).collect();
+            for &x in &b { seen[x] += 1; }
+            if self.router(sm).len() * 8192 > HCD { return Err(format!("nsm {n}: router do SM {sm} com {} linhas nao cabe em HCD", self.router(sm).len())); }
+            if b.len() > NSH { return Err(format!("nsm {n}: SM {sm} com {} blocos do shared", b.len())); }
+            if sm >= NWK && b.is_empty() && self.router(sm).is_empty() && self.head(sm, nht).is_empty() { return Err(format!("nsm {n}: SM {sm} sem trabalho")); }
+        }
+        if seen.iter().any(|&c| c != 1) { return Err(format!("nsm {n}: blocos do shared {seen:?}")); }
+        Ok(())
+    }
+}
+
+/// O lancamento cooperativo precisa de `nsm` blocos de NT threads e SMEM bytes residentes ao mesmo tempo, um por SM. A
+/// conta da API de ocupacao com os atributos do dispositivo: `__launch_bounds__(512, 1)` limita a 128 registradores por
+/// thread (64 Ki por bloco); a smem dinamica mais a reservada por bloco tem de caber no SM e no teto opt-in por bloco.
+/// (`cuOccupancyMaxActiveBlocksPerMultiprocessor` precisaria do handle da funcao, que o king-cuda nao expoe.)
+pub(super) fn coresident(coop: i32, thr_sm: i32, regs_sm: i32, smem_sm: i32, smem_optin: i32, smem_rsv: i32) -> Result<(), String> {
+    let need = (SMEM as i32) + smem_rsv;
+    if coop == 0 { return Err("sem lancamento cooperativo".into()); }
+    if thr_sm < NT as i32 { return Err(format!("{thr_sm} threads por SM < {NT}")); }
+    if regs_sm < (NT * 128) as i32 { return Err(format!("{regs_sm} registradores por SM < {}", NT * 128)); }
+    if smem_optin < SMEM as i32 || smem_sm < need { return Err(format!("smem: o bloco precisa de {need} B, o SM tem {smem_sm} (opt-in por bloco {smem_optin})")); }
+    Ok(())
+}
+/// Numero de SMs do King Engine nesta GPU (`QR_S6_NSM` reduz, para testar o layout de placas menores) ou o motivo
+/// para usar o graph. Erro so para um `QR_S6_NSM` invalido.
+pub(super) fn pick_layout(dev: &king_cuda::Device) -> Res<Result<Layout, String>> {
+    let a = |k: i32| dev.attr(k).map_err(e);
+    let nd = a(king_cuda::ATTR_SM_COUNT)? as usize;
+    let nsm = match std::env::var("QR_S6_NSM") {
+        Ok(v) => match v.parse::<usize>() { Ok(n) if n >= 1 && n <= nd => n, _ => return Err(format!("QR_S6_NSM={v}: use 1..={nd} (SMs do dispositivo)")) },
+        Err(_) => nd,
+    };
+    // 95 COOPERATIVE_LAUNCH, 39 MAX_THREADS_PER_MULTIPROCESSOR, 82 MAX_REGISTERS_PER_MULTIPROCESSOR,
+    // 81 MAX_SHARED_MEMORY_PER_MULTIPROCESSOR, 97 MAX_SHARED_MEMORY_PER_BLOCK_OPTIN, 111 RESERVED_SHARED_MEMORY_PER_BLOCK
+    if let Err(why) = coresident(a(95)?, a(39)?, a(82)?, a(81)?, a(97)?, a(111)?) { return Ok(Err(why)); }
+    Ok(Layout::new(nsm).ok_or(format!("{nsm} SMs{}, o layout precisa de {NSM_MIN}", if nsm < nd { " (QR_S6_NSM)" } else { "" })))
+}
 
 pub(super) struct S6 { _m: Module, f: Function, fl: Function, fi: Function, fpool: Function, pub(super) qsa: bool,
                       /// Por camada: (linhas BF16, normas, anel + pooled) do indexer QSA (para o prefill em lote).
                       pub(super) ix: Vec<Option<[u64; 3]>>, lp: DevBuf, acc: DevBuf, ctr0: DevBuf, err: DevBuf, scr: DevBuf, dbg: DevBuf, tl: Option<DevBuf>, _cols: Vec<DevBuf>,
-                      epoch: Cell<u32>, flags: i32, eps: f32, max_ctx: u32, nht: u32,
+                      epoch: Cell<u32>, flags: i32, eps: f32, max_ctx: u32, nht: u32, ly: Layout,
                       /// QR_S6_PROF=1: soma dos trechos (ns, media dos 64 SMs trabalhadores) por (tipo de camada, carimbo) e tokens
                       prof: RefCell<(Vec<f64>, u64)> }
 
@@ -102,6 +180,8 @@ impl<'g> Model<'g> {
     }
 
     pub(super) fn s6_build(&self, fw: &FastW) -> Res<S6> {
+        let ly = fw.ke.ok_or("S6: King Engine indisponivel nesta GPU")?;
+        ly.check(fw.head_out.rows / 4)?;
         let ev = |n: &str| std::env::var(n).is_ok_and(|v| v == "1");
         let free0 = self.free_vram()?;
         let chk = |m: &FMat, ty: GgmlType, bytes: usize, what: &str| if m.ty == ty && m.buf.bytes == bytes { Ok(()) } else { Err(format!("S6: {what} {:?} com {} bytes, esperado {ty:?} com {bytes}", m.ty, m.buf.bytes)) };
@@ -169,7 +249,7 @@ impl<'g> Model<'g> {
         let d_lp = upload(s, &lp).map_err(e)?;
         let (acc, scr, dbg) = (DevBuf::new((NLAY + 1) * LW * 4).map_err(e)?, f32buf(SCR_IX + if qsa { IXR + kv_ctx / 4 + 64 } else { 0 })?, f32buf(NLAY * R_LEN)?);
         let (ctr0, err) = (DevBuf::new(64).map_err(e)?, DevBuf::new(16).map_err(e)?);
-        let tl = if ev("QR_S6_PROF") { Some(DevBuf::new(NSM * (NLAY + 1) * NST * 4).map_err(e)?) } else { None };
+        let tl = if ev("QR_S6_PROF") { Some(DevBuf::new(ly.nsm * (NLAY + 1) * NST * 4).map_err(e)?) } else { None };
         for b in [&acc, &scr, &dbg, &ctr0, &err] { s.memset(b, 0).map_err(e)?; }
         let m = Module::load(king_cuda::cubin::S6).map_err(e)?;
         let kv0 = self.kv.iter().flatten().next().ok_or("S6: sem KV")?;
@@ -182,11 +262,11 @@ impl<'g> Model<'g> {
         let free = self.free_vram()?;
         let x8r = std::env::var("QR_S6_X8R").map_or(true, |v| v != "0");
         let flags = x8r as i32 | (ev("QR_S6_X8C") as i32) << 1 | (ev("QR_S6_PERT") as i32) << 2 | ((q4 && kv0.rot) as i32) << 3 | (qsa as i32) << 4;
-        eprintln!("King Engine (S6): copias por colunas {} MiB; VRAM livre {} MiB; KV {:?}; flags {flags} (1 = linhas Q8_0 em int8, 2 = colunas, 4 = atrasos, 8 = rotacao, 16 = QSA)",
-                  cols.iter().map(|b| b.bytes).sum::<usize>() >> 20, free >> 20, kv0.ty);
+        eprintln!("King Engine (S6): {} SMs ({NWK} donos + {} aux, {} com o shared expert); copias por colunas {} MiB; VRAM livre {} MiB; KV {:?}; flags {flags} (1 = linhas Q8_0 em int8, 2 = colunas, 4 = atrasos, 8 = rotacao, 16 = QSA)",
+                  ly.nsm, ly.nsm - NWK, ly.nsh(), cols.iter().map(|b| b.bytes).sum::<usize>() >> 20, free >> 20, kv0.ty);
         if free < MIN_FREE { return Err(format!("S6: sobram {} MiB de VRAM (tinha {} antes das copias por colunas); o minimo e 1536", free >> 20, free0 >> 20)); }
         Ok(S6 { _m: m, f, fl, fi, fpool, qsa, ix, lp: d_lp, acc, ctr0, err, scr, dbg, tl, _cols: cols, epoch: Cell::new(0), flags, eps,
-                max_ctx: self.kv.iter().flatten().next().map_or(0, |k| k.max_ctx) as u32, nht: (fw.head_out.rows / 4) as u32,
+                max_ctx: self.kv.iter().flatten().next().map_or(0, |k| k.max_ctx) as u32, nht: (fw.head_out.rows / 4) as u32, ly,
                 prof: RefCell::new((vec![0f64; 3 * NST], 0)) })
     }
 
@@ -215,9 +295,10 @@ impl<'g> Model<'g> {
         let mut c = Cfg { lp: k.lp.ptr, acc: k.acc.ptr, ctr0: k.ctr0.ptr, err: k.err.ptr, r: b.r.ptr, logits: b.logits.ptr, scr: k.scr.ptr,
                           dbg: if hook.is_some() { k.dbg.ptr } else { 0 }, tl: k.tl.as_ref().map_or(0, |p| p.ptr),
                           emb: p.emb.ptr, pk: p.key_w.ptr, pv: p.val_w.ptr, pnk: p.nk.ptr, pnq: p.nq.ptr, pnc: p.nc.ptr, pcw: p.conv_w.ptr, phist: p.hist.ptr,
-                          pos: pos as u32, max_ctx: k.max_ctx, epoch: k.epoch.get(), nht: k.nht, flags: k.flags, ple_il: self.ple_il as i32, eps: k.eps, peps: p.eps };
+                          pos: pos as u32, max_ctx: k.max_ctx, epoch: k.epoch.get(), nht: k.nht, flags: k.flags, ple_il: self.ple_il as i32, eps: k.eps, peps: p.eps,
+                          nsm: k.ly.nsm as i32 };
         // SAFETY: s6_run(Cfg) recebe a struct por valor; `Cfg` e repr(C) e espelha a de s6.cu.
-        unsafe { s.launch_cooperative(if pos >= S6_MAX_POS { k.fl } else { k.f }, Launch { grid: (NSM as u32, 1, 1), block: (512, 1, 1), smem: SMEM as u32 }, &mut [arg!(c)]).map_err(e)?; }
+        unsafe { s.launch_cooperative(if pos >= S6_MAX_POS { k.fl } else { k.f }, Launch { grid: (k.ly.nsm as u32, 1, 1), block: (NT as u32, 1, 1), smem: SMEM as u32 }, &mut [arg!(c)]).map_err(e)?; }
         if k.qsa && pos < S6_MAX_POS {
             // QSA abaixo de S6_MAX_POS: o s6_run fica como era; o k_raw (e o pool que fecha) das 10 camadas vem depois dele.
             // SAFETY: s6_idx(Cfg) / s6_idx_pool(Cfg), a mesma struct por valor.
@@ -243,6 +324,7 @@ impl<'g> Model<'g> {
             // a grade pode ter parado no meio: contador de epoca e erro voltam a zero
             for bf in [&k.err, &k.ctr0] { s.memset(bf, 0).map_err(e)?; }
             k.epoch.set(0);
+            if er[0] < 0 { return Err(format!("S6: grade de {} blocos recusada pelo kernel (layout)", k.ly.nsm)); }
             return Err(format!("S6: kernel abortou (espera sem resposta na camada {}) na posicao {pos}", er[0] - 1));
         }
         let t3 = Instant::now();
@@ -256,7 +338,7 @@ impl<'g> Model<'g> {
         }
         let from = std::env::var("QR_S6_PROF_FROM").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);   // so posicoes >= from
         if let Some(tl) = k.tl.as_ref().filter(|_| pos >= from) {
-            let mut st = vec![0u32; NSM * (NLAY + 1) * NST];
+            let mut st = vec![0u32; k.ly.nsm * (NLAY + 1) * NST];
             s.copy_dtoh(&mut st, tl).map_err(e)?;
             s.sync().map_err(e)?;
             let mut a = k.prof.borrow_mut();
@@ -395,6 +477,62 @@ mod tests {
             let ties = sc.iter().filter(|&&k| k == sc[idx[511.min(nv - 1)]]).count();
             eprintln!("n {n}: nv {nv}, {} celulas, q err {eq:.1e}, score err {emax:.1e}, chaves iguais ao limiar {ties}", got.len());
         }
+    }
+
+    /// Layout para todo nsm de NSM_MIN a 512 (so CPU): `Layout::check` (router, cabeca e shared cobertos uma vez, router
+    /// adiantado dentro de HCD, nenhum SM parado) com o nht do modelo e outros; o zeramento do inicio do token cobre a
+    /// regiao uma vez; as fatias dos donos (fixas) cobrem o modelo; 82 da o layout de antes; abaixo de NSM_MIN, nada.
+    #[test]
+    fn layout_partitions() {
+        for nsm in 0..NSM_MIN { assert!(Layout::new(nsm).is_none(), "nsm {nsm}"); }
+        for nsm in NSM_MIN..=512 {
+            let ly = Layout::new(nsm).unwrap();
+            for nht in [248320 / 4, 62081, 4096, 513] { ly.check(nht).unwrap(); }
+            assert_eq!(ly.nsh(), (nsm - 64).min(16));
+            // zeramento: i = sm * NT + tid, passo nsm * NT, ate (NLAY + 1) * LZ
+            let lz = (NLAY + 1) * 13120;
+            let mut z = vec![0u8; lz];
+            for sm in 0..nsm { for tid in 0..NT { let mut i = sm * NT + tid; while i < lz { z[i] += 1; i += nsm * NT; } } }
+            assert!(z.iter().all(|&c| c == 1), "nsm {nsm}: zeramento");
+            // tamanhos que crescem com nsm: perfil (nsm x camadas x carimbos) e a grade
+            assert_eq!(ly.nsm * (NLAY + 1) * NST * 4, nsm * 41 * 24 * 4);
+        }
+        // 82 (3090): o layout de antes, 16 aux com um bloco do shared cada (64..79), 80 e 81 so router e cabeca
+        let l82 = Layout::new(82).unwrap();
+        for sm in 0..82 {
+            assert_eq!(l82.router(sm), sm * 257 / 82..(sm + 1) * 257 / 82);
+            let b: Vec<usize> = l82.shared(sm).collect();
+            assert_eq!(b, if (64..80).contains(&sm) { vec![sm - 64] } else { vec![] }, "sm {sm}");
+        }
+        // 65: um aux com os 16 blocos; 68 (3080): 4 aux com 4 blocos cada; 170 (5090): 16 com o shared, 90 so router/cabeca
+        assert_eq!(Layout::new(65).unwrap().shared(64).count(), 16);
+        assert!((64..68).all(|sm| Layout::new(68).unwrap().shared(sm).count() == 4));
+        let l170 = Layout::new(170).unwrap();
+        assert_eq!((0..170).filter(|&sm| l170.shared(sm).count() > 0).count(), 16);
+        // donos (nao dependem de nsm): residuo 64 x 32, experts 8 x 8 x 64 dims, atencao 16 cabecas x 4 x 64 dims,
+        // flash-decoding 2 cabecas kv x 32 SMs, indexer 64 x 10 linhas
+        let mut r = [0u8; 2048]; let mut ex = [[0u8; 512]; 8]; let mut at = [[0u8; 256]; 16]; let mut fd = [[0u8; 32]; 2]; let mut ix = [0u8; IXR];
+        for eb in 0..NWK {
+            for i in 0..32 { r[eb * 32 + i] += 1; }
+            for d in 0..64 { ex[eb >> 3][(eb & 7) * 64 + d] += 1; at[eb >> 2][(eb & 3) * 64 + d] += 1; }
+            let g = eb >> 2; fd[g >> 3][4 * (g & 7) + (eb & 3)] += 1;
+            for k in 0..IXR / NWK { ix[eb * (IXR / NWK) + k] += 1; }
+        }
+        assert!(r.iter().chain(ex.iter().flatten()).chain(at.iter().flatten()).chain(fd.iter().flatten()).chain(ix.iter()).all(|&c| c == 1));
+    }
+
+    /// Co-residencia: a 3090 (sm_86) e a 5090 (sm_120) cabem (1 bloco de 512 threads e 95232 B por SM); sem cooperativo,
+    /// sem smem opt-in suficiente ou sem registradores, nao.
+    #[test]
+    fn coresident_limits() {
+        // atributos da 3090 / 4090 / 5090: 1536 threads, 64 Ki registradores, 100 KiB de smem por SM, 99 KiB opt-in, 1 KiB reservado
+        assert!(coresident(1, 1536, 65536, 102400, 101376, 1024).is_ok());
+        assert!(coresident(0, 1536, 65536, 102400, 101376, 1024).is_err());
+        assert!(coresident(1, 1536, 65536, 96256, 101376, 1024).is_ok());   // justo: SMEM + reservada
+        assert!(coresident(1, 1536, 65536, 65536, 65536, 1024).is_err());   // 64 KiB de smem (sm_75)
+        assert!(coresident(1, 1536, 65536, 96255, 101376, 1024).is_err());  // smem por SM 1 B abaixo de SMEM + reservada
+        assert!(coresident(1, 1536, 32768, 102400, 101376, 1024).is_err());
+        assert!(coresident(1, 256, 65536, 102400, 101376, 1024).is_err());
     }
 
     /// `col_tile` poe o bloco (linha, bloco de colunas) certo em cada lane: 16 B, 16 B e a escala, e deixa a lane vazia zerada.

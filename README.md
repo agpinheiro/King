@@ -161,6 +161,36 @@ O plano e o histórico de medições estão em [`PLAN.md`](PLAN.md). O forward p
 [`docs/qwen4exp-forward.md`](docs/qwen4exp-forward.md) e o estudo de banda em
 [`docs/banda-possibilidades.md`](docs/banda-possibilidades.md).
 
+## RTX 5090
+
+Hoje o King compila para a 5090 (`sm_120` no fatbin, `QR_CUDA_ARCHS`) e deve carregar e rodar, mas
+**nunca foi executado numa 5090**. O que falta para ela render o que pode:
+
+1. **Rodar e medir antes de mudar.** Sem nenhuma alteração: `cargo test --release`, `king --ppl`
+   (comparar com a 3090), `king --bench 300 --ctx 4096` e `tools/bwtest` para achar o teto real de
+   leitura da placa (na 3090 são 884 dos 936 GB/s nominais). Isso confirma que os kernels `sm_120`
+   estão corretos e dá a linha de base.
+2. **King Engine para 170 SMs.** O layout é fixo em tempo de compilação para a 3090: `NSM 82`
+   (64 SMs donos, `NWK`, e 18 auxiliares) em `kernels/s6.cu` e `forward/fast/s6.rs`, e as linhas de
+   cada matriz são repartidas entre esses 82 blocos. Na 5090 o lançamento cooperativo usa só 82 dos
+   170 SMs e metade da placa fica parada. É preciso tornar `NSM`/`NWK` parâmetros por arquitetura (ou
+   de tempo de execução), conferir as divisões de linhas, a atenção em flash-decoding (32 SMs por
+   cabeça kv) e o anel de lookahead, e medir de novo a proporção donos × auxiliares.
+3. **Split-K do MMQ.** `crates/king-model/src/mmq.rs` também assume `NSM = 82` para escolher o
+   split-K do prefill. Basta ler o número de SMs do dispositivo.
+4. **Linux, se a placa alugada for Linux** (o normal em nuvem). O King só foi feito para Windows:
+   - `crates/king-cuda/src/lib.rs` liga em `nvcuda.dll` (`raw-dylib`); no Linux é `libcuda.so`.
+   - `crates/king-cuda/build.rs` procura o `cl.exe` do MSVC e passa `/Zc:preprocessor`; no Linux é
+     `gcc`/`clang` sem essa flag.
+   - O prefetch da tabela PLE usa `PrefetchVirtualMemory` (`ple.rs`); no Linux já cai no caminho
+     sem prefetch, e o equivalente é `madvise(MADV_WILLNEED)`.
+5. **Ajustar a memória.** São 32 GB em vez de 24: o contexto máximo sobe sozinho (a conta de VRAM
+   livre é feita na carga), mas vale rever o tamanho do bloco de prefill (`QR_PREFILL_T`).
+
+Estimativa, **não medida**: o decode lê ~2,77 GB por token. Com ~1,79 TB/s nominais o teto é ~650
+t/s; com a mesma eficiência que o King Engine tem na 3090 (62 % do teto real), algo entre 350 e 400
+t/s. Só os passos 1 e 2 dizem o número de verdade.
+
 ## Estado
 
 - [x] Paridade com o llama.cpp (PPL e KLD)
@@ -168,7 +198,7 @@ O plano e o histórico de medições estão em [`PLAN.md`](PLAN.md). O forward p
 - [x] King Engine, contexto > 2048
 - [x] KV cache q4_0 com rotação de Hadamard (`--kv q4_0`): contexto de ~63k (f16) para ~216k no
   King Engine, PPL +0,16 % (ctx 1k) / +0,59 % (ctx 4k), 1–2 % mais lento
-- [x] Kernels também para RTX 5090 (sm_120); o King Engine lá ainda usa o layout de 82 SMs
+- [x] Kernels também para RTX 5090 (sm_120); o King Engine lá ainda usa o layout de 82 SMs (veja [RTX 5090](#rtx-5090))
 - [x] Indexer QSA no King Engine (atenção esparsa acima de 2048 tokens; `QR_QSA=0` desliga)
 - [x] Prefill em lote com MMQ e flash-attention em tensor core: empata com o llama.cpp em 4k e passa em 32k
 - [x] Servidor OpenAI/Anthropic com cache de prompt (`king-server`)

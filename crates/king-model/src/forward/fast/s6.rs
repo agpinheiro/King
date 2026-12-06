@@ -14,6 +14,9 @@
 use super::*;
 use king_cuda::Module;
 
+mod head;
+use head::HeadScr;
+
 /// Donos (s6.cu: NWK). Fixo: a fatia de cada dono vem do modelo (residuo 2048 = 64 x 32, 16 cabecas x 4, 8 experts x 8).
 const NWK: usize = 64;
 /// Menor numero de SMs do layout (s6.cu: NSM_MIN): um aux para o shared expert e o router adiantado (ceil(257 / nsm)
@@ -26,6 +29,8 @@ const NLAY: usize = N_LAYER;
 const TC8: usize = 1088;
 const HCD: usize = 33 * TC8;
 const LW: usize = 21728;
+/// s6.cu: OA (o `a` da mistura em cada camada; na 40 e a entrada da cabeca, que sobrevive ate o proximo token)
+const OA: usize = 13120;
 const NST: usize = 24;
 const SMEM: usize = 95232;
 const NT: usize = 512;
@@ -123,6 +128,8 @@ pub(super) fn pick_layout(dev: &king_cuda::Device) -> Res<Result<Layout, String>
 pub(super) struct S6 { _m: Module, f: Function, fl: Function, fi: Function, fpool: Function, pub(super) qsa: bool,
                       /// Por camada: (linhas BF16, normas, anel + pooled) do indexer QSA (para o prefill em lote).
                       pub(super) ix: Vec<Option<[u64; 3]>>, lp: DevBuf, acc: DevBuf, ctr0: DevBuf, err: DevBuf, scr: DevBuf, dbg: DevBuf, tl: Option<DevBuf>, _cols: Vec<DevBuf>,
+                      /// Cabeca com triagem (`s6/head.rs`); None = `QR_HEAD=full` ou sem espaco na smem
+                      hs: Option<HeadScr>,
                       epoch: Cell<u32>, flags: i32, eps: f32, max_ctx: u32, nht: u32, ly: Layout,
                       /// QR_S6_PROF=1: soma dos trechos (ns) por (grupo, tipo de camada, carimbo) e tokens; grupo 0 = media dos 64
                       /// donos, 1 = media dos aux
@@ -196,6 +203,7 @@ impl<'g> Model<'g> {
         let (mut lp, mut cols) = (vec![Lp::default(); NLAY + 1], Vec::new());
         let mut ix = vec![None; NLAY];
         let mut eps = 1e-6f32;
+        let mut hsb = None;
         let kv_ctx = self.kv.iter().flatten().next().map_or(0, |k| k.max_ctx);
         // QSA: so faz diferenca acima de S6_MAX_POS posicoes (abaixo, top 512 pools = todas as celulas)
         let qsa = std::env::var("QR_QSA").map_or(true, |v| v != "0") && kv_ctx > S6_MAX_POS;
@@ -204,6 +212,7 @@ impl<'g> Model<'g> {
                 let d = self.s6_hcd("output_hc_down.weight", 256)?;
                 p.hd[0] = d.ptr; p.hu[0] = fw.head_hc.up.buf.ptr; p.hg[0] = fw.head_hc.norm.ptr; p.mw = fw.head_out.buf.ptr;
                 cols.push(d);
+                hsb = head::alloc(fw.head_out.rows / 4, ly, p)?;
                 continue;
             }
             let lw = &fw.layers[il];
@@ -264,15 +273,17 @@ impl<'g> Model<'g> {
                       else { (m.function("s6_run").map_err(e)?, m.function("s6_run_long").map_err(e)?) };
         for g in [&f, &fl] { g.set_max_dynamic_smem(SMEM as u32).map_err(e)?; }
         let (fi, fpool) = (m.function("s6_idx").map_err(e)?, m.function("s6_idx_pool").map_err(e)?);
+        let hs = match hsb { Some(b) => Some(head::build(s, &m, lp[NLAY].mw, fw.head_out.rows / 4, ly, b)?), None => None };
         s.sync().map_err(e)?;
         self.vram_mark("S6: modulo e scratch");
         let free = self.free_vram()?;
         let x8r = std::env::var("QR_S6_X8R").map_or(true, |v| v != "0");
         let flags = x8r as i32 | (ev("QR_S6_X8C") as i32) << 1 | (ev("QR_S6_PERT") as i32) << 2 | ((q4 && kv0.rot) as i32) << 3 | (qsa as i32) << 4;
-        eprintln!("King Engine (S6): {} SMs ({NWK} donos + {} aux, {} com o shared expert); copias por colunas {} MiB; VRAM livre {} MiB; KV {:?}; flags {flags} (1 = linhas Q8_0 em int8, 2 = colunas, 4 = atrasos, 8 = rotacao, 16 = QSA)",
-                  ly.nsm, ly.nsm - NWK, ly.nsh(), cols.iter().map(|b| b.bytes).sum::<usize>() >> 20, free >> 20, kv0.ty);
+        eprintln!("King Engine (S6): {} SMs ({NWK} donos + {} aux, {} com o shared expert); copias por colunas {} MiB; VRAM livre {} MiB; KV {:?}; flags {flags} (1 = linhas Q8_0 em int8, 2 = colunas, 4 = atrasos, 8 = rotacao, 16 = QSA); cabeca {}",
+                  ly.nsm, ly.nsm - NWK, ly.nsh(), cols.iter().map(|b| b.bytes).sum::<usize>() >> 20, free >> 20, kv0.ty,
+                  if hs.is_some() { "com triagem (planos de 4 + 1 bits, 337 MiB)" } else { "cheia" });
         if free < MIN_FREE { return Err(format!("S6: sobram {} MiB de VRAM (tinha {} antes das copias por colunas); o minimo e 1536", free >> 20, free0 >> 20)); }
-        Ok(S6 { _m: m, f, fl, fi, fpool, qsa, ix, lp: d_lp, acc, ctr0, err, scr, dbg, tl, _cols: cols, epoch: Cell::new(0), flags, eps,
+        Ok(S6 { _m: m, f, fl, fi, fpool, qsa, ix, lp: d_lp, acc, ctr0, err, scr, dbg, tl, _cols: cols, hs, epoch: Cell::new(0), flags, eps,
                 max_ctx: self.kv.iter().flatten().next().map_or(0, |k| k.max_ctx) as u32, nht: (fw.head_out.rows / 4) as u32, ly,
                 prof: RefCell::new((vec![0f64; 6 * NST + ly.nsm], 0)) })
     }
@@ -301,13 +312,16 @@ impl<'g> Model<'g> {
         unsafe { s.launch(self.embed, Launch { grid: (8, 1, 1), block: (256, 1, 1), smem: 0 }, &mut [arg!(t), arg!(tp), arg!(v), arg!(r)]).map_err(e)?; }
         let t1 = Instant::now();
         k.epoch.set(k.epoch.get() + 1);
+        // cabeca: k' > 0 = triagem + Q6_K exato das linhas que podem estar no top-k' (head.rs); 0 = a cabeca cheia
+        let kp = if k.hs.is_some() { HeadScr::kprime(gs) } else { 0 };
         let mut c = Cfg { lp: k.lp.ptr, acc: k.acc.ptr, ctr0: k.ctr0.ptr, err: k.err.ptr, r: b.r.ptr, logits: b.logits.ptr, scr: k.scr.ptr,
                           dbg: if hook.is_some() { k.dbg.ptr } else { 0 }, tl: k.tl.as_ref().map_or(0, |p| p.ptr),
                           emb: p.emb.ptr, pk: p.key_w.ptr, pv: p.val_w.ptr, pnk: p.nk.ptr, pnq: p.nq.ptr, pnc: p.nc.ptr, pcw: p.conv_w.ptr, phist: p.hist.ptr,
-                          pos: pos as u32, max_ctx: k.max_ctx, epoch: k.epoch.get(), nht: k.nht, flags: k.flags, ple_il: self.ple_il as i32, eps: k.eps, peps: p.eps,
+                          pos: pos as u32, max_ctx: k.max_ctx, epoch: k.epoch.get(), nht: k.nht, flags: k.flags | HeadScr::flags(kp), ple_il: self.ple_il as i32, eps: k.eps, peps: p.eps,
                           nsm: k.ly.nsm as i32 };
         // SAFETY: s6_run(Cfg) recebe a struct por valor; `Cfg` e repr(C) e espelha a de s6.cu.
         unsafe { s.launch_cooperative(if pos >= S6_MAX_POS { k.fl } else { k.f }, Launch { grid: (k.ly.nsm as u32, 1, 1), block: (NT as u32, 1, 1), smem: SMEM as u32 }, &mut [arg!(c)]).map_err(e)?; }
+        if let Some(h) = k.hs.as_ref().filter(|_| kp > 0) { h.launch(s, k.ly, kp, &mut c)?; }
         if k.qsa && pos < S6_MAX_POS {
             // QSA abaixo de S6_MAX_POS: o s6_run fica como era; o k_raw (e o pool que fecha) das 10 camadas vem depois dele.
             // SAFETY: s6_idx(Cfg) / s6_idx_pool(Cfg), a mesma struct por valor.
@@ -326,7 +340,7 @@ impl<'g> Model<'g> {
             // SAFETY: argmax_mb(const float*, int, float*, int*, unsigned*, int*, unsigned*).
             unsafe { s.launch(self.argmax_mb, Launch { grid: (ARGMAX_G, 1, 1), block: (1024, 1, 1), smem: 0 }, &mut [arg!(x), arg!(n), arg!(pv), arg!(pi), arg!(cnt), arg!(o), arg!(pp)]).map_err(e)?; }
         }
-        let (mut id, mut er) = ([0i32], [0i32]);
+        let (mut id, mut er) = ([0i32], [0i32; 3]);
         let t2 = Instant::now();
         s.copy_dtoh(&mut id, &b.tok).map_err(e)?;
         s.copy_dtoh(&mut er, &k.err).map_err(e)?;
@@ -338,6 +352,8 @@ impl<'g> Model<'g> {
             if er[0] < 0 { return Err(format!("S6: grade de {} blocos recusada pelo kernel (layout)", k.ly.nsm)); }
             return Err(format!("S6: kernel abortou (espera sem resposta na camada {}) na posicao {pos}", er[0] - 1));
         }
+        if let Some(h) = k.hs.as_ref().filter(|_| kp > 0) { h.note(er[1], er[2]); }
+        self.head_stale.set(kp > 0);
         let t3 = Instant::now();
         if k.qsa && pos >= S6_MAX_POS && let Ok(f) = std::env::var("QR_QSA_DUMP") {
             // depuracao: scores do indexer da ultima camada (il 39) deste token, f32 [pos + 1) / 4 (sobrescrito a cada token)
@@ -346,6 +362,16 @@ impl<'g> Model<'g> {
             s.copy_dtoh(&mut v, &k.scr).map_err(e)?;
             s.sync().map_err(e)?;
             std::fs::write(f, v[SCR_IX + IXR + IXH..][..nv].iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).map_err(|x| x.to_string())?;
+        }
+        if let Ok(f) = std::env::var("QR_HEAD_DUMP") {
+            // depuracao (estudo da cabeca): por passo, a entrada da cabeca (2048 f32, `a` da camada 40 em OA) e o id escolhido
+            let mut x = vec![0f32; N_EMBD];
+            s.copy_dtoh_raw(&mut x, k.acc.ptr + ((NLAY * LW + OA) * 4) as u64).map_err(e)?;
+            s.sync().map_err(e)?;
+            let mut b: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
+            b.extend(id[0].to_le_bytes());
+            use std::io::Write;
+            std::fs::OpenOptions::new().create(true).append(true).open(&f).and_then(|mut o| o.write_all(&b)).map_err(|x| format!("{f}: {x}"))?;
         }
         let from = std::env::var("QR_S6_PROF_FROM").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);   // so posicoes >= from
         if let Some(tl) = k.tl.as_ref().filter(|_| pos >= from) {

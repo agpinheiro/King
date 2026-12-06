@@ -44,7 +44,10 @@ const QKV_ROWS: usize = 8192 + 512 + 512;
 pub(super) const EROW: usize = 8 * 176;
 
 pub(super) struct FastW {
-    fast: Fast, layers: Vec<FLayer>, head_hc: FHc, head_out: FMat,
+    fast: Fast, layers: Vec<FLayer>, head_hc: FHc,
+    /// output.weight (Q6_K). Com `QR_HEAD_Q6=host` o buffer e uma vista de `head_host` (memoria do host fixada e mapeada,
+    /// lida pelo PCIe; s6/head.rs): `ManuallyDrop` para a vista nao ser devolvida como VRAM (`Drop for FastW`).
+    head_out: std::mem::ManuallyDrop<FMat>, head_host: Option<PinnedBuf>,
     stage: PinnedBuf, use_graph: bool,
     /// `token_embd` (Q5_K, 350 MiB) residente: o graph le a linha de `b.tok` no dispositivo. So existe com o graph
     /// (`mk` = 0, subida no `set_mk`) ou com `QR_TBL=1`: no King Engine e no prefill o host ja sabe o token e sobe so a
@@ -63,6 +66,12 @@ pub(super) struct FastW {
     pf: std::cell::OnceCell<prefill::PfK>,
     /// Kernels do sampling na GPU (`samp.rs`), carregados no primeiro uso.
     samp: std::cell::OnceCell<crate::sampler::GpuSampler>,
+}
+impl Drop for FastW {
+    fn drop(&mut self) {
+        // SAFETY: head_out nao e usado depois; com head_host ele e so uma vista (liberada com o PinnedBuf)
+        if self.head_host.is_none() { unsafe { std::mem::ManuallyDrop::drop(&mut self.head_out) } }
+    }
 }
 impl FastW {
     pub(super) fn pending(&self) -> bool { self.pending.get() }
@@ -177,8 +186,6 @@ impl<'g> Model<'g> {
         let layers = (0..N_LAYER).map(|il| self.load_flayer(il)).collect::<Res<Vec<_>>>()?;
         let (head_up, head_fused) = self.fhc_up("output_hc_up.weight")?;
         let head_hc = FHc { norm: self.f32t("output_hc_norm.weight", R_LEN)?, down: self.fmat(&["output_hc_down.weight"])?, up: head_up, fused: head_fused };
-        let head_out = self.fmat(&["output.weight"])?;
-        if head_out.cols != N_EMBD || head_out.rows != self.b.logits.bytes / 4 { return Err(format!("output.weight {}x{}", head_out.rows, head_out.cols)); }
         let (raw, vocab) = self.te.raw().ok_or("token_embd nao e Q5_K")?;
         let (cnt, zero) = (DevBuf::new(4).map_err(e)?, DevBuf::new(4).map_err(e)?);
         self.s.memset(&cnt, 0).map_err(e)?;
@@ -198,8 +205,10 @@ impl<'g> Model<'g> {
         }
         let ke = ke.ok();
         let mk = if ke.is_some() { mk } else { 0 };
+        let (head_out, head_host) = self.head_q6(mk)?;
+        if head_out.cols != N_EMBD || head_out.rows != self.b.logits.bytes / 4 { return Err(format!("output.weight {}x{}", head_out.rows, head_out.cols)); }
         Ok(FastW {
-            fast: Fast::new().map_err(e)?, layers, head_hc, head_out, stage: PinnedBuf::new(STAGE_BYTES).map_err(e)?,
+            fast: Fast::new().map_err(e)?, layers, head_hc, head_out, head_host, stage: PinnedBuf::new(STAGE_BYTES).map_err(e)?,
             use_graph: !std::env::var("QR_NO_GRAPH").is_ok_and(|v| v == "1"),
             // sem a tabela na GPU as linhas saem do mmap token a token: pede as paginas ja, como o upload fazia na carga
             // (senao, com o cache de paginas frio, cada token novo e uma falta de pagina em serie)
@@ -317,6 +326,7 @@ impl<'g> Model<'g> {
     /// dispositivo) antes de esperar o id, e o proximo `decode_fast` encontra A em andamento (`pending`).
     pub(super) fn decode_fast(&mut self, tok: u32, mut hook: Option<Hook>, more: bool) -> Res<u32> {
         if self.fast.as_ref().unwrap().mk == 2 { return self.decode_s6(tok, hook, None); }
+        self.head_stale.set(false);
         let t0 = Instant::now();
         let pos = self.tokens.len();
         let cap = crate::attn::MAX_CELLS.min(self.kv.iter().flatten().next().map_or(usize::MAX, |k| k.max_ctx));

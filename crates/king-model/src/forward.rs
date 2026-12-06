@@ -104,6 +104,9 @@ pub struct Model<'g> {
     /// Caminho rapido (Resident, salvo `QR_SLOW=1`): pesos repacked + graph. Substitui `resident`.
     fast: Option<fast::FastW>,
     pub timing: Cell<Timing>,
+    /// O ultimo passo do King Engine foi com a cabeca com triagem: `b.logits` so tem as linhas reavaliadas (o resto -inf).
+    /// `logits` / `logits_into` / `sample_logits` refazem a cabeca cheia antes (`head_fresh`, fast/s6/head.rs).
+    head_stale: Cell<bool>,
     /// Diagnostico (so Streaming): experts escolhidos na ultima camada.
     pub topk: std::rc::Rc<Cell<[i32; N_USED]>>,
     pub router: std::rc::Rc<Cell<[f32; N_EXPERT]>>,
@@ -153,7 +156,7 @@ impl<'g> Model<'g> {
             resident: None,
             head_hc: Some(Self::load_hc_head(g, &s)?), head_out: None,
             gdn: (0..N_LAYER).map(|_| None).collect(), kv: (0..N_LAYER).map(|_| None).collect(),
-            tokens: vec![], b: Bufs::new()?, max_ctx, hp, dev, s, min_free: Cell::new(usize::MAX), fast: None, timing: Default::default(), topk: Default::default(), router: std::rc::Rc::new(Cell::new([0.0; N_EXPERT])),
+            tokens: vec![], b: Bufs::new()?, max_ctx, hp, dev, s, min_free: Cell::new(usize::MAX), fast: None, timing: Default::default(), head_stale: Cell::new(false), topk: Default::default(), router: std::rc::Rc::new(Cell::new([0.0; N_EXPERT])),
             vmark: Cell::new(None),
             pf_t: Cell::new(std::env::var("QR_PREFILL_T").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1024).clamp(1, 1024)),
             snap_host: Cell::new(std::env::var("QR_SNAP_HOST").is_ok_and(|v| v == "1")),
@@ -482,6 +485,7 @@ impl<'g> Model<'g> {
         for st in self.gdn.iter().flatten() { self.s.memset(&st.conv, 0).map_err(e)?; self.s.memset(&st.s, 0).map_err(e)?; }
         self.ple.reset(&self.s)?;
         self.tokens.clear();
+        self.head_stale.set(false);
         self.s.sync().map_err(e)
     }
 
@@ -491,11 +495,12 @@ impl<'g> Model<'g> {
     }
 
     /// Logits do ultimo `decode` (248320 f32).
-    pub fn logits(&self) -> Res<Vec<f32>> { crate::download(&self.s, &self.b.logits, self.b.logits.bytes / 4).map_err(e) }
+    pub fn logits(&self) -> Res<Vec<f32>> { self.head_fresh()?; crate::download(&self.s, &self.b.logits, self.b.logits.bytes / 4).map_err(e) }
 
     /// Como `logits`, num buffer do chamador (pinned, para o sampling do servidor).
     pub fn logits_into(&self, out: &mut [f32]) -> Res<()> {
         if out.len() != self.b.logits.bytes / 4 { return Err(format!("logits_into: {} f32, esperado {}", out.len(), self.b.logits.bytes / 4)); }
+        self.head_fresh()?;
         self.s.copy_dtoh(out, &self.b.logits).map_err(e)?;
         self.s.sync().map_err(e)
     }

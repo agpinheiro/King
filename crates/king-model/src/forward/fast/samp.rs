@@ -14,6 +14,7 @@ impl Model<'_> {
     /// Sorteia o proximo token dos logits atuais (os do prefill ou do ultimo `decode`). `None` = candidatos demais para
     /// a GPU: os logits (ja penalizados) estao em `b.logits` para o sampling do host (`logits_into`).
     pub fn sample_logits(&mut self, gs: &GpuSample) -> Res<Option<u32>> {
+        self.head_fresh()?;
         self.enqueue_sample(gs, 0)?;
         let mut id = [0i32];
         self.s.copy_dtoh(&mut id, &self.b.tok).map_err(e)?;

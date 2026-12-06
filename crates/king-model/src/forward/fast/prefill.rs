@@ -157,6 +157,7 @@ impl<'g> Model<'g> {
     pub fn prefill(&mut self, toks: &[u32], from: Option<usize>, sink: &mut dyn FnMut(usize, &[f32]) -> Res<()>) -> Res<(u32, PrefillStats)> {
         if toks.is_empty() { return Err("prefill vazio".into()); }
         let t0 = Instant::now();
+        self.head_stale.set(false);   // os logits que ficam sao os do prefill (cabeca cheia)
         let fw = self.fast.as_ref().ok_or("prefill so no caminho rapido")?;
         if fw.pending() { return Err("prefill com decode_chain pendente".into()); }
         let kv0 = self.kv.iter().flatten().next().ok_or("sem KV")?;

@@ -20,9 +20,18 @@ token), RTX 3090 com o desktop do Windows na mesma placa.
 | motor | ms/token | t/s | banda efetiva |
 |---|---|---|---|
 | llama.cpp (`llama-server`, sem MTP) | ~9,0 | ~110 | ~37 % |
-| llama.cpp + MTP n=2 | — | 121–126 | — |
+| llama.cpp + MTP n=2 | — | 121–143 | — |
 | King, CUDA graph (padrão) | 6,52 | 153 | 48 % |
 | **King Engine** (`QR_MK=2 QR_S6_X8R=1`) | **5,09** | **197** | **62 %** |
+
+Lado a lado na mesma sessão (2026-12-05, ctx 4096, 300 tokens, t/s; llama.cpp com KV q4_0 e média
+de duas rodadas, King com KV f16):
+
+| prompt | llama.cpp | llama.cpp + MTP n=2 | aceitação do draft | **King Engine** |
+|---|---|---|---|---|
+| prosa | 107,0 | 120,7 | 52 % | **181,2** |
+| código | 106,5 | 136,2 | 62 % | **195,2** |
+| lista | 107,0 | 143,3 | 70 % | **195,2** |
 
 A banda é medida contra o teto real de leitura da placa, **884 GB/s** (`tools/bwtest`), e não contra
 os 936 GB/s nominais.

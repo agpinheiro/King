@@ -2,7 +2,8 @@
 //!
 //! Hand-written FFI instead of `cudarc`: we need ~25 driver calls, `raw-dylib` removes the need
 //! for any CUDA import lib or crate download, and there is no CUDA-13 compatibility risk.
-//! Kernels (`kernels/*.cu`) are built to sm_86 cubins by build.rs and embedded.
+//! Kernels (`kernels/*.cu`) are built by build.rs into fatbins (sm_86 + sm_120 by default, `QR_CUDA_ARCHS`)
+//! and embedded; the driver picks the SASS for the GPU at load time.
 
 use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
 use std::{fmt, ptr};

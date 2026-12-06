@@ -16,9 +16,9 @@ mod ui;
 use api::{chunk, error_json, Done, Ev, Finish, Info, Out, Req};
 use king_cuda::PinnedBuf;
 use king_gguf::{Gguf, Value as GV};
-use king_model::forward::{resident_bytes, Mode, Model, Snapshot};
+use king_model::forward::{resident_bytes, GpuSample, Mode, Model, Snapshot};
 use king_tok::{StreamDecoder, Tokenizer};
-use sample::{sample, Rng, Stopper};
+use sample::{penalty_ids, sample, Params, Rng, Stopper};
 use serde_json::json;
 use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -66,7 +66,7 @@ struct Engine<'g> {
     m: Model<'g>,
     tok: Tokenizer,
     snap: Option<Snapshot>,
-    /// Copia pinned dos logits (so com temperatura > 0 ou penalidade).
+    /// Copia pinned dos logits (sampling no host: `KING_SAMPLE=host`, ou candidatos demais para a GPU).
     lg: PinnedBuf,
     cand: Vec<(u32, f32)>,
     ctx: usize,
@@ -88,6 +88,30 @@ impl Engine<'_> {
         if snap_ok { self.m.restore_state(self.snap.as_ref().unwrap())?; return Ok(sn); }
         self.m.reset()?;
         Ok(0)
+    }
+
+    /// O proximo token com temperatura > 0 ou penalidade (decodificando `tok` antes, se vier). Na GPU volta so o id; com
+    /// `host` (ou candidatos demais para a GPU, contados em `nfb`) os logits vem para o host como antes.
+    #[allow(clippy::too_many_arguments)]
+    fn pick(&mut self, tok: Option<u32>, hist: &[u32], pp: &Params, rng: &mut Rng, cand: &mut Vec<(u32, f32)>, host: bool, nfb: &mut usize) -> Res<u32> {
+        if !host {
+            let ids = penalty_ids(hist, pp);
+            // um uniforme por sorteio, do mesmo gerador: a semente reproduz a geracao como no host
+            let back = rng.clone();
+            let u = if pp.temperature > 0.0 { rng.f64() } else { 0.0 };
+            let gs = GpuSample { temperature: pp.temperature, top_k: pp.top_k, top_p: pp.top_p, min_p: pp.min_p, penalty: pp.repeat_penalty, pen_ids: &ids, u };
+            let r = match tok { Some(t) => self.m.decode_sample(t, &gs)?, None => self.m.sample_logits(&gs)? };
+            if let Some(id) = r { return Ok(id); }
+            // candidatos demais: os logits do dispositivo ja estao penalizados; o gerador volta para o host sortear com o
+            // mesmo uniforme
+            *nfb += 1;
+            *rng = back;
+            self.m.logits_into(f32s(&mut self.lg))?;
+            return Ok(sample(f32s(&mut self.lg), hist, &Params { repeat_penalty: 1.0, ..pp.clone() }, rng, cand));
+        }
+        if let Some(t) = tok { self.m.decode(t)?; }
+        self.m.logits_into(f32s(&mut self.lg))?;
+        Ok(sample(f32s(&mut self.lg), hist, pp, rng, cand))
     }
 
     fn run(&mut self, job: Job) {
@@ -135,8 +159,10 @@ impl Engine<'_> {
         let mut rng = Rng::new(pp.seed.unwrap_or_else(|| SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64)));
         let mut hist = p.clone();
         let mut cand = std::mem::take(&mut self.cand);
-        let mut samp_ms = 0.0;
-        if !greedy { self.m.logits_into(f32s(&mut self.lg))?; next = sample(f32s(&mut self.lg), &hist, pp, &mut rng, &mut cand); }
+        // sampling na GPU, salvo `KING_SAMPLE=host` (o caminho antigo, para comparar) ou sem o caminho rapido
+        let host = !self.m.is_fast() || std::env::var("KING_SAMPLE").is_ok_and(|v| v == "host");
+        let (mut samp_ms, mut nfb) = (0.0, 0usize);
+        if !greedy { next = self.pick(None, &hist, pp, &mut rng, &mut cand, host, &mut nfb)?; }
         let prompt_ms = t0.elapsed().as_secs_f64() * 1e3;
         // o esforco que foi para o prompt (a 1a linha do system) e o orcamento: para conferir o que o cliente pediu
         let effort = r.prompt.split("Reasoning effort is set to ").nth(1).and_then(|t| t.split('.').next()).unwrap_or("?");
@@ -179,13 +205,13 @@ impl Engine<'_> {
             if let Some(s) = hit { break Finish::StopSeq(s); }
             if ntok >= r.max_tokens.unwrap_or(usize::MAX) || self.m.tokens.len() >= self.ctx { break Finish::Length; }
             let ts = Instant::now();
-            next = self.m.decode(next)?;
-            if !greedy {
+            if greedy { next = self.m.decode(next)?; }
+            else if host {
+                self.m.decode(next)?;
                 let tsm = Instant::now();
-                self.m.logits_into(f32s(&mut self.lg))?;
-                next = sample(f32s(&mut self.lg), &hist, pp, &mut rng, &mut cand);
+                next = self.pick(None, &hist, pp, &mut rng, &mut cand, true, &mut nfb)?;
                 samp_ms += tsm.elapsed().as_secs_f64() * 1e3;
-            }
+            } else { next = self.pick(Some(next), &hist, pp, &mut rng, &mut cand, false, &mut nfb)?; }
             steps.push(ts.elapsed().as_secs_f64() * 1e3);
         };
         self.cand = cand;
@@ -201,8 +227,11 @@ impl Engine<'_> {
         steps.sort_by(f64::total_cmp);
         let gen_ms = t1.elapsed().as_secs_f64() * 1e3;
         let step_ms = steps.get(steps.len() / 2).copied().unwrap_or(0.0);
-        eprintln!("gerados {ntok} tokens ({nthink} de raciocinio) em {gen_ms:.0} ms ({:.1} t/s; passo mediano {step_ms:.3} ms; sampling {:.3} ms/token); fim {finish:?}",
-            ntok as f64 / gen_ms * 1e3, if steps.is_empty() { 0.0 } else { samp_ms / steps.len() as f64 });
+        // sampling no host: o tempo da copia + sorteio por token; na GPU ele esta dentro do passo (e os fallbacks contam)
+        let samp = if greedy { "greedy".to_string() } else if host { format!("sampling no host {:.3} ms/token", if steps.is_empty() { 0.0 } else { samp_ms / steps.len() as f64 }) }
+            else { format!("sampling na GPU, {nfb} no host") };
+        eprintln!("gerados {ntok} tokens ({nthink} de raciocinio) em {gen_ms:.0} ms ({:.1} t/s; passo mediano {step_ms:.3} ms; {samp}); fim {finish:?}",
+            ntok as f64 / gen_ms * 1e3);
         let debug = r.debug.then(|| json!({"prompt": r.prompt, "prompt_ids": p, "text": self.tok.decode(&ids), "ids": ids}));
         let _ = job.tx.send(Ev::Done(Done { finish, ntok, prompt_ms, gen_ms, step_ms, debug }));
         Ok(())

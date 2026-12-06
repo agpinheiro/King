@@ -156,6 +156,9 @@ prioridade: flag > variável de ambiente > arquivo.
   das mensagens é aceito.
 - Sampling: `temperature` (0 = argmax da GPU, idêntico ao `king --prompt`), `top_k`, `top_p`, `min_p`, `seed`,
   `repeat_penalty`, `stop`/`stop_sequences`, `max_tokens`. Padrões do llama-server (0,8 / 40 / 0,95 / 0,05).
+  O sorteio roda na GPU no lugar do argmax, no mesmo passo (~0,05 ms/token; o host recebe só o id), com o mesmo token
+  que o sampling do host daria para a mesma semente; com mais de 8192 candidatos sem top-k nem min-p (raro: T alta e
+  distribuição plana) os logits vêm para o host naquele passo. `KING_SAMPLE=host` força o caminho antigo, para comparar.
 - Cache de um slot: se o prompt começa com o anterior inteiro (a conversa cresceu), só o sufixo passa pelo prefill;
   `cached_tokens` (OpenAI) / `cache_read_input_tokens` (Anthropic) dizem quanto veio do cache. Um prefixo comum parcial
   não aproveita nada: o estado recorrente só existe nos pontos salvos.

@@ -17,6 +17,7 @@ use std::cell::Cell;
 mod fast;
 pub use fast::token_bytes;
 pub use fast::prefill::PrefillStats;
+pub use crate::sampler::GpuSample;
 
 pub type Res<T> = Result<T, String>;
 fn e<E: std::fmt::Display>(x: E) -> String { x.to_string() }

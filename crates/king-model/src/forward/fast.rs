@@ -11,6 +11,7 @@ use std::time::Instant;
 
 pub(super) mod s6;
 pub(super) mod prefill;
+pub(super) mod samp;
 
 /// Matriz repacked: `rows x cols` (ou `n` experts de `rows x cols` consecutivos).
 struct FMat { buf: DevBuf, ty: GgmlType, rows: usize, cols: usize }
@@ -56,6 +57,8 @@ pub(super) struct FastW {
     mk: u8, ke: Option<s6::Layout>, s6: std::cell::OnceCell<s6::S6>,
     /// Kernels do prefill em lote (`prefill.rs`), carregados no primeiro uso.
     pf: std::cell::OnceCell<prefill::PfK>,
+    /// Kernels do sampling na GPU (`samp.rs`), carregados no primeiro uso.
+    samp: std::cell::OnceCell<crate::sampler::GpuSampler>,
 }
 impl FastW {
     pub(super) fn pending(&self) -> bool { self.pending.get() }
@@ -183,7 +186,7 @@ impl<'g> Model<'g> {
             tbl: upload(&self.s, raw).map_err(e)?, vocab, pv: DevBuf::new(ARGMAX_G as usize * 4).map_err(e)?,
             pi: DevBuf::new(ARGMAX_G as usize * 4).map_err(e)?, cnt,
             graphs: RefCell::new(None), pending: Cell::new(false), last_id: Cell::new(0), seen: Cell::new(None),
-            mk, ke, s6: std::cell::OnceCell::new(), pf: std::cell::OnceCell::new(),
+            mk, ke, s6: std::cell::OnceCell::new(), pf: std::cell::OnceCell::new(), samp: std::cell::OnceCell::new(),
         })
     }
 
@@ -291,7 +294,7 @@ impl<'g> Model<'g> {
     /// escreve o `ple_embd` na area e lanca B; com `more` ainda lanca o A do proximo token (so depende do id no
     /// dispositivo) antes de esperar o id, e o proximo `decode_fast` encontra A em andamento (`pending`).
     pub(super) fn decode_fast(&mut self, tok: u32, mut hook: Option<Hook>, more: bool) -> Res<u32> {
-        if self.fast.as_ref().unwrap().mk == 2 { return self.decode_s6(tok, hook); }
+        if self.fast.as_ref().unwrap().mk == 2 { return self.decode_s6(tok, hook, None); }
         let t0 = Instant::now();
         let pos = self.tokens.len();
         let cap = crate::attn::MAX_CELLS.min(self.kv.iter().flatten().next().map_or(usize::MAX, |k| k.max_ctx));

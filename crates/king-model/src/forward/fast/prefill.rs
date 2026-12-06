@@ -1,8 +1,8 @@
-//! Prefill em lote: o prompt entra em blocos de T tokens (QR_PREFILL_T, padrao 128) em vez de um `decode` por token.
+//! Prefill em lote: o prompt entra em blocos de T tokens (QR_PREFILL_T, padrao 512) em vez de um `decode` por token.
 //!
 //! Por bloco, camada a camada, o mesmo forward do `flayer_v` (spec.rs) com T colunas:
-//! - GEMV densos com T colunas (`Fast::gemv_t`, que le o peso uma vez a cada 4 colunas), hc_up fundido em grupos de 4;
-//! - experts: os 8*T pares (token, expert) num lancamento (`batch_y`);
+//! - densos, HC, shared e experts em MMQ (`crate::mmq`, tensor cores int8 portados do llama.cpp; experts em grupos de 16
+//!   pares por expert); `QR_MMQ=0` volta ao `Fast::gemv_t` / `group4`. Roteador F32 em `pf_sgemm_nt`;
 //! - GDN: `gdn_decode_t` (a recorrencia de T tokens dentro do kernel, sem retratos);
 //! - atencao: `prep_t` grava K/V das T posicoes, depois `pf_attn` (prefill.cu): causal, um bloco por (cabeca kv, token);
 //! - QSA (`QR_MK=2` com o indexer ligado): k_raw, pools que fecham, anel e, acima de 2048, top-512 pools + cauda por token,

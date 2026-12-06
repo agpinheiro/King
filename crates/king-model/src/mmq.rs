@@ -28,7 +28,7 @@ pub fn supported(ty: GgmlType) -> bool { kname(ty).is_some() }
 pub fn ds4(ty: GgmlType) -> bool { matches!(ty, GgmlType::Q4K | GgmlType::Q5K) }
 /// Larguras J instanciadas no mmq.cu (por tipo).
 pub fn widths(ty: GgmlType) -> &'static [usize] {
-    if matches!(ty, GgmlType::Q4K | GgmlType::IQ4XS) { &[16, 32, 64] } else { &[32, 64, 128] }
+    if matches!(ty, GgmlType::Q4K | GgmlType::IQ4XS) { &[16, 32, 64, 128] } else { &[32, 64, 128] }
 }
 /// (elementos por bloco ggml, elementos por unidade do repack)
 fn qk(ty: GgmlType) -> (usize, usize) { if ty == GgmlType::Q8_0 { (32, 64) } else { (256, 256) } }
@@ -36,6 +36,9 @@ fn smem(j: usize) -> usize { (j + (j * 36).div_ceil(256) * 256 + MMQ_I * 76) * 4
 
 /// Bytes do y quantizado de `ycols` colunas de `k` valores, com a folga lida pelo ultimo tile de colunas.
 pub fn y_bytes(k: usize, ycols: usize) -> usize { (k / 128 * ycols + 128) * YB }
+
+/// Teto de tiles do `group`: sum ceil(n_e / gw) <= npair / gw + 256.
+pub fn max_tiles(npair: usize, gw: usize) -> usize { npair / gw + 256 }
 
 /// Menor J instanciado que cobre `ncols` (ou o maior).
 pub fn pick_j(ty: GgmlType, ncols: usize) -> usize {
@@ -57,10 +60,14 @@ impl Mmq {
         let mut f = HashMap::new();
         for ty in [GgmlType::Q8_0, GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K, GgmlType::IQ4XS] {
             for &j in widths(ty) {
-                let n = format!("mmq_{}_j{j}", kname(ty).unwrap());
-                let func = m.function(&n)?;
-                func.set_max_dynamic_smem(smem(j) as u32)?;
-                f.insert(n, func);
+                // Q4_K e IQ4_XS (experts) tem tambem a variante MoE `_m`
+                let vs: &[&str] = if matches!(ty, GgmlType::Q4K | GgmlType::IQ4XS) { &["j", "m"] } else { &["j"] };
+                for v in vs {
+                    let n = format!("mmq_{}_{v}{j}", kname(ty).unwrap());
+                    let func = m.function(&n)?;
+                    func.set_max_dynamic_smem(smem(j) as u32)?;
+                    f.insert(n, func);
+                }
             }
         }
         Ok(Self { quant: [m.function("mmq_quant_d4")?, m.function("mmq_quant_ds4")?], reduce: m.function("mmq_reduce")?, group: m.function("mmq_moe_group")?, f, _m: m })
@@ -79,22 +86,27 @@ impl Mmq {
         unsafe { s.launch(self.quant[ds4(ty) as usize], cfg, &mut [arg!(x), arg!(ldx), arg!(gc), arg!(gsh), arg!(ng), arg!(gw), arg!(sw), arg!(kk), arg!(yc), arg!(y)]) }
     }
 
-    /// Lancamento cru. `w` = matriz `rows x cols` repacked (ou a primeira de varias, `mat_bytes` cada, com `gid`).
+    /// Lancamento cru. `w` = matriz `rows x cols` repacked (ou a primeira de varias, `mat_bytes` cada, com `moe`).
+    /// `moe = Some((gid, gcl, ngp, maxt))`: tiles por expert do `group` (maxt = `max_tiles`), colunas compactas do y.
     /// `split` > 1 exige `tmp` com split*ncols*rows floats.
     #[allow(clippy::too_many_arguments)]
     pub fn launch(&self, s: &Stream, ty: GgmlType, j: usize, w: u64, mat_bytes: usize, rows: usize, cols: usize, y: u64, ncols: usize, ycols: usize,
-                  dst: u64, ldd: usize, gid: u64, ngp: u64, cmap: u64, tmp: u64, split: usize, perm4: usize) -> king_cuda::Result<()> {
+                  dst: u64, ldd: usize, moe: Option<(u64, u64, u64, usize)>, cmap: u64, tmp: u64, split: usize, perm4: usize) -> king_cuda::Result<()> {
         let (qkb, uel) = qk(ty);
-        let name = format!("mmq_{}_j{j}", kname(ty).ok_or_else(|| king_cuda::Error { code: -1, msg: format!("mmq: {ty:?}") })?);
+        let name = format!("mmq_{1}_{0}{j}", if moe.is_some() { "m" } else { "j" }, kname(ty).ok_or_else(|| king_cuda::Error { code: -1, msg: format!("mmq: {ty:?}") })?);
         let func = *self.f.get(&name).ok_or_else(|| king_cuda::Error { code: -1, msg: format!("mmq: sem {name}") })?;
         assert!(cols % 256 == 0, "mmq: K {cols} nao e multiplo de 256");
-        let cfg = Launch { grid: (ncols.div_ceil(j) as u32, rows.div_ceil(MMQ_I) as u32, split as u32), block: (32, 8, 1), smem: smem(j) as u32 };
+        let ni = rows.div_ceil(MMQ_I) as u32;
+        let (gid, gcl, ngp, _) = moe.unwrap_or((0, 0, 0, 0));
+        // MoE: tiles de linha mais internos (blocos vizinhos dividem o y do tile de colunas na L2)
+        let grid = match moe { Some((.., maxt)) => (ni, maxt as u32, split as u32), None => (ncols.div_ceil(j) as u32, ni, split as u32) };
+        let cfg = Launch { grid, block: (32, 8, 1), smem: smem(j) as u32 };
         let (mut w, mut mb, mut y, mut dst, mut ldd, mut rows_, mut ur, mut nkb, mut nc, mut yc) =
             (w, mat_bytes as i64, y, dst, ldd as i32, rows as i32, (cols / uel) as i32, (cols / qkb) as i32, ncols as i32, ycols as i32);
-        let (mut gid, mut ngp, mut cmap, mut tmp, mut p4) = (gid, ngp, cmap, tmp, perm4 as i32);
-        // SAFETY: mmq_<ty>_j<J>(w, mat_bytes, y, dst, ldd, rows, u_row, nkb, ncols, ycols, gid, ngp, cmap, tmp, perm4).
+        let (mut gid, mut gcl, mut ngp, mut cmap, mut tmp, mut p4) = (gid, gcl, ngp, cmap, tmp, perm4 as i32);
+        // SAFETY: mmq_<ty>_j<J>(w, mat_bytes, y, dst, ldd, rows, u_row, nkb, ncols, ycols, gid, gcl, ngp, cmap, tmp, perm4).
         unsafe { s.launch(func, cfg, &mut [arg!(w), arg!(mb), arg!(y), arg!(dst), arg!(ldd), arg!(rows_), arg!(ur), arg!(nkb), arg!(nc), arg!(yc),
-                                           arg!(gid), arg!(ngp), arg!(cmap), arg!(tmp), arg!(p4)])? };
+                                           arg!(gid), arg!(gcl), arg!(ngp), arg!(cmap), arg!(tmp), arg!(p4)])? };
         if split > 1 {
             let (mut tmp, mut sp, mut nc, mut rr, mut dst, mut ldd, mut p4) = (tmp, split as i32, ncols as i32, rows as i32, dst, ldd as i32, perm4 as i32);
             let cfg = Launch { grid: (rows.div_ceil(256) as u32, ncols as u32, 1), block: (256, 1, 1), smem: 0 };
@@ -115,14 +127,16 @@ impl Mmq {
             None => pick_split(tiles, cols / 256, tmp.1 / (ncols * rows).max(1)),
         };
         let split = if split > 1 && split * ncols * rows > tmp.1 { 1 } else { split };
-        self.launch(s, ty, j, w, 0, rows, cols, y, ncols, ncols, dst, ldd, 0, 0, 0, tmp.0, split, perm4)
+        self.launch(s, ty, j, w, 0, rows, cols, y, ncols, ncols, dst, ldd, None, 0, tmp.0, split, perm4)
     }
 
-    /// Agrupa `npair` pares (ids de expert) em grupos de `gw` colunas do mesmo expert: gid [maxg], gcol [maxg*gw], ngp [1].
-    pub fn group(&self, s: &Stream, ids: u64, npair: usize, gw: usize, maxg: usize, gid: u64, gcol: u64, ngp: u64) -> king_cuda::Result<()> {
-        let (mut ids, mut np, mut gw, mut mg, mut gi, mut gc, mut ng) = (ids, npair as i32, gw as i32, maxg as i32, gid, gcol, ngp);
-        // SAFETY: mmq_moe_group(const int*, int, int, int, int*, int*, int*), 1 bloco de 1024.
-        unsafe { s.launch(self.group, Launch { grid: (1, 1, 1), block: (1024, 1, 1), smem: 0 }, &mut [arg!(ids), arg!(np), arg!(gw), arg!(mg), arg!(gi), arg!(gc), arg!(ng)]) }
+    /// Ordena os `npair` pares (ids de expert, 256 experts) por expert em `gcol` [npair] (colunas compactas) e monta os
+    /// tiles de ate `gw` colunas de um mesmo expert: gid/gcl [max_tiles], ngp [1] = tiles.
+    pub fn group(&self, s: &Stream, ids: u64, npair: usize, gw: usize, gid: u64, gcl: u64, gcol: u64, ngp: u64) -> king_cuda::Result<()> {
+        assert!(gw <= 128 && npair < 1 << 23, "mmq group: gw {gw} npair {npair}");
+        let (mut ids, mut np, mut gw, mut gi, mut gl, mut gc, mut ng) = (ids, npair as i32, gw as i32, gid, gcl, gcol, ngp);
+        // SAFETY: mmq_moe_group(const int*, int, int, int*, int*, int*, int*), 1 bloco de 1024.
+        unsafe { s.launch(self.group, Launch { grid: (1, 1, 1), block: (1024, 1, 1), smem: 0 }, &mut [arg!(ids), arg!(np), arg!(gw), arg!(gi), arg!(gl), arg!(gc), arg!(ng)]) }
     }
 }
 
@@ -191,7 +205,7 @@ mod tests {
                 mq.quant(&s, ty, xb.ptr, cols, cols, ncols, ncols, y.ptr, None, 0).unwrap();
                 for (j, split) in widths(ty).iter().flat_map(|&j| [(j, 1), (j, 3)]) {
                     s.memset(&dst, 0xff).unwrap();
-                    mq.launch(&s, ty, j, w.ptr, 0, rows, cols, y.ptr, ncols, ncols, dst.ptr, rows, 0, 0, 0, tmp.ptr, split, 0).unwrap();
+                    mq.launch(&s, ty, j, w.ptr, 0, rows, cols, y.ptr, ncols, ncols, dst.ptr, rows, None, 0, tmp.ptr, split, 0).unwrap();
                     let got = download(&s, &dst, ncols * rows).unwrap();
                     let e = rel(&got, &want);
                     eprintln!("{ty:?} ncols {ncols} J {j} split {split}: rel {e:.2e}");
@@ -226,9 +240,10 @@ mod tests {
             let e = rel(&download(&s, &dst, nc * rows).unwrap(), &want);
             assert!(e < 2e-2, "perm4: rel {e}");
         }
-        // MoE: 3 experts (gate_up IQ4_XS 256x512, down Q4_K 256x256 sobre swiglu), 5 tokens x 8 slots
+        // MoE: 3 experts (gate_up IQ4_XS 256x512, down Q4_K 256x256 sobre swiglu), 37 tokens x 8 slots, desequilibrados
+        // (o expert 1 com mais pares que um tile de 16 ou 32; o 2 com poucos), nas larguras de tile do prefill
         {
-            let (ne, nt, nu, k, ff) = (3usize, 5usize, 8usize, 512usize, 128usize); // nu = 8: o gather usa par >> 3
+            let (ne, nt, nu, k, ff) = (3usize, 37usize, 8usize, 512usize, 128usize); // nu = 8: o gather usa par >> 3
             let (tg, td) = (GgmlType::IQ4XS, GgmlType::Q4K);
             let gsrc: Vec<Vec<u8>> = (0..ne).map(|_| rand_mat(tg, 2 * ff, k, &mut r)).collect();
             let dsrc: Vec<Vec<u8>> = (0..ne).map(|_| rand_mat(td, 256, 256, &mut r)).collect();
@@ -236,7 +251,7 @@ mod tests {
             let dw = upload(&s, &dsrc.iter().flat_map(|m| repack(td, m, 256, 256).unwrap()).collect::<Vec<u8>>()).unwrap();
             // x pequeno: com x ~ 1 o swiglu passa de 1e5 e a soma do DS4 (half) estoura, como no llama.cpp
             let x: Vec<Vec<f32>> = (0..nt).map(|_| (0..k).map(|_| 0.01 * r.f()).collect()).collect();
-            let ids: Vec<i32> = (0..nt * nu).map(|p| ((p * 7 + p / 3) % ne) as i32).collect();
+            let ids: Vec<i32> = (0..nt * nu).map(|_| match r.u() % 16 { 0 => 2, 1..=4 => 0, _ => 1 }).collect();
             // referencia: por par, gate_up -> swiglu (ff) zerado ate 256 -> down
             let mut want = vec![0f32; nt * nu * 256];
             for p in 0..nt * nu {
@@ -246,31 +261,43 @@ mod tests {
                 h.resize(256, 0.0);
                 want[p * 256..][..256].copy_from_slice(&reference(td, &dsrc[e], 256, 256, &[h]));
             }
-            let g = 16;
-            let maxg = nt * nu / g + ne;
-            let (gid, gcol, ngp) = (DevBuf::new(maxg * 4).unwrap(), DevBuf::new(maxg * g * 4).unwrap(), DevBuf::new(4).unwrap());
+            let np = nt * nu;
             let idb = upload(&s, &ids).unwrap();
             let xb = upload(&s, &x.concat()).unwrap();
-            mq.group(&s, idb.ptr, nt * nu, g, maxg, gid.ptr, gcol.ptr, ngp.ptr).unwrap();
-            let yc = maxg * g;
-            let y = DevBuf::new(y_bytes(k, yc)).unwrap();
-            mq.quant(&s, tg, xb.ptr, k, k, yc, yc, y.ptr, Some((gcol.ptr, ngp.ptr, g)), 0).unwrap();
-            // a entrada do down precisa de K = 256: o swiglu de ff = 128 vai nas primeiras 128 posicoes, o resto e zero
-            let yy = DevBuf::new(yc * 2 * 256 * 4).unwrap();
-            s.memset(&yy, 0).unwrap();
-            mq.launch(&s, tg, g, gw_.ptr, packed_len(tg, 2 * ff, k), 2 * ff, k, y.ptr, yc, yc, yy.ptr, 2 * 256, gid.ptr, ngp.ptr, 0, 0, 1, 0).unwrap();
-            // [gate(128) up(128) | 0...]: move up para +256 para o swiglu com sw = 256 e gate zero-pad
-            let mut hv = download(&s, &yy, yc * 512).unwrap();
-            for c in 0..yc { let up: Vec<f32> = hv[c * 512 + ff..c * 512 + 2 * ff].to_vec(); for i in 0..ff { hv[c * 512 + ff + i] = 0.0; hv[c * 512 + 256 + i] = up[i]; } }
-            let hb = upload(&s, &hv).unwrap();
-            let y2 = DevBuf::new(y_bytes(256, yc)).unwrap();
-            mq.quant(&s, td, hb.ptr, 512, 256, yc, yc, y2.ptr, Some((0, ngp.ptr, g)), 256).unwrap();
-            let out = DevBuf::new(nt * nu * 256 * 4).unwrap();
-            s.memset(&out, 0xff).unwrap();
-            mq.launch(&s, td, g, dw.ptr, packed_len(td, 256, 256), 256, 256, y2.ptr, yc, yc, out.ptr, 256, gid.ptr, ngp.ptr, gcol.ptr, 0, 1, 0).unwrap();
-            let e = rel(&download(&s, &out, nt * nu * 256).unwrap(), &want);
-            eprintln!("moe agrupado: rel {e:.2e}");
-            assert!(e < 3e-2, "moe agrupado: rel {e}");
+            for g in [16usize, 32, 64, 128] {
+                let maxt = max_tiles(np, g);
+                let (gid, gcl, gcol, ngp) = (DevBuf::new(maxt * 4).unwrap(), DevBuf::new(maxt * 4).unwrap(), DevBuf::new(np * 4).unwrap(), DevBuf::new(4).unwrap());
+                mq.group(&s, idb.ptr, np, g, gid.ptr, gcl.ptr, gcol.ptr, ngp.ptr).unwrap();
+                // tiles: um expert por tile, colunas contiguas e todos os pares cobertos uma vez
+                let nt_ = download(&s, &ngp, 1).unwrap()[0].to_bits() as usize;
+                let (gi, gl, gc) = (download(&s, &gid, maxt).unwrap(), download(&s, &gcl, maxt).unwrap(), download(&s, &gcol, np).unwrap());
+                let mut seen = vec![0; np];
+                for t in 0..nt_ {
+                    let (e, c0, n) = (gi[t].to_bits() as usize, gl[t].to_bits() as usize >> 8, gl[t].to_bits() as usize & 255);
+                    assert!(n >= 1 && n <= g, "tile {t}: {n} colunas");
+                    for c in c0..c0 + n { let p = gc[c].to_bits() as usize; assert_eq!(ids[p] as usize, e); seen[p] += 1; }
+                }
+                assert!(seen.iter().all(|&v| v == 1) && nt_ <= maxt, "J {g}: pares cobertos {seen:?}");
+                let y = DevBuf::new(y_bytes(k, np)).unwrap();
+                mq.quant(&s, tg, xb.ptr, k, k, np, np, y.ptr, Some((gcol.ptr, 0, 0)), 0).unwrap();
+                let moe = Some((gid.ptr, gcl.ptr, ngp.ptr, maxt));
+                // a entrada do down precisa de K = 256: o swiglu de ff = 128 vai nas primeiras 128 posicoes, o resto e zero
+                let yy = DevBuf::new(np * 2 * 256 * 4).unwrap();
+                s.memset(&yy, 0).unwrap();
+                mq.launch(&s, tg, g, gw_.ptr, packed_len(tg, 2 * ff, k), 2 * ff, k, y.ptr, np, np, yy.ptr, 2 * 256, moe, 0, 0, 1, 0).unwrap();
+                // [gate(128) up(128) | 0...]: move up para +256 para o swiglu com sw = 256 e gate zero-pad
+                let mut hv = download(&s, &yy, np * 512).unwrap();
+                for c in 0..np { let up: Vec<f32> = hv[c * 512 + ff..c * 512 + 2 * ff].to_vec(); for i in 0..ff { hv[c * 512 + ff + i] = 0.0; hv[c * 512 + 256 + i] = up[i]; } }
+                let hb = upload(&s, &hv).unwrap();
+                let y2 = DevBuf::new(y_bytes(256, np)).unwrap();
+                mq.quant(&s, td, hb.ptr, 512, 256, np, np, y2.ptr, None, 256).unwrap();
+                let out = DevBuf::new(np * 256 * 4).unwrap();
+                s.memset(&out, 0xff).unwrap();
+                mq.launch(&s, td, g, dw.ptr, packed_len(td, 256, 256), 256, 256, y2.ptr, np, np, out.ptr, 256, moe, gcol.ptr, 0, 1, 0).unwrap();
+                let e = rel(&download(&s, &out, np * 256).unwrap(), &want);
+                eprintln!("moe J {g} ({nt_} tiles): rel {e:.2e}");
+                assert!(e < 3e-2, "moe J {g}: rel {e}");
+            }
         }
     }
 }

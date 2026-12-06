@@ -261,7 +261,7 @@ static __device__ __forceinline__ void load_tiles_iq4_xs(const char* w, int* x_t
 template <int J> static constexpr __device__ int rows_per_warp() { return J >= 48 && J % 16 == 0 ? 32 : 16; }
 
 template <int J, bool DS4>
-static __device__ __forceinline__ void vec_dot_q8_0_q8_1_mma(const int* __restrict__ x, const int* __restrict__ y, float* __restrict__ sum, const int k00) {
+static __device__ __forceinline__ void vec_dot_q8_0_q8_1_mma(const int* __restrict__ x, const int* __restrict__ y, float* __restrict__ sum, const int k00, const int jmax) {
     typedef tile<16, 8> tile_A;
     typedef tile<8, 8> tile_B;
     typedef tile<16, 8> tile_C;
@@ -294,6 +294,7 @@ static __device__ __forceinline__ void vec_dot_q8_0_q8_1_mma(const int* __restri
     }
 #pragma unroll
     for (int j0 = 0; j0 < J; j0 += ntx * tile_C::J) {
+        if (j0 >= jmax) break;  // colunas alem das do tile: sem mma
 #pragma unroll
         for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QI8_0) {
             tile_B B;
@@ -316,7 +317,7 @@ static __device__ __forceinline__ void vec_dot_q8_0_q8_1_mma(const int* __restri
 }
 
 template <int J>
-static __device__ __forceinline__ void vec_dot_q8_1_q8_1_mma(const int* __restrict__ x, const int* __restrict__ y, float* __restrict__ sum, const int k00) {
+static __device__ __forceinline__ void vec_dot_q8_1_q8_1_mma(const int* __restrict__ x, const int* __restrict__ y, float* __restrict__ sum, const int k00, const int jmax) {
     typedef tile<16, 8> tile_A;
     typedef tile<8, 8> tile_B;
     typedef tile<16, 8> tile_C;
@@ -348,6 +349,7 @@ static __device__ __forceinline__ void vec_dot_q8_1_q8_1_mma(const int* __restri
     }
 #pragma unroll
     for (int j0 = 0; j0 < J; j0 += ntx * tile_C::J) {
+        if (j0 >= jmax) break;  // colunas alem das do tile: sem mma
 #pragma unroll
         for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QI8_1) {
             tile_B B;
@@ -373,7 +375,7 @@ static __device__ __forceinline__ void vec_dot_q8_1_q8_1_mma(const int* __restri
 }
 
 template <int J>
-static __device__ __forceinline__ void vec_dot_q6_K_q8_1_mma(const int* __restrict__ x, const int* __restrict__ y, float* __restrict__ sum, const int k00) {
+static __device__ __forceinline__ void vec_dot_q6_K_q8_1_mma(const int* __restrict__ x, const int* __restrict__ y, float* __restrict__ sum, const int k00, const int jmax) {
     typedef tile<16, 4> tile_A;
     typedef tile<8, 4> tile_B;
     typedef tile<16, 8> tile_C;
@@ -416,6 +418,7 @@ static __device__ __forceinline__ void vec_dot_q6_K_q8_1_mma(const int* __restri
     }
 #pragma unroll
     for (int j0 = 0; j0 < J; j0 += ntx * tile_C::J) {
+        if (j0 >= jmax) break;
         float tmp[ntx][tile_C::ne] = {{0.0f}};
 #pragma unroll
         for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += 8) {
@@ -449,15 +452,15 @@ static __device__ __forceinline__ void vec_dot_q6_K_q8_1_mma(const int* __restri
 // ------------------------------------------------------------------------------------------ kernel (mmq.cuh)
 template <int TY> struct T_;
 template <> struct T_<8>  { template <int J> static __device__ __forceinline__ void load(const char* w, int* t, int r, int im, int ur, int kb) { load_tiles_q8_0(w, t, r, im, ur, kb); }
-                            template <int J> static __device__ __forceinline__ void dot(const int* x, const int* y, float* s, int k) { vec_dot_q8_0_q8_1_mma<J, false>(x, y, s, k); } };
+                            template <int J> static __device__ __forceinline__ void dot(const int* x, const int* y, float* s, int k, int jm) { vec_dot_q8_0_q8_1_mma<J, false>(x, y, s, k, jm); } };
 template <> struct T_<23> { template <int J> static __device__ __forceinline__ void load(const char* w, int* t, int r, int im, int ur, int kb) { load_tiles_iq4_xs(w, t, r, im, ur, kb); }
-                            template <int J> static __device__ __forceinline__ void dot(const int* x, const int* y, float* s, int k) { vec_dot_q8_0_q8_1_mma<J, false>(x, y, s, k); } };
+                            template <int J> static __device__ __forceinline__ void dot(const int* x, const int* y, float* s, int k, int jm) { vec_dot_q8_0_q8_1_mma<J, false>(x, y, s, k, jm); } };
 template <> struct T_<12> { template <int J> static __device__ __forceinline__ void load(const char* w, int* t, int r, int im, int ur, int kb) { load_tiles_q4_K(w, t, r, im, ur, kb); }
-                            template <int J> static __device__ __forceinline__ void dot(const int* x, const int* y, float* s, int k) { vec_dot_q8_1_q8_1_mma<J>(x, y, s, k); } };
+                            template <int J> static __device__ __forceinline__ void dot(const int* x, const int* y, float* s, int k, int jm) { vec_dot_q8_1_q8_1_mma<J>(x, y, s, k, jm); } };
 template <> struct T_<13> { template <int J> static __device__ __forceinline__ void load(const char* w, int* t, int r, int im, int ur, int kb) { load_tiles_q5_K(w, t, r, im, ur, kb); }
-                            template <int J> static __device__ __forceinline__ void dot(const int* x, const int* y, float* s, int k) { vec_dot_q8_1_q8_1_mma<J>(x, y, s, k); } };
+                            template <int J> static __device__ __forceinline__ void dot(const int* x, const int* y, float* s, int k, int jm) { vec_dot_q8_1_q8_1_mma<J>(x, y, s, k, jm); } };
 template <> struct T_<14> { template <int J> static __device__ __forceinline__ void load(const char* w, int* t, int r, int im, int ur, int kb) { load_tiles_q6_K(w, t, r, im, ur, kb); }
-                            template <int J> static __device__ __forceinline__ void dot(const int* x, const int* y, float* s, int k) { vec_dot_q6_K_q8_1_mma<J>(x, y, s, k); } };
+                            template <int J> static __device__ __forceinline__ void dot(const int* x, const int* y, float* s, int k, int jm) { vec_dot_q6_K_q8_1_mma<J>(x, y, s, k, jm); } };
 
 // write_back_mma: a coluna j vai para dst[ids[j]*ldd + linha] (ids[j] < 0: pula); perm4 != 0 desfaz a permutacao do
 // hc_up fundido (linha e*4+s do peso = linha s*perm4+e da saida).
@@ -469,6 +472,7 @@ static __device__ __forceinline__ void write_back(const float* __restrict__ sum,
     const int i0 = (threadIdx.y / ntx) * (ntx * tile_C::I);
 #pragma unroll
     for (int j0 = 0; j0 < J; j0 += ntx * tile_C::J) {
+        if (j0 >= j_sup) break;
 #pragma unroll
         for (int n = 0; n < ntx; ++n) {
 #pragma unroll
@@ -487,13 +491,15 @@ static __device__ __forceinline__ void write_back(const float* __restrict__ sum,
     }
 }
 
-// grid (tiles de coluna, tiles de 128 linhas, split K). y = [K/128][ycols][block_q8_1_mmq].
-// gid != 0 (MoE): o tile de coluna jt usa a matriz gid[jt] (w + gid*mat_bytes); tiles >= *ngp saem logo.
+// grid (tiles de coluna, tiles de 128 linhas, split K); com gid, (tiles de linha, tiles de coluna, split K). y = [K/128][ycols][block_q8_1_mmq].
+// gid != 0 (MoE): o tile de coluna jt usa a matriz gid[jt] (w + gid*mat_bytes) e as colunas compactas
+// gcl[jt] >> 8 .. + (gcl[jt] & 255) do y (as do expert; o resto do tile le colunas vizinhas e nao e escrito);
+// tiles >= *ngp saem logo.
 // cmap != 0: coluna compacta c -> coluna de saida cmap[c] (< 0 pula). Com gridDim.z > 1 cada fatia de K escreve
 // tmp[z][col][rows] (sem cmap/perm4) e `mmq_reduce` soma.
-template <int TY, int J>
+template <int TY, int J, bool MOE>
 static __device__ __forceinline__ void mmq_body(const char* __restrict__ w, long long mat_bytes, const int* __restrict__ y, float* __restrict__ dst,
-        int ldd, int rows, int u_row, int nkb, int ncols, int ycols, const int* __restrict__ gid, const int* __restrict__ ngp,
+        int ldd, int rows, int u_row, int nkb, int ncols, int ycols, const int* __restrict__ gid, const int* __restrict__ gcl, const int* __restrict__ ngp,
         const int* __restrict__ cmap, float* __restrict__ tmp, int perm4) {
     constexpr int QK = KL<TY>::QK;
     extern __shared__ int data_mul_mat_q[];
@@ -501,13 +507,15 @@ static __device__ __forceinline__ void mmq_body(const char* __restrict__ w, long
     int* tile_y = data_mul_mat_q + J;
     constexpr int YPAD = (J * MMQ_TILE_Y_K + NWARPS * WARP - 1) / (NWARPS * WARP) * (NWARPS * WARP);
     int* tile_x = tile_y + YPAD;
-    const int jt = blockIdx.x, it = blockIdx.y, z = blockIdx.z, S = gridDim.z;
-    if (gid) {
+    // MoE: tiles de linha mais internos (blocos vizinhos dividem o y do grupo na L2)
+    const int jt = MOE ? blockIdx.y : blockIdx.x, it = MOE ? blockIdx.x : blockIdx.y, z = blockIdx.z, S = gridDim.z;
+    int col_low = jt * J, j_sup = min(J, ncols - col_low);
+    if (MOE) {
         if (jt >= *ngp) return;
         w += (long long)gid[jt] * mat_bytes;
+        col_low = gcl[jt] >> 8;
+        j_sup = gcl[jt] & 255;
     }
-    const int col_low = jt * J;
-    const int j_sup = min(J, ncols - col_low);
     const int tid = threadIdx.y * WARP + threadIdx.x;
     for (int j = tid; j < J; j += NWARPS * WARP) ids[j] = j >= j_sup ? -1 : (S > 1 || !cmap) ? col_low + j : cmap[col_low + j];
     __syncthreads();
@@ -518,6 +526,7 @@ static __device__ __forceinline__ void mmq_body(const char* __restrict__ w, long
     float sum[J * MMQ_I / (NWARPS * WARP)] = {0.0f};
     constexpr int sz = sizeof(block_q8_1_mmq) / sizeof(int);
     const int* yb = y + col_low * sz;
+    const int yl = min(J, (j_sup + 15) & ~15) * MMQ_TILE_Y_K;  // ints do y lidos: colunas do tile, de 16 em 16
     for (int kit = k0; kit < k1; ++kit) {
         const int kb0 = kit * blocks_per_iter;
         T_<TY>::template load<J>(w, tile_x, row0, i_max, u_row, kb0);
@@ -526,22 +535,22 @@ static __device__ __forceinline__ void mmq_body(const char* __restrict__ w, long
 #pragma unroll
             for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += NWARPS * WARP) {
                 const int l = l0 + tid;
-                if (l0 + NWARPS * WARP <= J * MMQ_TILE_Y_K || l < J * MMQ_TILE_Y_K) tile_y[l] = by0[l];
+                if (MOE ? l < yl : l0 + NWARPS * WARP <= J * MMQ_TILE_Y_K || l < J * MMQ_TILE_Y_K) tile_y[l] = by0[l];
             }
         }
         __syncthreads();
-        T_<TY>::template dot<J>(tile_x, tile_y, sum, 0);
+        T_<TY>::template dot<J>(tile_x, tile_y, sum, 0, MOE ? j_sup : J);  // denso: J constante, sem o teste no laco
         __syncthreads();
         {
             const int* by0 = yb + (long long)ycols * ((kb0 * QK / QK8_1_MMQ) * sz + sz);
 #pragma unroll
             for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += NWARPS * WARP) {
                 const int l = l0 + tid;
-                if (l0 + NWARPS * WARP <= J * MMQ_TILE_Y_K || l < J * MMQ_TILE_Y_K) tile_y[l] = by0[l];
+                if (MOE ? l < yl : l0 + NWARPS * WARP <= J * MMQ_TILE_Y_K || l < J * MMQ_TILE_Y_K) tile_y[l] = by0[l];
             }
         }
         __syncthreads();
-        T_<TY>::template dot<J>(tile_x, tile_y, sum, MMQ_TILE_NE_K);
+        T_<TY>::template dot<J>(tile_x, tile_y, sum, MMQ_TILE_NE_K, MOE ? j_sup : J);
         __syncthreads();
     }
     if (S > 1) write_back<J>(sum, ids, tmp + (long long)z * ncols * rows, rows, row0, i_max, j_sup, 0);
@@ -549,15 +558,18 @@ static __device__ __forceinline__ void mmq_body(const char* __restrict__ w, long
 }
 
 #define MMQ_ARGS const char* w, long long mat_bytes, const int* y, float* dst, int ldd, int rows, int u_row, int nkb, int ncols, \
-    int ycols, const int* gid, const int* ngp, const int* cmap, float* tmp, int perm4
-#define MMQ_PASS w, mat_bytes, y, dst, ldd, rows, u_row, nkb, ncols, ycols, gid, ngp, cmap, tmp, perm4
+    int ycols, const int* gid, const int* gcl, const int* ngp, const int* cmap, float* tmp, int perm4
+#define MMQ_PASS w, mat_bytes, y, dst, ldd, rows, u_row, nkb, ncols, ycols, gid, gcl, ngp, cmap, tmp, perm4
 #define MMQ_K(NAME, TY, J) \
-    extern "C" __global__ void __launch_bounds__(NWARPS * WARP, 1) mmq_##NAME##_j##J(MMQ_ARGS) { mmq_body<TY, J>(MMQ_PASS); }
+    extern "C" __global__ void __launch_bounds__(NWARPS * WARP, 1) mmq_##NAME##_j##J(MMQ_ARGS) { mmq_body<TY, J, false>(MMQ_PASS); }
+// _m: variante MoE (tiles por expert do mmq_moe_group; mma e y so nas colunas do tile)
+#define MMQ_KM(NAME, TY, J) MMQ_K(NAME, TY, J) \
+    extern "C" __global__ void __launch_bounds__(NWARPS * WARP, 1) mmq_##NAME##_m##J(MMQ_ARGS) { mmq_body<TY, J, true>(MMQ_PASS); }
 MMQ_K(q8_0, 8, 32) MMQ_K(q8_0, 8, 64) MMQ_K(q8_0, 8, 128)
 MMQ_K(q5_k, 13, 32) MMQ_K(q5_k, 13, 64) MMQ_K(q5_k, 13, 128)
 MMQ_K(q6_k, 14, 32) MMQ_K(q6_k, 14, 64) MMQ_K(q6_k, 14, 128)
-MMQ_K(iq4_xs, 23, 16) MMQ_K(iq4_xs, 23, 32) MMQ_K(iq4_xs, 23, 64)
-MMQ_K(q4_k, 12, 16) MMQ_K(q4_k, 12, 32) MMQ_K(q4_k, 12, 64)
+MMQ_KM(iq4_xs, 23, 16) MMQ_KM(iq4_xs, 23, 32) MMQ_KM(iq4_xs, 23, 64) MMQ_KM(iq4_xs, 23, 128)
+MMQ_KM(q4_k, 12, 16) MMQ_KM(q4_k, 12, 32) MMQ_KM(q4_k, 12, 64) MMQ_KM(q4_k, 12, 128)
 
 // dst[col*ldd + perm(r)] = soma das S fatias tmp[z][col][r]. grid (ceil(rows/256), ncols).
 extern "C" __global__ void mmq_reduce(const float* __restrict__ tmp, int S, int ncols, int rows, float* __restrict__ dst, int ldd, int perm4) {
@@ -626,21 +638,23 @@ static __device__ __forceinline__ void quant_body(const float* __restrict__ x, i
 extern "C" __global__ void __launch_bounds__(128) mmq_quant_d4(QARGS) { quant_body<false>(x, ldx, gcol, gshift, ngp, gw, sw, K, ycols, vy); }
 extern "C" __global__ void __launch_bounds__(128) mmq_quant_ds4(QARGS) { quant_body<true>(x, ldx, gcol, gshift, ngp, gw, sw, K, ycols, vy); }
 
-// ------------------------------------------------------------------------------------------ MoE: grupos de gw colunas por expert
-// Como pf_moe_group (prefill.cu) com grupos de `gw`: gid[g] = expert, gcol[gw*g + c] = par (token*8 + slot) ou -1, *ngp = grupos.
-// Preenche gcol com -1 ate maxg*gw. 1 bloco de 1024.
-extern "C" __global__ void __launch_bounds__(1024) mmq_moe_group(const int* ids, int npair, int gw, int maxg, int* gid, int* gcol, int* ngp) {
-    __shared__ int cnt[256], off[256], fill[256], ngs;
+// ------------------------------------------------------------------------------------------ MoE: tiles por expert
+// Os npair pares (token*8 + slot, ids[p] = expert) ordenados por expert em gcol (colunas compactas, sem enchimento) e
+// os tiles de ate gw colunas de um mesmo expert: gid[g] = expert, gcl[g] = coluna inicial << 8 | colunas, *ngp = tiles
+// (<= npair/gw + 256). A ordem dentro de um expert depende dos atomicos; cada coluna e calculada sozinha, entao o
+// resultado nao muda. 1 bloco de 1024.
+extern "C" __global__ void __launch_bounds__(1024) mmq_moe_group(const int* ids, int npair, int gw, int* gid, int* gcl, int* gcol, int* ngp) {
+    __shared__ int cnt[256], off[256], toff[256], fill[256];
     const int tid = threadIdx.x;
     if (tid < 256) { cnt[tid] = 0; fill[tid] = 0; }
     __syncthreads();
     for (int p = tid; p < npair; p += 1024) atomicAdd(cnt + ids[p], 1);
     __syncthreads();
-    if (tid == 0) { int g = 0; for (int e = 0; e < 256; e++) { off[e] = g; g += (cnt[e] + gw - 1) / gw; } ngs = g; *ngp = g; }
+    if (tid == 0) { int c = 0, g = 0; for (int e = 0; e < 256; e++) { off[e] = c; toff[e] = g; c += cnt[e]; g += (cnt[e] + gw - 1) / gw; } *ngp = g; }
     __syncthreads();
-    for (int c = tid; c < maxg * gw; c += 1024) gcol[c] = -1;
-    if (tid < 256) { const int n = cnt[tid], g0 = off[tid]; for (int k = 0; k < (n + gw - 1) / gw; k++) gid[g0 + k] = tid; }
-    for (int g = ngs + tid; g < maxg; g += 1024) gid[g] = 0;
-    __syncthreads();
-    for (int p = tid; p < npair; p += 1024) { const int ex = ids[p]; gcol[gw * off[ex] + atomicAdd(fill + ex, 1)] = p; }
+    if (tid < 256) {
+        const int n = cnt[tid];
+        for (int k = 0; k * gw < n; k++) { gid[toff[tid] + k] = tid; gcl[toff[tid] + k] = (off[tid] + k * gw) << 8 | min(gw, n - k * gw); }
+    }
+    for (int p = tid; p < npair; p += 1024) { const int ex = ids[p]; gcol[off[ex] + atomicAdd(fill + ex, 1)] = p; }
 }

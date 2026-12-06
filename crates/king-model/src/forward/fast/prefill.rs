@@ -3,7 +3,7 @@
 //! Por bloco, camada a camada, o forward de um token (`flayer` do fast.rs) com T colunas:
 //! - densos, HC, shared e experts em MMQ (`crate::mmq`, tensor cores int8 portados do llama.cpp; experts em grupos de 16
 //!   pares por expert); `QR_MMQ=0` volta ao `Fast::gemv_t` / `group4`. Roteador F32 em `pf_sgemm_nt`;
-//! - GDN: `gdn_decode_t` (a recorrencia de T tokens dentro do kernel, sem retratos);
+//! - GDN: `gdn_decode_t` (a recorrencia de T tokens dentro do kernel);
 //! - atencao: `prep_t` grava K/V das T posicoes, depois `pf_attn` (prefill.cu): causal, um bloco por (cabeca kv, token);
 //! - QSA (King Engine com o indexer ligado): k_raw, pools que fecham, anel e, acima de 2048, top-512 pools + cauda por token,
 //!   com a mesma conta do s6.cu. O estado do indexer fica como o decode token a token deixaria.
@@ -147,7 +147,7 @@ impl<'g> Model<'g> {
             for il in 0..N_LAYER {
                 if il == self.ple_il {
                     s.copy_htod(&w.bb, &emb).map_err(e)?;
-                    self.ple.step_t(s, w.r.ptr, w.bb.ptr, w.big.ptr, Ws::at(&w.big, w.t * 8192), t, 0)?;
+                    self.ple.step_t(s, w.r.ptr, w.bb.ptr, w.big.ptr, Ws::at(&w.big, w.t * 8192), t)?;
                     self.tick(&w, 8)?;
                 }
                 self.pf_layer(fw, &w, il, t, pos0, qsa)?;
@@ -253,7 +253,7 @@ impl<'g> Model<'g> {
                 self.pmm(fw, w, ba, w.a.ptr, N_EMBD, w.ba.ptr, t, 0)?;
                 self.tick(w, 1)?;
                 let st = self.gdn[il].as_ref().unwrap();
-                gdn_decode_t(&self.gdn_k, s, gw, st, Ws::at(&w.big, tt * 12288), bo, w.big.ptr, w.ba.ptr, by, t, 0, 0).map_err(e)?;
+                gdn_decode_t(&self.gdn_k, s, gw, st, Ws::at(&w.big, tt * 12288), bo, w.big.ptr, w.ba.ptr, by, t).map_err(e)?;
                 self.tick(w, 2)?;
                 self.pmm(fw, w, out, by, 4096, w.y.ptr, t, 0)?;
                 self.tick(w, 1)?;

@@ -212,8 +212,8 @@ impl PleGpu {
     }
 
     /// `step_dev` para `t` tokens num so passe (F6b): `emb` [t][2048], `r` [t][8192] (cada token com o seu R, em ordem), `key`
-    /// [t][8192] e `value` [t][2048] sao scratch; `snap` [t-1][9][8192] recebe o historico depois de cada token menos o ultimo.
-    pub fn step_t(&self, s: &Stream, r: u64, emb: u64, key: u64, value: u64, t: usize, snap: u64) -> Res<()> {
+    /// [t][8192] e `value` [t][2048] sao scratch.
+    pub fn step_t(&self, s: &Stream, r: u64, emb: u64, key: u64, value: u64, t: usize) -> Res<()> {
         let ch = N_EMBD * HC;
         unsafe {
             let (mut w, mut x, mut y, mut n_out, mut n_in) = (self.key_w.ptr, emb, key, ch as i32, (PLE_ROW * N_HEADS) as i32);
@@ -222,11 +222,11 @@ impl PleGpu {
             w = self.val_w.ptr; y = value; n_out = N_EMBD as i32;
             s.launch(self.mv_t, Launch { grid: ((n_out as u32).div_ceil(8), t as u32, 1), block: (256, 1, 1), smem: 0 },
                      &mut [arg!(w), arg!(x), arg!(y), arg!(n_in), arg!(n_out)]).map_err(e)?;
-            let (mut rp, mut kp, mut vp, mut nk, mut nq, mut nc, mut cw, mut h, mut go, mut gd, mut co, mut eps, mut nt, mut sn) =
+            let (mut rp, mut kp, mut vp, mut nk, mut nq, mut nc, mut cw, mut h, mut go, mut gd, mut co, mut eps, mut nt) =
                 (r, key, value, self.nk.ptr, self.nq.ptr, self.nc.ptr, self.conv_w.ptr,
-                 self.hist.ptr, self.gate.ptr, self.gated.ptr, self.conv.ptr, self.eps, t as i32, snap);
+                 self.hist.ptr, self.gate.ptr, self.gated.ptr, self.conv.ptr, self.eps, t as i32);
             s.launch(self.inj_t, Launch { grid: (HC as u32, 1, 1), block: (512, 1, 1), smem: 0 },
-                     &mut [arg!(rp), arg!(kp), arg!(vp), arg!(nk), arg!(nq), arg!(nc), arg!(cw), arg!(h), arg!(go), arg!(gd), arg!(co), arg!(eps), arg!(nt), arg!(sn)])
+                     &mut [arg!(rp), arg!(kp), arg!(vp), arg!(nk), arg!(nq), arg!(nc), arg!(cw), arg!(h), arg!(go), arg!(gd), arg!(co), arg!(eps), arg!(nt)])
                 .map_err(e)?;
         }
         Ok(())

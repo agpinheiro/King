@@ -122,7 +122,8 @@ pub(super) struct S6 { _m: Module, f: Function, fl: Function, fi: Function, fpoo
                       /// Por camada: (linhas BF16, normas, anel + pooled) do indexer QSA (para o prefill em lote).
                       pub(super) ix: Vec<Option<[u64; 3]>>, lp: DevBuf, acc: DevBuf, ctr0: DevBuf, err: DevBuf, scr: DevBuf, dbg: DevBuf, tl: Option<DevBuf>, _cols: Vec<DevBuf>,
                       epoch: Cell<u32>, flags: i32, eps: f32, max_ctx: u32, nht: u32, ly: Layout,
-                      /// QR_S6_PROF=1: soma dos trechos (ns, media dos 64 SMs trabalhadores) por (tipo de camada, carimbo) e tokens
+                      /// QR_S6_PROF=1: soma dos trechos (ns) por (grupo, tipo de camada, carimbo) e tokens; grupo 0 = media dos 64
+                      /// donos, 1 = media dos aux
                       prof: RefCell<(Vec<f64>, u64)> }
 
 /// Um tile por colunas: 32 lanes x [16 B | 16 B | f16 d], cada lane = um bloco Q8_0 (linha, bloco de 32 colunas) cru do
@@ -267,7 +268,7 @@ impl<'g> Model<'g> {
         if free < MIN_FREE { return Err(format!("S6: sobram {} MiB de VRAM (tinha {} antes das copias por colunas); o minimo e 1536", free >> 20, free0 >> 20)); }
         Ok(S6 { _m: m, f, fl, fi, fpool, qsa, ix, lp: d_lp, acc, ctr0, err, scr, dbg, tl, _cols: cols, epoch: Cell::new(0), flags, eps,
                 max_ctx: self.kv.iter().flatten().next().map_or(0, |k| k.max_ctx) as u32, nht: (fw.head_out.rows / 4) as u32, ly,
-                prof: RefCell::new((vec![0f64; 3 * NST], 0)) })
+                prof: RefCell::new((vec![0f64; 6 * NST + ly.nsm], 0)) })
     }
 
     /// Um passo pelo motor S6: embedding (kernel existente), UM lancamento (40 camadas + PLE + cabeca), argmax.
@@ -345,17 +346,25 @@ impl<'g> Model<'g> {
             s.copy_dtoh(&mut st, tl).map_err(e)?;
             s.sync().map_err(e)?;
             let mut a = k.prof.borrow_mut();
-            for sm in 0..NWK {
+            for sm in 0..k.ly.nsm {
                 let at = |l: usize, i: usize| st[(sm * (NLAY + 1) + l) * NST + i];
+                let (gr, cnt) = if sm < NWK { (0, NWK) } else { (3, k.ly.nsm - NWK) };   // donos | aux
                 let mut prev = at(0, 0);
                 for l in 0..=NLAY {
                     let ty = if l == NLAY { 2 } else { usize::from(l % 4 == 3) };
                     for &i in if l == NLAY { &SEQ[..8] } else { &SEQ[..] } {
                         let v = at(l, i);
-                        a.0[ty * NST + i] += v.wrapping_sub(prev) as i32 as f64 / NWK as f64;
+                        if v == 0 { continue; }   // carimbo que este SM nao grava (aux: top-k e gate/up dos experts)
+                        a.0[(gr + ty) * NST + i] += v.wrapping_sub(prev) as i32 as f64 / cnt as f64;
                         prev = v;
                     }
                 }
+            }
+            // atraso de cada SM no fim do MoE (carimbo 22) contra o primeiro dono, somado nas 40 camadas
+            for l in 0..NLAY {
+                let t22 = |sm: usize| st[(sm * (NLAY + 1) + l) * NST + 22];
+                let first = (0..NWK).map(|sm| t22(sm)).min_by_key(|&v| v.wrapping_sub(t22(0)) as i32).unwrap();
+                for sm in 0..k.ly.nsm { a.0[6 * NST + sm] += t22(sm).wrapping_sub(first) as i32 as f64; }
             }
             a.1 += 1;
         }
@@ -382,15 +391,22 @@ impl Drop for S6 {
         let a = self.prof.borrow();
         if self.tl.is_none() || a.1 == 0 { return; }
         let n = a.1 as f64;
-        let tot: f64 = a.0.iter().sum::<f64>() / n / 1e3;
-        eprintln!("perfil S6 ({} tokens, media dos 64 SMs trabalhadores): {tot:.0} us por token dentro do lancamento; us por token e % por trecho", a.1);
-        eprintln!("  {:>9} {:>9} {:>8} {:>6}  trecho", "30 GDN", "10 atenc.", "cabeca", "%");
+        let tot: f64 = a.0[..3 * NST].iter().sum::<f64>() / n / 1e3;
+        eprintln!("perfil S6 ({} tokens, media dos 64 donos; aux = media dos auxiliares, as 40 camadas + cabeca): {tot:.0} us por token dentro do lancamento; us por token e % por trecho", a.1);
+        eprintln!("  {:>9} {:>9} {:>8} {:>6} {:>8}  trecho", "30 GDN", "10 atenc.", "cabeca", "%", "aux");
         for &i in &SEQ {
-            let v: Vec<f64> = (0..3).map(|t| a.0[t * NST + i] / n / 1e3).collect();
-            eprintln!("  {:9.1} {:9.1} {:8.1} {:6.2}  {}", v[0], v[1], v[2], v.iter().sum::<f64>() / tot * 100.0, NAMES[i]);
+            let v: Vec<f64> = (0..6).map(|t| a.0[t * NST + i] / n / 1e3).collect();
+            eprintln!("  {:9.1} {:9.1} {:8.1} {:6.2} {:8.1}  {}", v[0], v[1], v[2], v[..3].iter().sum::<f64>() / tot * 100.0, v[3..].iter().sum::<f64>(), NAMES[i]);
         }
-        let v: Vec<f64> = (0..3).map(|t| a.0[t * NST..(t + 1) * NST].iter().sum::<f64>() / n / 1e3).collect();
-        eprintln!("  {:9.1} {:9.1} {:8.1} 100.00  total", v[0], v[1], v[2]);
+        let v: Vec<f64> = (0..6).map(|t| a.0[t * NST..(t + 1) * NST].iter().sum::<f64>() / n / 1e3).collect();
+        eprintln!("  {:9.1} {:9.1} {:8.1} 100.00 {:8.1}  total", v[0], v[1], v[2], v[3..].iter().sum::<f64>());
+        // atraso no fim do MoE (us por token, soma das 40 camadas) contra o primeiro dono: por SM e por posicao p no expert
+        let late: Vec<f64> = a.0[6 * NST..].iter().map(|x| x / n / 1e3).collect();
+        let mut o: Vec<(usize, f64)> = late[..NWK].iter().copied().enumerate().collect();
+        o.sort_by(|x, y| y.1.partial_cmp(&x.1).unwrap());
+        let byp: Vec<String> = (0..8).map(|p| format!("{:.0}", (0..8).map(|e| late[e * 8 + p]).sum::<f64>() / 8.0)).collect();
+        eprintln!("atraso no fim do MoE (us/token): donos media {:.0}, max {:.0} (SM {}), por p [{}]; aux {:?}", late[..NWK].iter().sum::<f64>() / NWK as f64, o[0].1, o[0].0,
+                  byp.join(" "), late[NWK..].iter().map(|x| *x as i64).collect::<Vec<_>>());
     }
 }
 

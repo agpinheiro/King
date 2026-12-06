@@ -79,23 +79,36 @@ extern "C" __global__ void gdn_norm(const float* o, const float* z, const float*
 
 // T tokens por lancamento (prefill). Mesma aritmetica, por elemento, que gdn_conv/gdn_delta_b (estado e saidas iguais
 // bit a bit aos de T chamadas de 1 token), reorganizada para nao serializar em memoria:
-//  - gdn_conv_t: a janela de 4 entradas de cada canal fica em registradores; qkv: stride 12288 por token; c [T][8192];
+//  - gdn_conv_t: um thread por (canal, grupo de 32 tokens), entradas anteriores ao lote vindas do estado; gdn_conv_st_t
+//    grava o estado novo depois (as 3 ultimas entradas);
 //  - gdn_prep_t: q e k normados no lugar (c) e ba [T][64] trocado por (beta | decaimento), em paralelo sobre os tokens;
-//  - gdn_delta_t: cada warp guarda as suas 4 colunas de S em registradores durante os T tokens.
-extern "C" __global__ void __launch_bounds__(64) gdn_conv_t(const float* __restrict__ qkv, float* __restrict__ conv_state,
+//  - gdn_delta_t: cada warp guarda as suas 4 colunas de S em registradores durante os T tokens; as entradas de 16 tokens
+//    por vez passam pela smem do bloco.
+// qkv: stride 12288 por token; c [T][8192]. grid (NCH / 64, ceil(T / 32)), 64 threads.
+extern "C" __global__ void __launch_bounds__(64) gdn_conv_t(const float* __restrict__ qkv, const float* __restrict__ conv_state,
                                                            const float* __restrict__ conv_w, float* __restrict__ out, int nt) {
-    int ch = blockIdx.x * blockDim.x + threadIdx.x;
+    const int ch = blockIdx.x * blockDim.x + threadIdx.x, i0 = blockIdx.y * 32, i1 = min(nt, i0 + 32);
     if (ch >= NCH) return;
     const float* w = conv_w + ch * 4;
     const float w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3];
-    float x0 = conv_state[ch * 3], x1 = conv_state[ch * 3 + 1], x2 = conv_state[ch * 3 + 2];
+    auto x = [&](int i) { return i >= 0 ? qkv[(size_t)i * 12288 + ch] : conv_state[ch * 3 + 3 + i]; };
+    float x0 = x(i0 - 3), x1 = x(i0 - 2), x2 = x(i0 - 1);
 #pragma unroll 8
-    for (int i = 0; i < nt; i++) {
+    for (int i = i0; i < i1; i++) {
         const float x3 = qkv[(size_t)i * 12288 + ch];
         out[(size_t)i * NCH + ch] = silu(w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3);
         x0 = x1; x1 = x2; x2 = x3;
     }
-    conv_state[ch * 3] = x0; conv_state[ch * 3 + 1] = x1; conv_state[ch * 3 + 2] = x2;
+}
+// Estado da conv depois de T tokens: as 3 ultimas entradas (com T < 3, parte vem do estado antigo). grid NCH / 256.
+extern "C" __global__ void gdn_conv_st_t(const float* __restrict__ qkv, float* conv_state, int nt) {
+    const int ch = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ch >= NCH) return;
+    float v[3];
+#pragma unroll
+    for (int j = 0; j < 3; j++) { const int i = nt - 3 + j; v[j] = i >= 0 ? qkv[(size_t)i * 12288 + ch] : conv_state[ch * 3 + 3 + i]; }
+#pragma unroll
+    for (int j = 0; j < 3; j++) conv_state[ch * 3 + j] = v[j];
 }
 // grid (NK, T), 128 threads: normas de q e k da cabeca k `hk` (block_sum como no gdn_delta_b) e beta/decaimento das
 // cabecas hk e hk + NK.
@@ -116,53 +129,82 @@ extern "C" __global__ void gdn_prep_t(float* c, float* ba, const float* dt_bias,
         b[h] = beta; b[NH + h] = expf(sp * ssm_a[h]);
     }
 }
-// grid (8 grupos de 16 colunas, 32 heads), block 128 (4 warps; cada warp 4 colunas). c e ba ja passaram por gdn_prep_t.
-extern "C" __global__ void __launch_bounds__(128) gdn_delta_t(const float* __restrict__ c, const float* __restrict__ ba, float* S,
-                                                             float* __restrict__ o, int nt) {
-    const int h = blockIdx.y, hk = h % NK, w = threadIdx.x >> 5, l = threadIdx.x & 31, col0 = blockIdx.x * 16 + w * 4;
-    float sv[4][4];
+// c e ba ja passaram por gdn_prep_t. 8 lanes por coluna de S: a lane s guarda os elementos i = l + 32 m das "lanes
+// virtuais" l = s + 8 k (k, m < 4) do gdn_delta_b e refaz a mesma arvore de somas dele (xor 16 e 8 dentro da lane,
+// 4, 2 e 1 por shuffle), entao saida e estado saem iguais bit a bit com menos shuffles por token. As entradas de DT_TOK
+// tokens por vez passam pela smem do bloco (q e k transpostos: [s][j] = elemento s + 8 j).
+// grid (128 / DT_COLS, 32 heads), DT_COLS * 8 threads.
+#define DT_TOK 16
+#define DT_COLS 16
+extern "C" __global__ void __launch_bounds__(DT_COLS * 8) gdn_delta_t(const float* __restrict__ c, const float* __restrict__ ba, float* S,
+                                                                     float* __restrict__ o, int nt) {
+    __shared__ __align__(16) float sq[DT_TOK][D], sk[DT_TOK][D], sv_[DT_TOK][DT_COLS], sbd[DT_TOK][2];
+    const int h = blockIdx.y, hk = h % NK, tid = threadIdx.x, s = tid & 7, cb = blockIdx.x * DT_COLS, col = cb + (tid >> 3);
+    float st[4][4];   // st[k][m] = S[col][i = s + 8 k + 32 m]
+    float* Sc = S + ((size_t)h * D + col) * D;
 #pragma unroll
-    for (int j = 0; j < 4; j++)
+    for (int k = 0; k < 4; k++)
 #pragma unroll
-        for (int m = 0; m < 4; m++) sv[j][m] = S[((size_t)h * D + col0 + j) * D + l + 32 * m];
-    float q[4], k[4], v[4], beta, d;
-    auto ld = [&](int i) {
-        const float* ci = c + (size_t)i * NCH;
-#pragma unroll
-        for (int m = 0; m < 4; m++) { q[m] = ci[hk * D + l + 32 * m]; k[m] = ci[NK * D + hk * D + l + 32 * m]; }
-        const float4 v4 = *(const float4*)(ci + 2 * NK * D + h * D + col0);
-        v[0] = v4.x; v[1] = v4.y; v[2] = v4.z; v[3] = v4.w;
-        beta = ba[i * 64 + h]; d = ba[i * 64 + NH + h];
-    };
-    ld(0);
-    for (int i = 0; i < nt; i++) {
-        const float qc[4] = {q[0], q[1], q[2], q[3]}, kc[4] = {k[0], k[1], k[2], k[3]}, vc[4] = {v[0], v[1], v[2], v[3]};
-        const float bc = beta, dc = d;
-        if (i + 1 < nt) ld(i + 1);
-        float out[4];
-#pragma unroll
-        for (int j = 0; j < 4; j++) {
-            float kvs = 0.f;
-#pragma unroll
-            for (int m = 0; m < 4; m++) kvs += sv[j][m] * kc[m];
-            for (int off = 16; off; off >>= 1) kvs += __shfl_xor_sync(0xffffffffu, kvs, off);
-            const float delta = (vc[j] - dc * kvs) * bc;
-            float os = 0.f;
+        for (int m = 0; m < 4; m++) st[k][m] = Sc[s + 8 * k + 32 * m];
+    for (int i0 = 0; i0 < nt; i0 += DT_TOK) {
+        const int n = min(DT_TOK, nt - i0);
+        __syncthreads();   // tokens anteriores consumidos
+        for (int e = tid; e < n * D; e += DT_COLS * 8) {
+            const int ii = e >> 7, i = e & (D - 1);
+            const float* ci = c + (size_t)(i0 + ii) * NCH;
+            sq[ii][(i & 7) * 16 + (i >> 3)] = ci[hk * D + i]; sk[ii][(i & 7) * 16 + (i >> 3)] = ci[NK * D + hk * D + i];
+        }
+        for (int e = tid; e < n * DT_COLS; e += DT_COLS * 8) sv_[e / DT_COLS][e % DT_COLS] = c[(size_t)(i0 + e / DT_COLS) * NCH + 2 * NK * D + h * D + cb + e % DT_COLS];
+        if (tid < 2 * n) sbd[tid >> 1][tid & 1] = ba[(i0 + (tid >> 1)) * 64 + (tid & 1) * NH + h];
+        __syncthreads();
+        for (int ii = 0; ii < n; ii++) {
+            float kc[4][4];   // kc[k][m] = k[s + 8 k + 32 m] = sk[ii][s * 16 + k + 4 m]
 #pragma unroll
             for (int m = 0; m < 4; m++) {
-                const float n = dc * sv[j][m] + kc[m] * delta;
-                sv[j][m] = n;
-                os += n * qc[m];
+                const float4 a = *(const float4*)&sk[ii][s * 16 + 4 * m];
+                kc[0][m] = a.x; kc[1][m] = a.y; kc[2][m] = a.z; kc[3][m] = a.w;
             }
-            for (int off = 16; off; off >>= 1) os += __shfl_xor_sync(0xffffffffu, os, off);
-            out[j] = os * 0.08838834764831845f;
+            const float bc = sbd[ii][0], dc = sbd[ii][1];
+            float p[4];
+#pragma unroll
+            for (int k = 0; k < 4; k++) { float a = 0.f;
+#pragma unroll
+                for (int m = 0; m < 4; m++) a += st[k][m] * kc[k][m];
+                p[k] = a; }
+            // xor 16 e 8 entre as lanes virtuais (k ^ 2, k ^ 1), depois 4, 2 e 1 entre as lanes reais
+            p[0] = p[0] + p[2]; p[1] = p[1] + p[3];
+            float kvs = p[0] + p[1];
+            kvs += __shfl_xor_sync(0xffffffffu, kvs, 4);
+            kvs += __shfl_xor_sync(0xffffffffu, kvs, 2);
+            kvs += __shfl_xor_sync(0xffffffffu, kvs, 1);
+            const float delta = (sv_[ii][tid >> 3] - dc * kvs) * bc;
+            float qc[4][4];
+#pragma unroll
+            for (int m = 0; m < 4; m++) {
+                const float4 a = *(const float4*)&sq[ii][s * 16 + 4 * m];
+                qc[0][m] = a.x; qc[1][m] = a.y; qc[2][m] = a.z; qc[3][m] = a.w;
+            }
+#pragma unroll
+            for (int k = 0; k < 4; k++) { float a = 0.f;
+#pragma unroll
+                for (int m = 0; m < 4; m++) {
+                    const float nn = dc * st[k][m] + kc[k][m] * delta;
+                    st[k][m] = nn;
+                    a += nn * qc[k][m];
+                }
+                p[k] = a; }
+            p[0] = p[0] + p[2]; p[1] = p[1] + p[3];
+            float os = p[0] + p[1];
+            os += __shfl_xor_sync(0xffffffffu, os, 4);
+            os += __shfl_xor_sync(0xffffffffu, os, 2);
+            os += __shfl_xor_sync(0xffffffffu, os, 1);
+            if (s == 0) o[(size_t)(i0 + ii) * 4096 + h * D + col] = os * 0.08838834764831845f;
         }
-        if (l == 0) *(float4*)(o + (size_t)i * 4096 + h * D + col0) = make_float4(out[0], out[1], out[2], out[3]);
     }
 #pragma unroll
-    for (int j = 0; j < 4; j++)
+    for (int k = 0; k < 4; k++)
 #pragma unroll
-        for (int m = 0; m < 4; m++) S[((size_t)h * D + col0 + j) * D + l + 32 * m] = sv[j][m];
+        for (int m = 0; m < 4; m++) Sc[s + 8 * k + 32 * m] = st[k][m];
 }
 extern "C" __global__ void gdn_norm_t(const float* o, const float* z, const float* w, float* y, float eps) {
     const size_t b = blockIdx.y; gdn_norm_b(o + b * 4096, z + b * 12288, w, y + b * 4096, eps); }

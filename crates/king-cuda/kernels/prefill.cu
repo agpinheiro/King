@@ -539,6 +539,8 @@ __device__ __forceinline__ void sgemm_nt(const void* __restrict__ W, int ldw, in
         }
 }
 extern "C" __global__ void __launch_bounds__(256) pf_sgemm_nt(const float* __restrict__ W, int M, const float* __restrict__ X, int ldx, int N, int K,
-                                                              float* __restrict__ Y, int ldy) { sgemm_nt<false>(W, K, M, X, ldx, N, K, Y, ldy); }
+                                                              float* __restrict__ Y, int ldy) {
+    sgemm_nt<false>(W, K, M, X, ldx, N, K, Y, ldy); }
 extern "C" __global__ void __launch_bounds__(256) pf_sgemm_bf16(const unsigned short* __restrict__ W, int ldw, int M, const float* __restrict__ X, int ldx,
-                                                                int N, int K, float* __restrict__ Y, int ldy) { sgemm_nt<true>(W, ldw, M, X, ldx, N, K, Y, ldy); }
+                                                                int N, int K, float* __restrict__ Y, int ldy) {
+    sgemm_nt<true>(W, ldw, M, X, ldx, N, K, Y, ldy); }

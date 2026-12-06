@@ -161,7 +161,7 @@ impl<'g> Model<'g> {
                         let (pl, ch) = (&self.ple, 4 * N_EMBD);
                         self.sgemm(true, pl.key_w.ptr, N_EMBD, ch, w.bb.ptr, N_EMBD, t, N_EMBD, key, ch)?;
                         self.sgemm(true, pl.val_w.ptr, N_EMBD, N_EMBD, w.bb.ptr, N_EMBD, t, N_EMBD, value, N_EMBD)?;
-                        pl.inject_t(s, w.r.ptr, key, value, t)?;
+                        pl.inject_par(s, w.r.ptr, key, value, Ws::at(&w.big, w.t * 18432), t)?;
                     } else { self.ple.step_t(s, w.r.ptr, w.bb.ptr, key, value, t)?; }
                     self.tick(&w, 8)?;
                 }
@@ -216,14 +216,14 @@ impl<'g> Model<'g> {
         let k = self.fast.as_ref().unwrap().pf.get().unwrap();
         if cols % 16 != 0 || ldx % 4 != 0 || ldw % 4 != 0 { return Err("sgemm: cols % 16, ldx % 4 e ldw % 4".into()); }
         let l = Launch { grid: (rows.div_ceil(64) as u32, t.div_ceil(64) as u32, 1), block: (256, 1, 1), smem: 0 };
-        let (mut wp, mut lw, mut m, mut x, mut lx, mut n, mut kk, mut y, mut ly) =
-            (wp, ldw as i32, rows as i32, x, ldx as i32, t as i32, cols as i32, y, ldy as i32);
+        let (mut wp, mut lw, mut m, mut x, mut lx, mut n, mut kk, mut yy, mut ly) = (wp, ldw as i32, rows as i32, x, ldx as i32, t as i32, cols as i32, y, ldy as i32);
         // SAFETY: pf_sgemm_nt(const float*, int M, const float*, int, int, int, float*, int) e
         // pf_sgemm_bf16(const ushort*, int ldw, int M, const float*, int, int, int, float*, int).
         unsafe {
-            if bf { self.s.launch(k.sgemm_bf, l, &mut [arg!(wp), arg!(lw), arg!(m), arg!(x), arg!(lx), arg!(n), arg!(kk), arg!(y), arg!(ly)]).map_err(e) }
-            else { self.s.launch(k.sgemm, l, &mut [arg!(wp), arg!(m), arg!(x), arg!(lx), arg!(n), arg!(kk), arg!(y), arg!(ly)]).map_err(e) }
+            if bf { self.s.launch(k.sgemm_bf, l, &mut [arg!(wp), arg!(lw), arg!(m), arg!(x), arg!(lx), arg!(n), arg!(kk), arg!(yy), arg!(ly)]).map_err(e)?; }
+            else { self.s.launch(k.sgemm, l, &mut [arg!(wp), arg!(m), arg!(x), arg!(lx), arg!(n), arg!(kk), arg!(yy), arg!(ly)]).map_err(e)?; }
         }
+        Ok(())
     }
 
     fn pgt(&self, fw: &FastW, m: &FMat, x: u64, x_stride: usize, y: u64, t: usize) -> Res<()> {

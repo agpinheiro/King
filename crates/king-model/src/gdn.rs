@@ -11,12 +11,12 @@ pub const CONV_STATE_LEN: usize = N_CH * 3;
 pub const S_LEN: usize = N_HEADS * HEAD * HEAD;
 
 /// Os tres kernels da camada (o `Module` precisa viver tanto quanto as funcoes).
-pub struct GdnKernels { _m: Module, conv: Function, delta: Function, norm: Function, conv_t: Function, prep_t: Function, delta_t: Function, norm_t: Function }
+pub struct GdnKernels { _m: Module, conv: Function, delta: Function, norm: Function, conv_t: Function, conv_st_t: Function, prep_t: Function, delta_t: Function, norm_t: Function }
 impl GdnKernels {
     pub fn new() -> king_cuda::Result<Self> {
         let m = Module::load(cubin::GDN)?;
         Ok(Self { conv: m.function("gdn_conv")?, delta: m.function("gdn_delta")?, norm: m.function("gdn_norm")?,
-                   conv_t: m.function("gdn_conv_t")?, prep_t: m.function("gdn_prep_t")?, delta_t: m.function("gdn_delta_t")?, norm_t: m.function("gdn_norm_t")?, _m: m })
+                   conv_t: m.function("gdn_conv_t")?, conv_st_t: m.function("gdn_conv_st_t")?, prep_t: m.function("gdn_prep_t")?, delta_t: m.function("gdn_delta_t")?, norm_t: m.function("gdn_norm_t")?, _m: m })
     }
 }
 
@@ -91,8 +91,9 @@ pub fn gdn_decode_t(k: &GdnKernels, st: &Stream, w: &GdnWeights, state: &GdnStat
     let (mut bap, mut dt, mut sa, mut s, mut op) = (ba, w.dt_bias.ptr, w.ssm_a.ptr, state.s.ptr, o);
     let (mut nw, mut yp, mut eps) = (w.norm.ptr, y, w.eps);
     unsafe {
-        st.launch(k.conv_t, Launch { grid: ((N_CH / 64) as u32, 1, 1), block: (64, 1, 1), smem: 0 },
+        st.launch(k.conv_t, Launch { grid: ((N_CH / 64) as u32, nt.div_ceil(32) as u32, 1), block: (64, 1, 1), smem: 0 },
                   &mut [arg!(qkv), arg!(cs), arg!(cw), arg!(cp), arg!(n_)])?;
+        st.launch(k.conv_st_t, Launch { grid: ((N_CH / 256) as u32, 1, 1), block: (256, 1, 1), smem: 0 }, &mut [arg!(qkv), arg!(cs), arg!(n_)])?;
         st.launch(k.prep_t, Launch { grid: (16, nt as u32, 1), block: (128, 1, 1), smem: 0 },
                   &mut [arg!(cp), arg!(bap), arg!(dt), arg!(sa)])?;
         st.launch(k.delta_t, Launch { grid: (8, N_HEADS as u32, 1), block: (128, 1, 1), smem: 0 },
@@ -170,7 +171,7 @@ mod tests {
         let w = GdnWeights { conv_w: upload(&st, &v(N_CH * 4, 0.5)).unwrap(), dt_bias: upload(&st, &v(N_HEADS, 1.0)).unwrap(),
                              ssm_a: upload(&st, &v(N_HEADS, 1.0).iter().map(|x| -x.abs() - 0.1).collect::<Vec<_>>()).unwrap(),
                              norm: upload(&st, &v(HEAD, 1.0)).unwrap(), eps: 1e-6 };
-        for nt in [37, 300] { chunk_vs_seq(&k, &st, &w, &mut v, nt); }
+        for nt in [1, 2, 37, 300] { chunk_vs_seq(&k, &st, &w, &mut v, nt); }
     }
 
     fn chunk_vs_seq(k: &GdnKernels, st: &Stream, w: &GdnWeights, v: &mut impl FnMut(usize, f32) -> Vec<f32>, nt: usize) {

@@ -355,6 +355,85 @@ no mesmo prompt e sessão do King Engine puro.
 - **Continua** se o piso de T=2 ficar ≤ 6,0 ms (era 7,05).
 - **Para** se passar de 6,4 ms: nenhum cenário passa de ~1,1×. Atualizar o PLAN.md com o número e encerrar.
 
+### Fase 0: resultado (2026-12-06, branch `ke-mtp0`) — **piso de T=2 = 6,51 ms: para**
+
+Protótipo `s6_run2` / `s6_run3` (`QR_S6_NC=2|3`) sobre o `main` (`b6a6d71`). O que tem T colunas:
+- linhas densas: GDN q/k/v/z, atenção q/kv/gate, router, shared gate/up, hc_up e cabeça. Usam `rowsn`, com o peso
+  lido 1×.
+- shared expert down: peso lido 1×, T produtos.
+- experts pela **união real**: a coluna 0 usa o top-8 do token, a coluna j o top-8 real do token `pos - j` (um anel no
+  device gravado nos passos anteriores, então são tokens consecutivos de verdade). O gate/up IQ4_XS é feito em
+  fatias de 32 dims repartidas em faixas contíguas pelos 64 donos, com o dequant 1× por fatia para as colunas que
+  escolheram o expert (`eslice`). O down Q4_K é lido no lugar por sub-bloco de 32 (`c4dot32`), com um `red` s64 por
+  (linha, coluna).
+
+HC, colunas Q8_0, GDN, atenção e PLE seguem com uma coluna: é um **piso**. T=1 = `s6_run` com SASS idêntico ao do
+`main` (cuobjdump); a saída greedy é igual ao `main` nos 300 tokens; 4,93–4,97 ms contra 4,93–4,94 do binário do `main`
+na mesma sessão.
+
+`king --bench 300 --ctx 4096`, `UD-IQ4_XS`. Cada linha é uma subida, e a ordem da tabela é a ordem em que rodaram:
+
+| corrida | VRAM base | média µs | mediana | p95 | união média |
+|---|---|---|---|---|---|
+| `main` T=1 | 1684 | 4928 | 4892 | 5098 | — |
+| T=1 | 1684 | 4962 | 4912 | 5134 | — |
+| `main` T=1 | 1684 | 4942 | 4888 | 5058 | — |
+| T=1 | 1684 | 4972 | 4929 | 5212 | — |
+| `main` T=1 (sessão lenta) | 1820 | 5489 | 5529 | 5762 | — |
+| **T=2** | 1610 | 6726 | **6530** | 7520 | 12,34 |
+| **T=3** | 1625 | 7710 | **7612** | 7963 | 15,98 |
+| T=1 | 1625 | 5193 | 4906 | 8035 | — |
+| **T=2** | 1628 | 6531 | **6511** | 6801 | 12,34 |
+| **T=3** | 1607 | 7701 | **7636** | 8021 | 15,98 |
+| T=1 / T=2 / T=3 com `QR_S6_PROF=1` | ~1600 | 5161 / 6679 / 7749 | 5028 / 6660 / 7735 | | |
+
+**V(2) do piso = 6,51 ms (mediana), V(3) = 7,62 ms.** Contra 4,91 de T=1 na mesma sessão, é +1,60 ms (×1,33) e +2,71 ms
+(×1,55). O protótipo anterior, com 16 experts distintos forçados, dava 7,05 / 8,44.
+
+**União medida** (40 camadas × 317 passos). As médias batem com as previsões de 12,2–12,3 e 15,5–15,8:
+
+| T | média | histograma |
+|---|---|---|
+| 2 | 12,34 | 8:59 9:603 10:1485 11:2348 12:2509 13:2149 14:1752 15:1121 16:654 |
+| 3 | 15,98 | 8:7 … 12:825 13:1264 14:1500 15:1626 16:1585 17:1432 18:1232 19:899 20:658 21:403 22:304 23:189 24:93 |
+
+**Para onde vai o tempo** (`QR_S6_PROF`, µs por token dentro do lançamento, média dos 64 donos, T=1 → T=2 → T=3;
+total 5159 → 6455 → 7594, +1297 / +2436):
+
+| trecho | T=1 | T=2 | T=3 | Δ T=2 | Δ T=3 |
+|---|---|---|---|---|---|
+| experts: down por colunas no lugar | 339 | 771 | 1121 | **+431** | +781 |
+| experts: gate/up + h | 760 | 971 | 1270 | **+210** | +510 |
+| espera do MoE anterior (E6: desequilíbrio das fatias) | 161 | 296 | 491 | **+135** | +330 |
+| espera E5 + top-k + união | 136 | 236 | 267 | +101 | +131 |
+| linhas q/k (GDN), q + k/v (atenção), cabeça | 939 | 1114 | 1195 | +174 | +256 |
+| GDN conv / scores da atenção | 186 | 267 | 256 | +81 | +70 |
+| hc_up (attn + ffn) | 292 | 368 | 377 | +76 | +85 |
+| router | 55 | 97 | 114 | +42 | +58 |
+| resto (esperas E1/E2/E4, difusão, v/z, ssm_out, …) | — | — | — | +47 | +215 |
+
+O MoE fica com +877 dos +1297 µs.
+- **O down é o pior.** A união é 1,54× a de T=1, mas o down sobe 2,27×. A fatia de 32 dims carrega os 32 B que
+  cobrem 64 colunas (nibbles baixos e altos do mesmo par) mais o cabeçalho, e só usa metade.
+- **O desequilíbrio também pesa.** São ~197 fatias para 64 SMs: 3 ou 4 por SM, e o pior SM faz 128 dims, 2× o de T=1.
+  Isso aparece no E6.
+- **O gate/up escala bem** (×1,28 para ~1,5× os bytes).
+
+**O que dá para tirar do piso.** Dar ao mesmo SM os dois sub-blocos de um par (down com `c4dot_r`, sem bytes perdidos)
+e pôr os 18 aux no MoE (~197 / 82 → no máximo 3 fatias). Estimativa: −0,25 a −0,4 ms, um piso de **~6,1–6,25 ms**,
+ainda acima de 6,0.
+
+**Speedup n=1 atualizado** (5,0 → 4,91 ms de base, tokens por passo do F6):
+- **só o piso medido**, sem o resto: com a cabeça inteira (D=0,72), 1,08× / 1,15× / 1,24× (difícil / média / fácil);
+  com a cabeça reduzida (D=0,28), 1,15× / 1,23× / 1,32×. É um teto inalcançável.
+- **piso + o que falta** (HC ×T, colunas Q8_0, GDN, atenção, PLE: +0,45–0,85, §2), V(2) ≈ 7,0–7,4: com a cabeça
+  inteira, 0,97–1,02× / 1,03–1,09× / 1,11–1,17×; com a cabeça reduzida, 1,02–1,08× / 1,09–1,15× / 1,18–1,24×.
+- **com o piso otimizado** (~6,2) + o resto, central com a cabeça reduzida: ~1,13× na média.
+
+**Veredito: 6,51 ms > 6,4 → para.** O ganho central fica em ~1,05–1,15× para 12–17 dias de fases 1–4, e o servidor
+compartilhado (KV, QSA, `s6_run_long`) dilui ainda mais. Volta a valer a pena se aparecer um jeito de baratear os
+experts da coluna extra, ou se o MTP passar a aceitar mais (cabeça melhor, n adaptativo com aceitação > 85 %).
+
 ### Fase 1 — King Engine com T colunas, só verificação (4–6 dias)
 
 `s6_run<NC>` com NC ∈ {1, 2, 3}, todos os componentes do §2. Replay do GDN, anéis por posição na conv e na PLE, KV e QSA

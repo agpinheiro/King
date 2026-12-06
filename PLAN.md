@@ -194,6 +194,12 @@ ms. Com o rascunho de 1,4 ms e 1,59–1,83 tokens por passo (F6), o passo custa 
 ~4,9–6,0 ms na estimativa, contra 5,07 do King Engine puro: ganha no máximo ~3% em texto fácil e perde em
 prosa difícil. O King Engine puro (194 t/s) já supera o graph+MTP n=1 (138–163 t/s) nos três prompts do F6. Só volta com
 um jeito de não pagar 8T experts (p. ex. experts comuns entre os tokens do lote, que são poucos).
+**Fase 0 do `docs/mtp-plan.md` (branch `ke-mtp0`, 2026-12-06): para.** Com a união real dos top-8 de tokens
+consecutivos (média 12,34 em T=2, 15,98 em T=3), as fatias de 32 dims balanceadas e o down no lugar, o piso da
+verificação ficou em **T=2 = 6,51 ms e T=3 = 7,62 ms** (medianas), contra 4,91 ms de T=1 na mesma sessão. O portão era
+continuar se ≤ 6,0 ms e parar se > 6,4 ms. O MoE responde por +0,88 dos +1,30 ms; o down de 32 dims lê o dobro dos
+bytes. Otimizado, o piso fica em ~6,1–6,25 ms; com o resto da verificação, o n=1 dá ~1,03–1,15× na média.
+Detalhes em `docs/mtp-plan.md` §7, "Fase 0: resultado".
 **King Engine como padrão (branch `ke-cleanup`, 2026-12-06):** `king` e `king-server` decodificam pelo King Engine com x
 int8 nas linhas (`QR_S6_X8R=0` desliga) sem variável nenhuma; `QR_MK=0` volta ao graph, que também é escolhido sozinho
 numa GPU com menos de 65 SMs (o lançamento cooperativo precisa de um bloco por SM; ver o parágrafo do `nsm` abaixo). O King Engine não tem limite de

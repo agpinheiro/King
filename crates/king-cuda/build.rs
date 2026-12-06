@@ -1,8 +1,10 @@
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::{env, fs};
 
 const NVCC: &str = r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.2\bin\nvcc.exe";
+const NVCC_LINUX: &str = "/usr/local/cuda/bin/nvcc";
 const VSWHERE: &str = r"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe";
 
 /// Directory holding cl.exe (Hostx64\x64): via vswhere, else newest under the known 2022 editions.
@@ -39,13 +41,22 @@ fn main() {
     gencode.push(format!("-gencode=arch=compute_{last},code=compute_{last}"));
     let tag = archs.join("_");
     println!("cargo:rerun-if-changed=kernels");
-    let nvcc = env::var("QR_NVCC").unwrap_or_else(|_| NVCC.to_string());
+    let windows = env::var("CARGO_CFG_TARGET_OS").unwrap() == "windows";
+    let nvcc = env::var("QR_NVCC").unwrap_or_else(|_| (if windows { NVCC } else { NVCC_LINUX }).to_string());
     if !Path::new(&nvcc).exists() {
-        panic!("nvcc not found at `{nvcc}`; install CUDA 13.2 or set QR_NVCC to nvcc.exe");
+        panic!("nvcc not found at `{nvcc}`; install CUDA 13.2 or set QR_NVCC to the nvcc binary");
     }
-    let ccbin = find_ccbin().unwrap_or_else(|| {
-        panic!("cl.exe not found (tried vswhere and VS 2022 default paths); install the MSVC x64 build tools")
-    });
+    // host: MSVC no Windows, com o preprocessador conforme que os headers do CCCL exigem; no Linux o gcc padrao do nvcc
+    let host: Vec<OsString> = if windows {
+        let ccbin = find_ccbin().unwrap_or_else(|| {
+            panic!("cl.exe not found (tried vswhere and VS 2022 default paths); install the MSVC x64 build tools")
+        });
+        vec!["-Xcompiler".into(), "/Zc:preprocessor".into(), "-Ikernels".into(), "-ccbin".into(), ccbin.into()]
+    } else {
+        // libcuda.so para o linker: o stub do toolkit; em tempo de execucao entra o libcuda.so.1 do driver
+        println!("cargo:rustc-link-search=native={}", Path::new(&nvcc).parent().unwrap().join("../lib64/stubs").display());
+        vec!["-Ikernels".into()]
+    };
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
     // um .cu por arquivo -> fatbin + constante em cubins.rs; .cuh em kernels/ sao headers compartilhados
     let mut srcs: Vec<PathBuf> = fs::read_dir("kernels").unwrap().map(|e| e.unwrap().path()).collect();
@@ -64,8 +75,7 @@ fn main() {
         if !fresh {
         let st = Command::new(&nvcc)
             .arg("-fatbin").args(&gencode)
-            .args(["-O3", "-std=c++17", "-lineinfo", "-Xcompiler", "/Zc:preprocessor", "-Ikernels", "-ccbin"])
-            .arg(&ccbin).arg("-o").arg(&dst).arg(&src)
+            .args(["-O3", "-std=c++17", "-lineinfo"]).args(&host).arg("-o").arg(&dst).arg(&src)
             .status().unwrap_or_else(|e| panic!("failed to run {nvcc}: {e}"));
         if !st.success() { panic!("nvcc failed on {}", src.display()); }
         }

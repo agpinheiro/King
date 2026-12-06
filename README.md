@@ -81,9 +81,15 @@ O gargalo hoje é a latência de cálculo por warp, não a banda.
 
 ## Uso
 
-Requisitos: RTX 3090 (`sm_86`; a RTX 5090, `sm_120`, compila e carrega, mas não foi medida), Windows 11 com MSVC, CUDA 13.2 e Rust
-stable. O `build.rs` chama o `nvcc` e gera os cubins. O King Engine é o padrão e precisa de 82 SMs (um bloco cooperativo
-por SM); numa placa com menos o `king` avisa e roda o CUDA graph.
+Requisitos: RTX 3090 (`sm_86`; a RTX 5090, `sm_120`, compila e carrega, mas não foi medida), CUDA 13.2, Rust stable e
+Windows 11 com MSVC ou Linux com gcc. O `build.rs` chama o `nvcc` e gera os cubins. O King Engine é o padrão e precisa de
+82 SMs (um bloco cooperativo por SM); numa placa com menos o `king` avisa e roda o CUDA graph.
+
+- **Windows:** CUDA 13.2 no caminho padrão e as build tools do MSVC (o `build.rs` acha o `cl.exe` pelo `vswhere`).
+- **Linux** (testado no WSL2, Ubuntu 22.04): driver da NVIDIA, `gcc`, CUDA 13.2 em `/usr/local/cuda` (ou `QR_NVCC`
+  apontando para o `nvcc`) e o Rust pelo rustup (`curl -sSf https://sh.rustup.rs | sh -s -- -y`). O link usa o
+  `libcuda.so` de `lib64/stubs` do toolkit; em tempo de execução entra o `libcuda.so.1` do driver. Os mesmos comandos
+  abaixo valem nos dois.
 
 ```sh
 cargo build --release --example king
@@ -158,7 +164,7 @@ em `/v1/models`).
 | `crates/king-gguf` | leitura do GGUF (2 shards, mmap) e hparams do `qwen4exp` |
 | `crates/king-quant` | dequant de referência na CPU (IQ4_XS, IQ4_NL, Q4_K, Q5_K, Q6_K, Q8_0, BF16, F16, F32) |
 | `crates/king-tok` | tokenizer BPE a partir do GGUF e formato de chat |
-| `crates/king-cuda` | FFI própria para o driver API (`nvcuda.dll`) e `build.rs` que compila `kernels/*.cu` |
+| `crates/king-cuda` | FFI própria para o driver API (`nvcuda.dll` / `libcuda.so`) e `build.rs` que compila `kernels/*.cu` |
 | `crates/king-model` | forward: CUDA graph (`forward/fast.rs`) e King Engine (`forward/fast/s6.rs`) |
 | `crates/king-server` | servidor HTTP (OpenAI e Anthropic) |
 | `tools/bwtest` | mede a banda (884 GB/s) e o custo de sincronização |
@@ -185,12 +191,9 @@ Hoje o King compila para a 5090 (`sm_120` no fatbin, `QR_CUDA_ARCHS`) e deve car
    cabeça kv) e o anel de lookahead, e medir de novo a proporção donos × auxiliares.
 3. **Split-K do MMQ.** `crates/king-model/src/mmq.rs` também assume `NSM = 82` para escolher o
    split-K do prefill. Basta ler o número de SMs do dispositivo.
-4. **Linux, se a placa alugada for Linux** (o normal em nuvem). O King só foi feito para Windows:
-   - `crates/king-cuda/src/lib.rs` liga em `nvcuda.dll` (`raw-dylib`); no Linux é `libcuda.so`.
-   - `crates/king-cuda/build.rs` procura o `cl.exe` do MSVC e passa `/Zc:preprocessor`; no Linux é
-     `gcc`/`clang` sem essa flag.
-   - O prefetch da tabela PLE usa `PrefetchVirtualMemory` (`ple.rs`); no Linux já cai no caminho
-     sem prefetch, e o equivalente é `madvise(MADV_WILLNEED)`.
+4. ~~**Linux.**~~ Feito: o King compila e roda no Linux (`libcuda.so`, `nvcc` com o `gcc`,
+   `madvise` no prefetch da PLE), testado no WSL2 com saída greedy e PPL idênticas às do Windows
+   (veja [Uso](#uso)). No WSL2 o decode fica ~7 % e o prefill ~3 % mais lentos, custo do WSL.
 5. **Ajustar a memória.** São 32 GB em vez de 24: o contexto máximo sobe sozinho (a conta de VRAM
    livre é feita na carga), mas vale rever o tamanho do bloco de prefill (`QR_PREFILL_T`).
 

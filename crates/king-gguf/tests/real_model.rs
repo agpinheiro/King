@@ -1,15 +1,15 @@
 //! Cross-checked against gguf-py (`GGUFReader`) on the real shards; skipped if they are absent.
 use king_gguf::{GgmlType::*, Gguf};
 
-const FIRST: &str = "E:/models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf";
-
 #[test]
 fn real_model_matches_gguf_py() {
-    if !std::path::Path::new(FIRST).exists() {
-        eprintln!("SKIP: {FIRST} not found");
+    // KING_MODEL = first shard of Qwen4-35B-A3B-UD-IQ4_XS
+    let Ok(first) = std::env::var("KING_MODEL") else { eprintln!("SKIP: KING_MODEL not set (path to the first GGUF shard)"); return };
+    if !std::path::Path::new(&first).exists() {
+        eprintln!("SKIP: {first} not found");
         return;
     }
-    let g = Gguf::open(FIRST).unwrap();
+    let g = Gguf::open(&first).unwrap();
     assert_eq!(g.n_shards(), 2);
     assert_eq!(g.tensors().len(), 912); // 911 + 1
     assert_eq!(g.alignment(), 32);

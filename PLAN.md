@@ -153,14 +153,15 @@ F4a-2/3 2026-12-05: embedding na GPU, token t+1 lançado antes do id (wait_flag 
 multi-bloco; hc_down em f32 (smem 96 KiB), hc_split+hc_up+hc_pre fundidos no epílogo do hc_up,
 hc_post+hc_norm fundidos, staging f32 vetorizado, J=4 nos experts → **149 t/s, 6,7 ms/token,
 413 GB/s = 46,7% de 884** (bench 300 tokens, quente). PPL texto novo 5,341. Prefetch L2 por ramo
-concorrente do graph (`QR_PF`): sem ganho. Pendentes: fusões do GDN e da cadeia
+concorrente do graph (`QR_PF`): sem ganho (código removido em 2026-12-06). Pendentes: fusões do GDN e da cadeia
 router→top-k→experts; GEMVs pequenos levam 6–9 µs contra ~3 µs de piso.
 F4a-4 2026-12-05 (fusoes do graph, medidas por span nsys): swiglu na carga do x dos downs -90 us/token;
 moe_out+hc_post_norm ~0; gate do shexp como linha 257 do router f32 -55 us/token (muda a ordem de
 soma: PPL 5,3253 vs 5,341, dentro de ±0,13); GDN conv+delta+norm num kernel so: 306 us contra 253
 dos tres, REJEITADO (patch em logs/f4-rejected.patch). Total ~-150 us: **151 t/s, 6,61 ms/token,
 419 GB/s = 47,4%**. A meta de 80% nao vem de fusao de kernels pequenos.
-F4b megakernel (rodadas 1–3, logs em `logs/mk/`): correto, mas 15,1 → 17,7 → **17,2 ms/token**.
+F4b megakernel (rodadas 1–3, logs em `logs/mk/`; `mk.rs`, `mk.cu`, `mk4.cu`, `mkpro.cu` e os exemplos
+`mk_bench`/`mk4_bench` removidos em 2026-12-06): correto, mas 15,1 → 17,7 → **17,2 ms/token**.
 A linha do tempo por SM mostrou que o prefetch funciona (pesos pedidos ~70 µs antes do uso); o
 custo é o x montado pelo último a chegar (~8 ms/token), o desequilíbrio entre SMs (~5,7 ms) e a
 liberação (~2 ms). Mesmo zerando o x a estimativa é ~9 ms, pior que o graph. **Pausado.** Achado
@@ -196,8 +197,8 @@ um jeito de não pagar 8T experts (p. ex. experts comuns entre os tokens do lote
 **King Engine como padrão (branch `ke-cleanup`, 2026-12-06):** `king` e `king-server` decodificam pelo King Engine com x
 int8 nas linhas (`QR_S6_X8R=0` desliga) sem variável nenhuma; `QR_MK=0` volta ao graph, que também é escolhido sozinho
 numa GPU com menos de 82 SMs (o lançamento cooperativo precisa de um bloco por SM). O King Engine não tem limite de
-contexto próprio além do KV; quem para em `attn::MAX_CELLS` (24.576) é o graph. `--mtp`, `--mtp-acc` e `--vtest` rodam
-sobre o graph.
+contexto próprio além do KV; quem para em `attn::MAX_CELLS` (24.576) é o graph. `--mtp`, `--mtp-acc` e `--vtest` rodavam
+sobre o graph (removidos em 2026-12-06, ver F6).
 S4 no modelo real (2026-12-05, `QR_MK=1`, opt-in): correto (PPL 5,3359), mas **7,04 ms contra 6,55 do
 graph** na mesma sessão; 54% do token é sincronia e cola. **Removido em 2026-12-06** (`s4.rs`, `s4.cu`; `QR_MK=1` avisa
 e roda o King Engine). Detalhes em `docs/banda-possibilidades.md` §9–11.
@@ -281,6 +282,9 @@ Resultado (t/s, prosa dura/media/facil; greedy normal 133,7/121,4/102,6 nesta ro
 138,3/139,6/162,5 (1,03x/1,15x/1,58x); n=2 110,1/117,4/140,6 (0,82x/0,97x/1,37x). n=1 e o otimo; ganho real 1,0-1,15x
 em prosa dificil e ~1,1-1,5x em texto facil. O portao de 400 t/s e inalcancavel por esse caminho (teto realista ~1,5x do
 greedy, ~220 t/s); so voltaria com o megakernel ou experts compartilhados entre os tokens do lote.
+**Codigo do MTP removido em 2026-12-06** (`forward/fast/mtp.rs`, `spec.rs`, os modos `--mtp`, `--mtp-acc` e `--vtest`,
+a copia do `h_nextn` e os retratos de estado do GDN/PLE no lote); as medidas acima ficam como historico. O loader le o
+GGUF com o `blk.40` normalmente e o King nunca o sobe para a VRAM.
 *Servidor medido (2026-12-06, `king-server`, ctx 4096, King Engine):* temp 0 identico ao `king --prompt` (200 tokens);
 passo mediano 5,03 ms contra 5,62 do `king --bench` no mesmo prompt e sessao; sampling no host +0,2 ms/token; cache de
 prompt 2433 tokens (2413 do cache) em 51 ms contra 1319 ms frio, saida igual.

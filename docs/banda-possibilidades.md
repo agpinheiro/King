@@ -140,7 +140,7 @@ sempre bufferizados no chip (smem ~8 MB + registradores ~20 MB).
 11. **Graph em duas filas** (ideia do MegaOps): kernels pares e ímpares em streams diferentes, com
     flag de dependência no device. O kernel k+1 enche o buffer enquanto o k calcula: lookahead de
     um nível sem megakernel. 60–70% [palpite].
-12. **MTP (F6, em andamento):** mais tokens por passo. Não muda o % por passo, mas aumenta t/s.
+12. **MTP (F6; testado, descartado e removido em 2026-12-06, ver `PLAN.md`):** mais tokens por passo. Não muda o % por passo, mas aumenta t/s.
 13. **Requantizar o denso:** router F32 → F16 e Q8_0 → Q6_K/Q5_K, −235 a −340 MiB/token. Mais
     t/s, % igual.
     Checado em 2026-12-05 pelo header: os GGUFs prontos são **mais pesados por token** que o atual
@@ -159,7 +159,7 @@ sempre bufferizados no chip (smem ~8 MB + registradores ~20 MB).
    fusões e MTP (meta ~80%).
 
 Arquivos: `PLAN.md` (fases e números), `logs/mk/` (linhas do tempo r1–r4), `crates/king-cuda/kernels/mk4.cu` e
-`crates/king-model/examples/mk4_bench.rs` (r4 e esqueleto), `logs/gemv-bench-f3.txt` (GEMV isolado).
+`crates/king-model/examples/mk4_bench.rs` (r4 e esqueleto; removidos em 2026-12-06, estão no histórico do git), `logs/gemv-bench-f3.txt` (GEMV isolado).
 
 ## 6. E dataflow execution?
 

@@ -227,11 +227,11 @@ fn handle(rq: Request, jobs: &Sender<Job>, alias: &str) {
 
 fn main() -> Res<()> {
     let mut a = std::env::args().skip(1);
-    let (mut model, mut ctx, mut host, mut port, mut alias) = (king_model::MODEL.to_string(), 32768usize, "127.0.0.1".to_string(), 8090u16, "king".to_string());
+    let (mut model, mut ctx, mut host, mut port, mut alias) = (std::env::var("KING_MODEL").ok(), 32768usize, "127.0.0.1".to_string(), 8090u16, "king".to_string());
     while let Some(k) = a.next() {
         let mut v = || a.next().ok_or(format!("{k} precisa de valor"));
         match k.as_str() {
-            "--model" => model = v()?,
+            "--model" => model = Some(v()?),
             "--ctx" => ctx = v()?.parse().map_err(|_| "--ctx")?,
             "--host" => host = v()?,
             "--port" => port = v()?.parse().map_err(|_| "--port")?,
@@ -241,7 +241,8 @@ fn main() -> Res<()> {
             _ => return Err(format!("argumento desconhecido {k}")),
         }
     }
-    let g = Gguf::open(&model).map_err(|e| e.to_string())?;
+    let model = model.ok_or("--model GGUF (o primeiro shard) ou KING_MODEL obrigatorio")?;
+    let g = Gguf::open(&model).map_err(|e| format!("{model}: {e}"))?;
     let tok = tokenizer(&g)?;
     let id = |s: &str| tok.token_id(s).ok_or(format!("token {s} ausente"));
     let eos = g.metadata().get("tokenizer.ggml.eos_token_id").and_then(GV::as_u64).ok_or("eos_token_id ausente")? as u32;

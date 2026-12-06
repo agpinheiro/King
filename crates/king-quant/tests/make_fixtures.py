@@ -1,12 +1,13 @@
 """Regenerate tests/fixtures/*.{q,f32}: raw quantized rows + gguf-py's dequantized f32.
-Run: python -I crates/king-quant/tests/make_fixtures.py   (reads memmaps, only a few rows)."""
+Run: python -I crates/king-quant/tests/make_fixtures.py   (reads memmaps, only a few rows).
+Env: KING_MODEL = first shard (...-00001-of-00002.gguf); LLAMA_CPP = llama.cpp checkout (for gguf-py)."""
 import sys, os
-sys.path.insert(0, "E:/DEV/turboquant/llama.cpp/gguf-py")
+sys.path.insert(0, os.path.join(os.environ["LLAMA_CPP"], "gguf-py"))
 import numpy as np
 from gguf import GGUFReader
 from gguf.quants import dequantize
 
-M = "E:/models/Qwen4-35B-A3B-UD-IQ4_XS-0000%d-of-00002.gguf"
+M = os.environ["KING_MODEL"].replace("-00001-of-", "-%05d-of-")
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures")
 # (fixture name, shard, tensor, rows)
 JOBS = [

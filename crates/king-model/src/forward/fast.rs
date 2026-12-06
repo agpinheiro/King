@@ -4,13 +4,11 @@
 //! tem copias HtoD dela e uma copia DtoH do id escolhido, entao o host so escreve a area, lanca o graph e sincroniza.
 use super::*;
 use crate::gemv_fast::{self as ff, Fast};
-use king_cuda::{Event, Graph, PinnedBuf};
+use king_cuda::{Graph, PinnedBuf};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::time::Instant;
 
-pub(super) mod mtp;
-pub(super) mod spec;
 pub(super) mod s6;
 pub(super) mod prefill;
 
@@ -43,7 +41,7 @@ const ARGMAX_G: u32 = 96;
 const QKV_ROWS: usize = 8192 + 512 + 512;
 
 pub(super) struct FastW {
-    fast: Fast, layers: Vec<FLayer>, mtp: Option<mtp::Mtp>, spec: Option<spec::Spec>, head_hc: FHc, head_out: FMat,
+    fast: Fast, layers: Vec<FLayer>, head_hc: FHc, head_out: FMat,
     stage: PinnedBuf, use_graph: bool,
     /// `token_embd` (Q5_K) residente: a linha do token sai de `b.tok` no dispositivo.
     tbl: DevBuf, vocab: usize,
@@ -53,8 +51,6 @@ pub(super) struct FastW {
     graphs: RefCell<Option<(Graph, Graph)>>,
     /// O A do proximo token ja foi lancado (o host nao sabia o id ainda); `last_id` = o id que ele usa.
     pending: Cell<bool>, last_id: Cell<u32>, seen: Cell<Option<Instant>>,
-    /// Ramo paralelo que puxa para a L2 os pesos pequenos que vem a seguir (ver `Model::pf`). `pf_mask` = QR_PF.
-    fork: Stream, ev: Event, evj: Event, pf_mask: u32, pf_last: bool, pf_used: Cell<bool>,
     /// `mk` = 2: o decode vai pelo King Engine (S6, `s6.rs`; padrao), montado no primeiro token sobre estes mesmos pesos;
     /// 0: pelo graph (`QR_MK=0`, ou GPU com menos de 82 SMs). `ke` = a GPU roda o King Engine.
     mk: u8, ke: bool, s6: std::cell::OnceCell<s6::S6>,
@@ -182,52 +178,26 @@ impl<'g> Model<'g> {
         }
         let mk = if ke { mk } else { 0 };
         Ok(FastW {
-            fast: Fast::new().map_err(e)?, layers, mtp: None, spec: None, head_hc, head_out, stage: PinnedBuf::new(STAGE_BYTES).map_err(e)?,
+            fast: Fast::new().map_err(e)?, layers, head_hc, head_out, stage: PinnedBuf::new(STAGE_BYTES).map_err(e)?,
             use_graph: !std::env::var("QR_NO_GRAPH").is_ok_and(|v| v == "1"),
             tbl: upload(&self.s, raw).map_err(e)?, vocab, pv: DevBuf::new(ARGMAX_G as usize * 4).map_err(e)?,
             pi: DevBuf::new(ARGMAX_G as usize * 4).map_err(e)?, cnt,
             graphs: RefCell::new(None), pending: Cell::new(false), last_id: Cell::new(0), seen: Cell::new(None),
-            fork: Stream::new().map_err(e)?, ev: Event::new().map_err(e)?, evj: Event::new().map_err(e)?,
-            pf_mask: std::env::var("QR_PF").ok().and_then(|v| v.parse().ok()).unwrap_or(0), pf_last: std::env::var("QR_PFLAST").is_ok_and(|v| v == "1"),
-            pf_used: Cell::new(false),
             mk, ke, s6: std::cell::OnceCell::new(), pf: std::cell::OnceCell::new(),
         })
     }
 
     // ------------------------------------------------------------ forward (so enfileira; nada le o dispositivo)
 
-    /// Prefetch de `mats` para a L2 num ramo paralelo, a partir do ponto atual do stream principal (so se o bit `site`
-    /// de QR_PF esta ligado). O ramo e juntado de volta em `pf_join`.
-    fn pf(&self, fw: &FastW, site: u32, mats: &[&FMat]) -> Res<()> {
-        if fw.pf_mask >> site & 1 == 0 { return Ok(()); }
-        self.s.record(&fw.ev).map_err(e)?;
-        fw.fork.wait(&fw.ev).map_err(e)?;
-        for m in mats {
-            let (mut p, mut n) = (m.buf.ptr, m.buf.bytes as u64);
-            let blocks = (n / 128).div_ceil(256).clamp(1, 64) as u32;
-            let f = if fw.pf_last { self.l2pf_last } else { self.l2pf };
-            // SAFETY: l2_prefetch(const char*, unsigned long long).
-            unsafe { fw.fork.launch(f, Launch { grid: (blocks, 1, 1), block: (256, 1, 1), smem: 0 }, &mut [arg!(p), arg!(n)]).map_err(e)?; }
-        }
-        fw.pf_used.set(true);
-        Ok(())
-    }
-
-    fn pf_join(&self, fw: &FastW) -> Res<()> {
-        if fw.pf_used.replace(false) { fw.fork.record(&fw.evj).map_err(e)?; self.s.wait(&fw.evj).map_err(e)?; }
-        Ok(())
-    }
-
     fn fmm(&self, fw: &FastW, m: &FMat, x: u64, y: u64) -> Res<()> {
         fw.fast.gemv(&self.s, m.ty, m.buf.ptr, x, y, m.rows, m.cols).map_err(e)
     }
 
     /// `normed`: o `hc_post` anterior ja deixou `xn = hc_norm(R)` (hc_post_norm).
-    fn fhc_mix(&self, fw: &FastW, hc: &FHc, head: bool, normed: bool, pf_mid: &[&FMat]) -> Res<()> {
+    fn fhc_mix(&self, fw: &FastW, hc: &FHc, head: bool, normed: bool) -> Res<()> {
         let (s, b) = (&self.s, &self.b);
         if !normed { self.hcm.hc_norm(s, &b.r, &hc.norm, &b.xn).map_err(e)?; }
         self.fmm(fw, &hc.down, b.xn.ptr, b.li.ptr)?;
-        if !pf_mid.is_empty() { self.pf(fw, 1, pf_mid)?; }
         let out = if head { &b.c } else { &b.a };
         if hc.fused { return fw.fast.hc_up(s, hc.up.buf.ptr, b.li.ptr, b.xn.ptr, out.ptr, b.inj.ptr).map_err(e); }
         self.hcm.hc_split(s, &b.li, &b.lo, &b.inj).map_err(e)?;
@@ -237,13 +207,12 @@ impl<'g> Model<'g> {
 
     fn flayer(&self, fw: &FastW, il: usize) -> Res<()> {
         let (s, b, lw) = (&self.s, &self.b, &fw.layers[il]);
-        self.fhc_mix(fw, &lw.hc[0], false, il != 0 && il != self.ple_il, &[])?;
+        self.fhc_mix(fw, &lw.hc[0], false, il != 0 && il != self.ple_il)?;
         match &lw.mixer {
             FMixer::Gdn { qkvz, ba, out, w } => {
                 self.fmm(fw, qkvz, b.a.ptr, b.qkvz.ptr)?;
                 self.fmm(fw, ba, b.a.ptr, b.ba.ptr)?;
                 gdn_decode(&self.gdn_k, s, w, self.gdn[il].as_ref().unwrap(), &b.gscr, &b.qkvz, &b.ba, &b.gy).map_err(e)?;
-                self.pf(fw, 0, &[&lw.hc[1].down, &lw.hc[1].up])?;
                 self.fmm(fw, out, b.gy.ptr, b.y.ptr)?;
             }
             FMixer::Attn { qkv, o, qn, kn } => {
@@ -252,25 +221,20 @@ impl<'g> Model<'g> {
                 let (q, k, v) = (b.qkv.ptr, b.qkv.ptr + 8192 * 4, b.qkv.ptr + 8704 * 4);
                 self.attn.prep_ptrs(s, q, k, v, qn, kn, 0, b.pos.ptr, kv, &b.prep).map_err(e)?;
                 self.attn.decode_ptrs(s, b.prep.q_rope.ptr, q, kv, 1, b.pos.ptr, b.pregate.ptr, b.gated.ptr).map_err(e)?;
-                self.pf(fw, 0, &[&lw.hc[1].down, &lw.hc[1].up])?;
                 self.fmm(fw, o, b.gated.ptr, b.y.ptr)?;
             }
         }
         self.hcm.hc_post_norm(s, &b.y, &b.r, &b.inj, &lw.hc[1].norm, &b.xn).map_err(e)?;
 
-        self.fhc_mix(fw, &lw.hc[1], false, true, &[&lw.router])?;
+        self.fhc_mix(fw, &lw.hc[1], false, true)?;
         self.fmm(fw, &lw.router, b.a.ptr, b.logits_r.ptr)?;
         self.hcm.moe_route(s, &b.logits_r, &b.ids, &b.wts).map_err(e)?;
         let (g, d) = (&lw.exp_gu, &lw.exp_down);
-        self.pf(fw, 3, &[&lw.sh_gu, &lw.sh_down])?;
         fw.fast.batch(s, g.ty, g.buf.ptr, b.ids.ptr, N_USED, b.a.ptr, 0, b.gu.ptr, g.rows, g.cols).map_err(e)?;
         // o down le o gate-up cru e monta silu(gate)*up no staging de x
         fw.fast.batch_y_sw(s, d.ty, d.buf.ptr, b.ids.ptr, N_USED, b.gu.ptr, 2 * N_FF, 1, b.ed.ptr, d.rows, d.cols, true).map_err(e)?;
-        let nxt = if il + 1 < N_LAYER { &fw.layers[il + 1].hc[0] } else { &fw.head_hc };
-        self.pf(fw, 2, &[&nxt.down, &nxt.up])?;
         self.fmm(fw, &lw.sh_gu, b.a.ptr, b.sgu.ptr)?;
         fw.fast.batch_y_sw(s, lw.sh_down.ty, lw.sh_down.buf.ptr, 0, 1, b.sgu.ptr, 0, 1, b.sh.ptr, lw.sh_down.rows, lw.sh_down.cols, true).map_err(e)?;
-        self.pf_join(fw)?;
         // o proximo HC_MIX (camada seguinte ou cabeca) so ganha o norm fundido se nada mexe em R no meio (a PLE mexe)
         let next = if il + 1 < N_LAYER { &fw.layers[il + 1].hc[0].norm } else { &fw.head_hc.norm };
         let sgate = b.logits_r.ptr + (N_EXPERT * 4) as u64;
@@ -284,7 +248,7 @@ impl<'g> Model<'g> {
     /// HC final -> output.weight -> argmax (multi-bloco; tambem soma 1 em `pos`) -> id na area pinned.
     fn fhead(&self, fw: &FastW) -> Res<()> {
         let (s, b) = (&self.s, &self.b);
-        self.fhc_mix(fw, &fw.head_hc, true, self.ple_il != N_LAYER, &[])?;
+        self.fhc_mix(fw, &fw.head_hc, true, self.ple_il != N_LAYER)?;
         self.fmm(fw, &fw.head_out, b.c.ptr, b.logits.ptr)?;
         let (mut x, mut n, mut pv, mut pi, mut cnt, mut o, mut pp) = (b.logits.ptr, (b.logits.bytes / 4) as i32, fw.pv.ptr, fw.pi.ptr, fw.cnt.ptr, b.tok.ptr, b.pos.ptr);
         // SAFETY: argmax_mb(const float*, int, float*, int*, unsigned*, int*, unsigned*).
@@ -320,7 +284,6 @@ impl<'g> Model<'g> {
             self.flayer(fw, il)?;
             if let Some(h) = hook.as_mut() { h(il, s, &b.r)?; }
         }
-        s.copy_dtod_raw(self.hn.ptr, b.r.ptr, R_LEN * 4).map_err(e)?; // h_nextn para a cabeca MTP
         self.fhead(fw)
     }
 

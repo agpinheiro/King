@@ -16,8 +16,6 @@ use std::cell::Cell;
 
 mod fast;
 pub use fast::token_bytes;
-pub use fast::mtp::HSrc;
-pub use fast::spec::SpecStats;
 pub use fast::prefill::PrefillStats;
 
 pub type Res<T> = Result<T, String>;
@@ -89,7 +87,7 @@ pub struct Model<'g> {
     pub mode: Mode,
     pub s: Stream,
     dev: Device,
-    gemv: Gemv, hcm: HcMoe, gdn_k: GdnKernels, attn: Attn, _fm: Module, argmax: Function, argmax_mb: Function, embed: Function, embed_t: Function, argmax_mb_t: Function, wait_flag: Function, l2pf: Function, l2pf_last: Function,
+    gemv: Gemv, hcm: HcMoe, gdn_k: GdnKernels, attn: Attn, _fm: Module, argmax: Function, argmax_mb: Function, embed: Function, embed_t: Function, argmax_mb_t: Function, wait_flag: Function,
     te: TokenEmbd<'g>, hash: PleHash, table: PleTable<'g>, ple: PleGpu, ple_il: usize,
     resident: Option<Vec<LayerW>>,
     head_hc: Hc, head_out: Option<Mat>,
@@ -98,8 +96,7 @@ pub struct Model<'g> {
     /// Tokens ja vistos; a posicao do proximo token e `tokens.len()`.
     pub tokens: Vec<u32>,
     b: Bufs,
-    /// `h_nextn` do ultimo token do tronco (R depois da camada 39, antes da cabeca), copiado no fim das camadas.
-    hn: DevBuf, max_ctx: usize,
+    max_ctx: usize,
     /// Menor memoria livre da GPU vista durante o forward (amostrada com os pesos da camada vivos).
     pub min_free: Cell<usize>,
     /// Caminho rapido (Resident, salvo `QR_SLOW=1`): pesos repacked + graph. Substitui `resident`.
@@ -134,15 +131,15 @@ impl<'g> Model<'g> {
         let s = Stream::new().map_err(e)?;
         let fm = Module::load(cubin::FORWARD).map_err(e)?;
         let mut m = Self {
-            g, mode, argmax: fm.function("argmax_f32").map_err(e)?, argmax_mb: fm.function("argmax_mb").map_err(e)?, embed: fm.function("embed_q5k").map_err(e)?, embed_t: fm.function("embed_q5k_t").map_err(e)?, argmax_mb_t: fm.function("argmax_mb_t").map_err(e)?, wait_flag: fm.function("wait_flag").map_err(e)?, l2pf: fm.function("l2_prefetch").map_err(e)?, l2pf_last: fm.function("l2_prefetch_last").map_err(e)?, _fm: fm,
+            g, mode, argmax: fm.function("argmax_f32").map_err(e)?, argmax_mb: fm.function("argmax_mb").map_err(e)?, embed: fm.function("embed_q5k").map_err(e)?, embed_t: fm.function("embed_q5k_t").map_err(e)?, argmax_mb_t: fm.function("argmax_mb_t").map_err(e)?, wait_flag: fm.function("wait_flag").map_err(e)?, _fm: fm,
             gemv: Gemv::new().map_err(e)?, hcm: HcMoe::new().map_err(e)?, gdn_k: GdnKernels::new().map_err(e)?,
             attn: Attn::new().map_err(e)?,
             te: TokenEmbd::new(g)?, hash: PleHash::new(&hp)?, table: PleTable::new(g)?,
             ple: PleGpu::new(g, &hp, 1, &s)?, ple_il: 1,
             resident: None,
             head_hc: Self::load_hc_head(g, &s)?, head_out: None,
-            gdn: (0..N_LAYER).map(|_| None).collect(), kv: (0..=N_LAYER).map(|_| None).collect(),
-            tokens: vec![], b: Bufs::new()?, hn: f32buf(R_LEN)?, max_ctx, hp, dev, s, min_free: Cell::new(usize::MAX), fast: None, timing: Default::default(), topk: Default::default(), router: std::rc::Rc::new(Cell::new([0.0; N_EXPERT])),
+            gdn: (0..N_LAYER).map(|_| None).collect(), kv: (0..N_LAYER).map(|_| None).collect(),
+            tokens: vec![], b: Bufs::new()?, max_ctx, hp, dev, s, min_free: Cell::new(usize::MAX), fast: None, timing: Default::default(), topk: Default::default(), router: std::rc::Rc::new(Cell::new([0.0; N_EXPERT])),
         };
         let kt = KvType::from_env()?;
         for il in 0..N_LAYER {
@@ -522,7 +519,7 @@ pub fn f32_to_f16(x: f32) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{compare, download, golden, GOLDEN, MODEL};
+    use crate::{compare, download, golden, golden_dir, test_model};
     use std::time::Instant;
 
     #[test]
@@ -553,13 +550,14 @@ mod tests {
     /// Streaming a partir do estado do golden (apos o prompt); step_0 e step_1 encadeados no NOSSO estado.
     #[test]
     fn streaming_matches_golden() {
-        if golden("step_1", "l_last-39").is_none() || !std::path::Path::new(MODEL).exists() { eprintln!("SKIP: sem golden/modelo"); return; }
+        if golden("step_1", "l_last-39").is_none() { eprintln!("SKIP: sem golden"); return; }
+        let Some(model) = test_model() else { return };
         let used = std::process::Command::new("nvidia-smi").args(["--query-gpu=memory.used", "--format=csv,noheader,nounits"]).output().ok()
             .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u32>().ok()).unwrap_or(u32::MAX);
         if used > 22900 { eprintln!("SKIP: GPU em {used} MiB"); return; }
-        let meta = std::fs::read_to_string(format!("{GOLDEN}/meta.json")).unwrap();
+        let meta = std::fs::read_to_string(format!("{}/meta.json", golden_dir("ref64").unwrap())).unwrap();
         let (prompt, gen_) = (ids(&meta, "prompt_ids"), ids(&meta, "generated_ids"));
-        let gg = Gguf::open(MODEL).unwrap();
+        let gg = Gguf::open(&model).unwrap();
         let mut m = Model::new(&gg, Mode::Streaming, 64).unwrap();
         let vram0 = m.free_vram().unwrap();
 
@@ -634,11 +632,12 @@ mod tests {
     #[test]
     #[ignore]
     fn scratch_prompt_matches_golden() {
-        if golden("step_prompt", "l_last-0").is_none() || !std::path::Path::new(MODEL).exists() { eprintln!("SKIP"); return; }
-        let meta = std::fs::read_to_string(format!("{GOLDEN}/meta.json")).unwrap();
+        if golden("step_prompt", "l_last-0").is_none() { eprintln!("SKIP: sem golden"); return; }
+        let Some(model) = test_model() else { return };
+        let meta = std::fs::read_to_string(format!("{}/meta.json", golden_dir("ref64").unwrap())).unwrap();
         let prompt = ids(&meta, "prompt_ids");
         let np = prompt.len();
-        let gg = Gguf::open(MODEL).unwrap();
+        let gg = Gguf::open(&model).unwrap();
         let mut m = Model::new(&gg, Mode::Streaming, 64).unwrap();
         let gold: Vec<Vec<f32>> = (0..N_LAYER).map(|il| gd("step_prompt", &format!("l_last-{il}"))).collect();
         let mut cos = vec![vec![f64::NAN; N_LAYER]; np];
@@ -699,13 +698,12 @@ mod tests {
     #[test]
     #[ignore]
     fn long_prompt_vs_golden() {
-        let dir = "E:/DEV/King/golden/ref600";
-        if !std::path::Path::new(&format!("{dir}/meta.json")).exists() { eprintln!("SKIP"); return; }
+        let (Some(dir), Some(model)) = (golden_dir("ref600"), test_model()) else { eprintln!("SKIP: sem golden/ref600 ou modelo"); return };
         let meta = std::fs::read_to_string(format!("{dir}/meta.json")).unwrap();
         let prompt = ids(&meta, "prompt_ids");
         let np = prompt.len();
         let rd = |n: &str| crate::npy::read(&format!("{dir}/step_prompt/{n}.npy")).unwrap().data;
-        let gg = Gguf::open(MODEL).unwrap();
+        let gg = Gguf::open(&model).unwrap();
         let mut m = Model::with_path(&gg, Mode::Resident, np + 8, false).unwrap();
         let gold: Vec<Vec<f32>> = (0..N_LAYER).map(|il| rd(&format!("l_last-{il}"))).collect();
         let mut cos = vec![vec![f64::NAN; N_LAYER]; np];
@@ -738,12 +736,11 @@ mod tests {
     #[test]
     #[ignore]
     fn decode_vs_decode_golden() {
-        let dir = "E:/DEV/King/golden/dec160";
-        if !std::path::Path::new(&format!("{dir}/meta.json")).exists() { eprintln!("SKIP"); return; }
+        let (Some(dir), Some(model)) = (golden_dir("dec160"), test_model()) else { eprintln!("SKIP: sem golden/dec160 ou modelo"); return };
         let meta = std::fs::read_to_string(format!("{dir}/meta.json")).unwrap();
         let prompt = ids(&meta, "prompt_ids");
         let ps = [5usize, 30, 80, 140];
-        let gg = Gguf::open(MODEL).unwrap();
+        let gg = Gguf::open(&model).unwrap();
         let mut m = Model::with_path(&gg, Mode::Resident, prompt.len() + 8, false).unwrap();
         let mut cos = vec![vec![f64::NAN; N_LAYER]; ps.len()];
         let mut mx = vec![vec![0f32; N_LAYER]; ps.len()];
@@ -794,12 +791,11 @@ mod tests {
     #[test]
     #[ignore]
     fn fixed_seed_decode() {
-        let dir = "E:/DEV/King/golden/dec8";
-        if !std::path::Path::new(&format!("{dir}/meta.json")).exists() { eprintln!("SKIP"); return; }
+        let (Some(dir), Some(model)) = (golden_dir("dec8"), test_model()) else { eprintln!("SKIP: sem golden/dec8 ou modelo"); return };
         let meta = std::fs::read_to_string(format!("{dir}/meta.json")).unwrap();
         let prompt = ids(&meta, "prompt_ids");
         let fix: usize = std::env::var("QR_FIX_AT").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
-        let gg = Gguf::open(MODEL).unwrap();
+        let gg = Gguf::open(&model).unwrap();
         let mut m = Model::with_path(&gg, Mode::Resident, 64, false).unwrap();
         for (p, &tok) in prompt[..8].iter().enumerate() {
             let mut row = vec![];
@@ -849,10 +845,12 @@ mod tests {
     #[test]
     #[ignore]
     fn perturbation_sensitivity() {
-        let meta = std::fs::read_to_string(format!("{GOLDEN}/meta.json")).unwrap();
+        if golden("step_prompt", "l_last-0").is_none() { eprintln!("SKIP: sem golden"); return; }
+        let Some(model) = test_model() else { return };
+        let meta = std::fs::read_to_string(format!("{}/meta.json", golden_dir("ref64").unwrap())).unwrap();
         let prompt = ids(&meta, "prompt_ids");
         let np = prompt.len();
-        let gg = Gguf::open(MODEL).unwrap();
+        let gg = Gguf::open(&model).unwrap();
         let run = |q8: bool| -> Vec<Vec<Vec<f32>>> {
             // SAFETY: teste single-thread (--test-threads=1); so Gemv::new le a variavel.
             unsafe { if q8 { std::env::set_var("QR_Q8_1", "1") } else { std::env::remove_var("QR_Q8_1") } }

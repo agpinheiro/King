@@ -153,7 +153,7 @@ static std::string ids_json(const std::vector<llama_token> & v) {
 static void usage(const char * a0) {
     printf(
         "usage: %s <dump|greedy> [options]\n"
-        "  -m, --model PATH      GGUF (default E:/models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf)\n"
+        "  -m, --model PATH      GGUF, first shard (default: $KING_MODEL)\n"
         "  -f, --prompt FILE     prompt text file (raw bytes, parse_special = true)\n"
         "  -o, --out DIR         output directory (created)\n"
         "  -c, --ctx N           n_ctx (default 4096)\n"
@@ -169,7 +169,7 @@ static void usage(const char * a0) {
 }
 
 int main(int argc, char ** argv) {
-    std::string mode, model = "E:/models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", prompt_file, out_dir, kv = "f16";
+    std::string mode, model = getenv("KING_MODEL") ? getenv("KING_MODEL") : "", prompt_file, out_dir, kv = "f16";
     std::string dump_list = "prompt,0,1";
     int n_ctx = 4096, n_gen = -1, ubatch = 2048, threads = 8; bool tokenwise = false;
     bool stop_eog = false;

@@ -7,19 +7,32 @@ pub mod hc_moe;
 pub mod ple;
 pub mod forward;
 pub mod gemv_fast;
-pub mod mk;
 pub mod mmq;
 
 use king_cuda::{DevBuf, Stream};
 
-/// Modelo usado em todos os testes.
-pub const MODEL: &str = "E:/models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf";
-/// Dump do llama.cpp (tools/golden): prompt de 55 tokens, KV f16, passos `step_prompt`, `step_0`, `step_1`.
-pub const GOLDEN: &str = "E:/DEV/King/golden/ref64";
+/// Primeiro shard do GGUF para testes e exemplos, de `KING_MODEL`. `None` (com o motivo no stderr) se a variavel nao
+/// esta definida ou o arquivo nao existe: o teste pula.
+pub fn test_model() -> Option<String> {
+    match std::env::var("KING_MODEL") {
+        Ok(p) if std::path::Path::new(&p).exists() => Some(p),
+        Ok(p) => { eprintln!("SKIP: KING_MODEL={p} nao existe"); None }
+        Err(_) => { eprintln!("SKIP: KING_MODEL nao definido (caminho do primeiro shard do GGUF)"); None }
+    }
+}
 
-/// Tensor da referencia, ex. `golden("step_0", "hc_mixed-0")`. `None` se o dump nao existe (teste pula).
+/// Um dump do llama.cpp (tools/golden) sob `KING_GOLDEN`, o diretorio com `ref64`, `dec160`, `dec8`... `None` se a variavel
+/// nao esta definida ou o dump nao existe: o teste pula.
+pub fn golden_dir(name: &str) -> Option<String> {
+    let Ok(root) = std::env::var("KING_GOLDEN") else { eprintln!("SKIP: KING_GOLDEN nao definido (diretorio dos dumps do tools/golden)"); return None };
+    let d = format!("{root}/{name}");
+    std::path::Path::new(&d).is_dir().then_some(d)
+}
+
+/// Tensor da referencia `ref64` (prompt de 55 tokens, KV f16, passos `step_prompt`, `step_0`, `step_1`), ex.
+/// `golden("step_0", "hc_mixed-0")`. `None` se o dump nao existe (teste pula).
 pub fn golden(step: &str, name: &str) -> Option<npy::Array> {
-    let p = format!("{GOLDEN}/{step}/{name}.npy");
+    let p = format!("{}/{step}/{name}.npy", golden_dir("ref64")?);
     std::path::Path::new(&p).exists().then(|| npy::read(&p).unwrap_or_else(|e| panic!("{p}: {e}")))
 }
 

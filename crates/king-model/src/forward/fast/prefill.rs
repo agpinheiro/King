@@ -1,9 +1,9 @@
 //! Prefill em lote: o prompt entra em blocos de T tokens (QR_PREFILL_T, padrao 512) em vez de um `decode` por token.
 //!
-//! Por bloco, camada a camada, o mesmo forward do `flayer_v` (spec.rs) com T colunas:
+//! Por bloco, camada a camada, o forward de um token (`flayer` do fast.rs) com T colunas:
 //! - densos, HC, shared e experts em MMQ (`crate::mmq`, tensor cores int8 portados do llama.cpp; experts em grupos de 16
 //!   pares por expert); `QR_MMQ=0` volta ao `Fast::gemv_t` / `group4`. Roteador F32 em `pf_sgemm_nt`;
-//! - GDN: `gdn_decode_t` (a recorrencia de T tokens dentro do kernel, sem retratos);
+//! - GDN: `gdn_decode_t` (a recorrencia de T tokens dentro do kernel);
 //! - atencao: `prep_t` grava K/V das T posicoes, depois `pf_attn` (prefill.cu): causal, um bloco por (cabeca kv, token);
 //! - QSA (King Engine com o indexer ligado): k_raw, pools que fecham, anel e, acima de 2048, top-512 pools + cauda por token,
 //!   com a mesma conta do s6.cu. O estado do indexer fica como o decode token a token deixaria.
@@ -147,7 +147,7 @@ impl<'g> Model<'g> {
             for il in 0..N_LAYER {
                 if il == self.ple_il {
                     s.copy_htod(&w.bb, &emb).map_err(e)?;
-                    self.ple.step_t(s, w.r.ptr, w.bb.ptr, w.big.ptr, Ws::at(&w.big, w.t * 8192), t, 0)?;
+                    self.ple.step_t(s, w.r.ptr, w.bb.ptr, w.big.ptr, Ws::at(&w.big, w.t * 8192), t)?;
                     self.tick(&w, 8)?;
                 }
                 self.pf_layer(fw, &w, il, t, pos0, qsa)?;
@@ -172,7 +172,6 @@ impl<'g> Model<'g> {
                 let (mut x, mut nn, mut pv, mut pi, mut cnt, mut o) = (self.b.logits.ptr, rows as i32, fw.pv.ptr, fw.pi.ptr, fw.cnt.ptr, w.out.ptr);
                 // SAFETY: argmax_mb_t(const float*, int, float*, int*, unsigned*, int*), uma coluna.
                 unsafe { s.launch(self.argmax_mb_t, Launch { grid: (ARGMAX_G, 1, 1), block: (1024, 1, 1), smem: 0 }, &mut [arg!(x), arg!(nn), arg!(pv), arg!(pi), arg!(cnt), arg!(o)]).map_err(e)?; }
-                s.copy_dtod_raw(self.hn.ptr, Ws::at(&w.r, (t - 1) * R_LEN), R_LEN * 4).map_err(e)?;
                 let mut id = [0i32];
                 s.copy_dtoh(&mut id, &w.out).map_err(e)?;
                 s.sync().map_err(e)?;
@@ -215,7 +214,7 @@ impl<'g> Model<'g> {
         }
     }
 
-    /// HC_MIX de T colunas (`vmix` do spec.rs com o hc_up fundido em grupos de 4).
+    /// HC_MIX de T colunas (o `fhc_mix` do fast.rs com o hc_up fundido em grupos de 4).
     fn pmix(&self, fw: &FastW, w: &Ws, hc: &FHc, t: usize, normed: bool, out: u64) -> Res<()> {
         let s = &self.s;
         if !normed { self.hcm.hc_norm_t(s, w.r.ptr, hc.norm.ptr, w.xn.ptr, t).map_err(e)?; }
@@ -254,7 +253,7 @@ impl<'g> Model<'g> {
                 self.pmm(fw, w, ba, w.a.ptr, N_EMBD, w.ba.ptr, t, 0)?;
                 self.tick(w, 1)?;
                 let st = self.gdn[il].as_ref().unwrap();
-                gdn_decode_t(&self.gdn_k, s, gw, st, Ws::at(&w.big, tt * 12288), bo, w.big.ptr, w.ba.ptr, by, t, 0, 0).map_err(e)?;
+                gdn_decode_t(&self.gdn_k, s, gw, st, Ws::at(&w.big, tt * 12288), bo, w.big.ptr, w.ba.ptr, by, t).map_err(e)?;
                 self.tick(w, 2)?;
                 self.pmm(fw, w, out, by, 4096, w.y.ptr, t, 0)?;
                 self.tick(w, 1)?;

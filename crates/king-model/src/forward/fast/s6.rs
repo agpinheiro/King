@@ -6,7 +6,7 @@
 //! Estado GDN, KV, historico da PLE e `tokens` sao os do modelo: os caminhos podem ser trocados entre tokens.
 //! A atencao vai ate o `--ctx` do modelo; acima de `S6_MAX_POS` vai por flash-decoding por cabeca kv (s6.cu: `attn_gqa_part`)
 //! sobre as celulas que o indexer QSA escolhe (top 512 pools de 4 + cauda; abaixo de 2048 isso e a atencao densa). O
-//! indexer so existe aqui (o graph segue denso); `QR_QSA=0` desliga (densa em qualquer contexto). MTP/spec continuam no graph.
+//! indexer so existe aqui (o graph segue denso); `QR_QSA=0` desliga (densa em qualquer contexto).
 //! Env: QR_S6_X8R=0 desliga o x em int8 nas linhas Q8_0 (ligado por padrao), QR_S6_X8C=1 (x em int8 nas colunas Q8_0), QR_S6_PERT=1 (atrasos aleatorios antes de cada
 //! arrive: teste de determinismo), QR_S6_PROF=1 (tempo por fase, impresso no fim;
 //! QR_S6_PROF_FROM=N: so as posicoes >= N).
@@ -231,7 +231,6 @@ impl<'g> Model<'g> {
                 hk(il, s, &b.r)?;
             }
         }
-        s.copy_dtod_raw(self.hn.ptr, b.r.ptr, R_LEN * 4).map_err(e)?; // h_nextn (R depois da camada 39)
         let (mut x, mut n, mut pv, mut pi, mut cnt, mut o, mut pp) = (b.logits.ptr, (b.logits.bytes / 4) as i32, fw.pv.ptr, fw.pi.ptr, fw.cnt.ptr, b.tok.ptr, b.pos.ptr);
         // SAFETY: argmax_mb(const float*, int, float*, int*, unsigned*, int*, unsigned*).
         unsafe { s.launch(self.argmax_mb, Launch { grid: (ARGMAX_G, 1, 1), block: (1024, 1, 1), smem: 0 }, &mut [arg!(x), arg!(n), arg!(pv), arg!(pi), arg!(cnt), arg!(o), arg!(pp)]).map_err(e)?; }

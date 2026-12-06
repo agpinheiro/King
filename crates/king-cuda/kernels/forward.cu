@@ -113,17 +113,6 @@ extern "C" __global__ void wait_flag(volatile unsigned* f) {
     __threadfence_system();
 }
 
-// Puxa `bytes` de `p` para a L2 (1 linha de 128 B por thread e passada), sem esperar os dados: serve para esconder a
-// latencia de DRAM de um GEMV pequeno que vem logo depois (roda num ramo paralelo do graph).
-extern "C" __global__ void l2_prefetch(const char* p, unsigned long long bytes) {
-    for (unsigned long long o = ((unsigned long long)blockIdx.x * blockDim.x + threadIdx.x) * 128; o < bytes; o += (unsigned long long)gridDim.x * blockDim.x * 128)
-        asm volatile("prefetch.global.L2 [%0];" :: "l"(p + o));
-}
-extern "C" __global__ void l2_prefetch_last(const char* p, unsigned long long bytes) {
-    for (unsigned long long o = ((unsigned long long)blockIdx.x * blockDim.x + threadIdx.x) * 128; o < bytes; o += (unsigned long long)gridDim.x * blockDim.x * 128)
-        asm volatile("prefetch.global.L2::evict_last [%0];" :: "l"(p + o));
-}
-
 extern "C" __global__ void argmax_mb(const float* x, int n, float* pv, int* pi, unsigned* cnt, int* out, unsigned* posp) { argmax_mb_b(x, n, pv, pi, cnt, out, posp); }
 extern "C" __global__ void embed_q5k(const unsigned char* tbl, const int* tokp, int vocab, float* r) { embed_q5k_b(tbl, tokp, vocab, r); }
 // Colunas em gridDim.y: x + y*n, parciais pv/pi por coluna (gridDim.x cada), contador cnt[y], out[y]; sem posp.

@@ -133,7 +133,7 @@ impl Attn {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{GOLDEN, MODEL, compare, download, golden, upload};
+    use crate::{compare, download, golden, test_model, upload};
     use king_cuda::Device;
 
     fn f16_to_f32(h: u16) -> f32 {
@@ -195,7 +195,8 @@ mod tests {
         if golden("step_prompt", &format!("Qcur_full-{il}")).is_none() { eprintln!("SKIP: sem golden"); return; }
         let _dev = Device::new().unwrap();
         let s = Stream::new().unwrap();
-        let g = king_gguf::Gguf::open(MODEL).unwrap();
+        let Some(model) = test_model() else { return };
+        let g = king_gguf::Gguf::open(&model).unwrap();
         let (qw, kw) = (weight(&g, &format!("blk.{il}.attn_q_norm.weight")), weight(&g, &format!("blk.{il}.attn_k_norm.weight")));
         let (dqw, dkw) = (upload(&s, &qw).unwrap(), upload(&s, &kw).unwrap());
         let at = Attn::new().unwrap();
@@ -206,7 +207,7 @@ mod tests {
         let out = PrepOut::new().unwrap();
         let gt = |step: &str, name: &str| {
             let (n, suf) = name.split_once('#').map_or((name, String::new()), |(n, _)| (n, "#2".into()));
-            golden(step, &format!("{n}-{il}{suf}")).unwrap_or_else(|| panic!("{GOLDEN}/{step}/{n}-{il}{suf}")).data
+            golden(step, &format!("{n}-{il}{suf}")).unwrap_or_else(|| panic!("ref64/{step}/{n}-{il}{suf}")).data
         };
 
         // Prompt: 55 celulas, reconstruidas pelo nosso prep a partir de Qcur_full/Kcur/Vcur (cruas) do golden.

@@ -81,17 +81,11 @@ extern "C" __global__ void ple_inject(float* R, const float* key, const float* v
 // Coluna = gridDim.y (x + y*n_in, y + y*n_out).
 extern "C" __global__ void ple_matvec_bf16_t(const unsigned short* w, const float* x, float* y, int n_in, int n_out) {
     ple_matvec_bf16_b(w, x + (size_t)blockIdx.y * n_in, y + (size_t)blockIdx.y * n_out, n_in, n_out); }
-// T tokens em ordem dentro do kernel; R [T][8192], key [T][8192], value [T][2048]; snap = hist depois de cada token menos o ultimo.
+// T tokens em ordem dentro do kernel; R [T][8192], key [T][8192], value [T][2048].
 extern "C" __global__ void ple_inject_t(float* R, const float* key, const float* value, const float* norm_key, const float* norm_query, const float* norm_conv,
-                                        const float* conv_w, float* hist, float* gate_out, float* gated_out, float* conv_out, float eps, int nt, float* snap) {
+                                        const float* conv_w, float* hist, float* gate_out, float* gated_out, float* conv_out, float eps, int nt) {
     for (int i = 0; i < nt; i++) {
         ple_inject_b(R + (size_t)i * CH, key + (size_t)i * CH, value + (size_t)i * N_EMBD, norm_key, norm_query, norm_conv, conv_w, hist, gate_out, gated_out, conv_out, eps);
-        if (snap && i + 1 < nt) {
-            for (int e = threadIdx.x; e < N_EMBD; e += blockDim.x) {
-                const int c = blockIdx.x * N_EMBD + e;
-                for (int j = 0; j < HIST; j++) snap[(size_t)i * HIST * CH + j * CH + c] = hist[j * CH + c];
-            }
-        }
         __syncthreads();
     }
 }

@@ -192,9 +192,11 @@ fn main() -> Result<(), String> {
         let first = a.3.iter().zip(&b.3).position(|(x, y)| x != y);
         let gconv = a.2.iter().zip(&b.2).map(|(x, y)| cos(&x.0, &y.0)).fold(1f64, f64::min);
         let gs = a.2.iter().zip(&b.2).map(|(x, y)| cos(&x.1, &y.1)).fold(1f64, f64::min);
+        // erro relativo do estado S: max |d| / max |S| por camada, o pior das camadas GDN
+        let grel = a.2.iter().zip(&b.2).map(|(x, y)| mad(&x.1, &y.1) / x.1.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-30)).fold(0f32, f32::max);
         let top5 = |l: &[f32]| { let mut ix: Vec<usize> = (0..l.len()).collect(); ix.sort_by(|&i, &j| l[j].partial_cmp(&l[i]).unwrap()); ix.truncate(5); ix };
         println!("pfcheck len {pflen} kv {:?} mk {} T {}: top1 {} vs {} {}; top5 {:?} vs {:?}", king_model::attn::KvType::from_env()?, m.mk_level(), if ts[k - 1].is_empty() { "padrao" } else { &ts[k - 1] }, a.0, b.0, if a.0 == b.0 { "IGUAL" } else { "DIFERENTE" }, top5(&a.1), top5(&b.1));
-        println!("  logits cos {:.7} max|d| {:.4}; GDN conv cos min {:.7}, S cos min {:.7}", cos(&a.1, &b.1), mad(&a.1, &b.1), gconv, gs);
+        println!("  logits cos {:.7} max|d| {:.4}; GDN conv cos min {:.7}, S cos min {:.7}, S erro rel max {:.2e}", cos(&a.1, &b.1), mad(&a.1, &b.1), gconv, gs, grel);
         println!("  greedy {n}: {agree}/{n} iguais, primeira divergencia {}; velocidade token a token {:.1} t/s, prefill {:.1} t/s",
                  first.map_or("nenhuma".to_string(), |i| i.to_string()), pflen as f64 / a.4, pflen as f64 / b.4);
         }

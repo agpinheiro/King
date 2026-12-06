@@ -630,6 +630,8 @@ __device__ __noinline__ void attn_gqa(u32* A_, const LP* lp, float* scr, int* er
     attn_gqa_comb(part, hh, c, xp, x64 + 320, bm, tid, wid, lane);
 }
 
+#include "head4.cuh"   // cabeca com triagem (F_SCR) e o s6_head
+
 // O corpo e compilado duas vezes (s6_run / s6_run_long, abaixo): com LG = true a atencao vai por attn_gqa (n > MAXP).
 // Duas instancias para o caminho curto nao pagar a alocacao de registradores do longo (+250 us/token medidos com um so).
 // KQ: KV q4_0 (kvq4.cuh), mais duas (s6_run_q4 / s6_run_long_q4); a f16 compila como antes.
@@ -790,9 +792,11 @@ __device__ __forceinline__ void s6_body(const Cfg& C) {
             cp_wait_all(); __syncthreads(); ST(mix * 12 + 5);   // os cp.async de todos (pref / stage) terminam antes desta barreira
 
             if (head) {   // ---------------- cabeca: linhas do output.weight nos nsm SMs; os logits vao para a memoria global
-                const int t0 = (int)((long long)sm * C.nht / nsm), nt_ = (int)((long long)(sm + 1) * C.nht / nsm) - t0;
-                rows<14, false, true>(mw + (size_t)t0 * T14, nt_, 8, x64, C.logits + (size_t)t0 * 4, wid, lane);
-                ST(6);
+                if (!(C.flags & F_SCR)) {   // F_SCR: a cabeca com triagem vai pelo s6_hscr, lancado depois deste (head4.cuh)
+                    const int t0 = (int)((long long)sm * C.nht / nsm), nt_ = (int)((long long)(sm + 1) * C.nht / nsm) - t0;
+                    rows<14, false, true>(mw + (size_t)t0 * T14, nt_, 8, x64, C.logits + (size_t)t0 * 4, wid, lane);
+                    ST(6);
+                }
             } else if (mix == 0) {
               if (wk) {
                 float* GQ = (float*)(A_ + OGQ) + g * 264;

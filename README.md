@@ -79,6 +79,16 @@ O King Engine (`kernels/s6.cu`, `forward/fast/s6.rs`) roda **um lançamento por 
 - O vetor de entrada vira int8 nas linhas Q8_0 e o produto usa `dp4a` (padrão; `QR_S6_X8R=0` volta ao f32).
 - Acima de 2048 posições a atenção vira flash-decoding por cabeça kv: 32 SMs por cabeça, parciais
   (m, z, o) no L2.
+- **Cabeça com triagem** (`kernels/head4.cuh`, `forward/fast/s6/head.rs`): em vez de ler os 398 MiB da `output.weight`
+  Q6_K por token, um kernel cooperativo próprio, lançado logo depois do token, varre um plano de 4 bits tirado dos
+  próprios códigos Q6_K (290 MiB) e calcula para cada linha o logit aproximado e um limite de erro demonstrável. Só as
+  linhas cujo limite ainda alcança o k'-ésimo melhor são reavaliadas, exatas, na Q6_K (em média ~6 por token no greedy).
+  O resultado é o mesmo, bit a bit: o argmax é o da cabeça cheia, e no sampling com `top_k` ≤ 256 (k' = top_k + 1,
+  com um 5º bit de 62 MiB para apertar o limite) os logits reavaliados são idênticos e os de fora valem −inf, então o
+  sorteio dá o mesmo token para a mesma semente. Sem `top_k` (só top-p) ou com `repeat_penalty` o passo usa a cabeça
+  cheia. A cabeça cai de ~560 para ~390 µs por token (`QR_S6_PROF=1`); no bench, mediana de 4,75 ms contra 4,89 e
+  p95 de 5,06 contra 5,6–6,7; no servidor, ~203 t/s contra ~198 em temp 0 e ~199 contra ~196 com top-k 40
+  (2026-12-06, mesma sessão). Custa 337 MiB de VRAM; `QR_HEAD=full` desliga.
 
 O gargalo hoje é a latência de cálculo por warp, não a banda.
 
@@ -116,6 +126,8 @@ $K --ppl texto.txt --ctx 4096
 | `QR_MK=0` | roda o CUDA graph no lugar do King Engine, que é o padrão |
 | `QR_S6_NSM=n` | o King Engine usa só n SMs (65 ≤ n ≤ os do dispositivo): testa o layout de placas menores |
 | `QR_S6_X8R=0` | desliga o vetor de entrada em int8 nas linhas Q8_0 (`dp4a`), ligado por padrão |
+| `QR_HEAD=full` | desliga a cabeça com triagem (devolve 337 MiB de VRAM); o resultado é o mesmo, só mais lento |
+| `QR_HEAD_Q6=host` | com a triagem, a `output.weight` Q6_K fica na RAM pinned e a reavaliação a lê pelo PCIe (398 MiB a menos de VRAM; os passos com a cabeça cheia ficam muito mais lentos) |
 | `QR_KV=q4_0` | KV cache em q4_0 com rotação de Hadamard (o mesmo que `--kv q4_0`) |
 | `QR_PREFILL=0` / `QR_MMQ=0` | prefill token a token / prefill em lote sem MMQ |
 | `QR_PREFILL_T=n` | colunas por bloco do prefill (padrão e máximo 1024): menos VRAM, prefill mais lento |
@@ -172,6 +184,8 @@ prioridade: flag > variável de ambiente > arquivo.
   O sorteio roda na GPU no lugar do argmax, no mesmo passo (~0,05 ms/token; o host recebe só o id), com o mesmo token
   que o sampling do host daria para a mesma semente; com mais de 8192 candidatos sem top-k nem min-p (raro: T alta e
   distribuição plana) os logits vêm para o host naquele passo. `KING_SAMPLE=host` força o caminho antigo, para comparar.
+  Temp 0 e `top_k` ≤ 256 sem `repeat_penalty` usam a [cabeça com triagem](#o-king-engine) (o mesmo token); só top-p, ou
+  com penalidade, a cabeça cheia.
 - Cache de um slot: se o prompt começa com o anterior inteiro (a conversa cresceu), só o sufixo passa pelo prefill;
   `cached_tokens` (OpenAI) / `cache_read_input_tokens` (Anthropic) dizem quanto veio do cache. Um prefixo comum parcial
   não aproveita nada: o estado recorrente só existe nos pontos salvos.
@@ -207,6 +221,12 @@ velocidade, nesta ordem, e diz no log o que soltou e quanto liberou:
 
 Se nem com os dois couber, ele não sobe e diz qual `--ctx` cabe (356000 já não cabe); acima de ~356k o pré-voo recusa
 antes de carregar.
+
+A tabela acima é sem a cabeça com triagem, que ocupa 337 MiB a mais. Com ela (o padrão), em 262144 sobram 1741 MiB
+depois da carga e o servidor já sobe com o retrato na RAM; o teto de contexto cai uns ~50k. Para devolver o espaço:
+`QR_HEAD_Q6=host` tira a `output.weight` Q6_K da VRAM (398 MiB; em 262144 sobram 2218 MiB, mais que sem a triagem) e
+mantém a velocidade no greedy (~203 t/s) e com top-k (~189 t/s, −5 %), mas um passo com a cabeça cheia (só top-p, ou
+`repeat_penalty`) lê os 398 MiB pelo PCIe e cai para ~27 t/s; `QR_HEAD=full` volta à cabeça de antes.
 O decode é o mesmo em qualquer `--ctx`: 121 t/s a 249k tokens de profundidade (contra ~190 com o contexto vazio).
 
 O que liberou o espaço (contra a versão anterior, que parava em ~216k): os pesos vão para arenas de 32 MiB em vez de um

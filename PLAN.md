@@ -200,6 +200,18 @@ verificação ficou em **T=2 = 6,51 ms e T=3 = 7,62 ms** (medianas), contra 4,91
 continuar se ≤ 6,0 ms e parar se > 6,4 ms. O MoE responde por +0,88 dos +1,30 ms; o down de 32 dims lê o dobro dos
 bytes. Otimizado, o piso fica em ~6,1–6,25 ms; com o resto da verificação, o n=1 dá ~1,03–1,15× na média.
 Detalhes em `docs/mtp-plan.md` §7, "Fase 0: resultado".
+**Fase 0b do `docs/mtp-plan.md` (branch `ke-mtp0b`, 2026-12-06): para.**
+- **Desenho.** As linhas densas foram para tensor core (IMMA `m16n8k32`, coluna 0 bit a bit por trecho) e o MoE para
+  jobs (expert da união, 64 dims) com o down Q4_K em IMMA.
+- **Medido (medianas, curto):** V(1) = 4,88, V(2) = 7,75, **V(3) = 8,48**, V(4) = 9,08, **V(6) = 10,47** ms. O portão
+  era continuar com V(3) ≤ 6,2 e V(6) ≤ 7,6, e parar com V(3) > 6,8.
+- **Onde está o custo.** As linhas densas escalam bem (v/z/gate +16 % com 3 colunas). Os experts pagam tudo:
+  gate/up + down + E6 sobem ×3,4 em T=3, para uma união 1,98× maior, porque os jobs viram degraus de ⌈8U/64⌉ por SM.
+  Mesmo um MoE limitado só pela banda da união daria V(3) ≈ 6,3–6,6.
+- **Speedup projetado.** Prosa fica em 0,90–1,13×. Código T=6 daria 1,3–1,7×, mas só com a aceitação de 3,57 tokens
+  por passo do DFlash2, que o King não tem.
+- **Coluna 0.** Igual ao T=1 até 1 ulp; o desvio vem da contração em FMA nas contas escalares e cresce no greedy.
+Detalhes em `docs/mtp-plan.md` §7, "Fase 0b: resultado".
 **King Engine como padrão (branch `ke-cleanup`, 2026-12-06):** `king` e `king-server` decodificam pelo King Engine com x
 int8 nas linhas (`QR_S6_X8R=0` desliga) sem variável nenhuma; `QR_MK=0` volta ao graph, que também é escolhido sozinho
 numa GPU com menos de 65 SMs (o lançamento cooperativo precisa de um bloco por SM; ver o parágrafo do `nsm` abaixo). O King Engine não tem limite de

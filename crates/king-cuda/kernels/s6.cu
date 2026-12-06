@@ -77,7 +77,7 @@ struct Cfg {
     int nsm;   // blocos da grade = SMs usados (s6.rs: Layout)
     // PLE pela area pinned (prow != 0): as 16 linhas IQ4_NL cruas (16 x 72 B) que o host copia do mmap DEPOIS de lancar
     // este kernel, enquanto a camada 0 roda; ele grava *pflag = pseq quando terminou. O bloco 0 le e dequantiza para emb e
-    // grava err[2] = pseq; os outros esperam por isso. Com prow == 0 o ple_embd vem de emb, escrito pelo host.
+    // grava err[3] = pseq; os outros esperam por isso. Com prow == 0 o ple_embd vem de emb, escrito pelo host.
     u32 pseq; const u8* prow; const u32* pflag;
 };
 static_assert(sizeof(Cfg) == 192, "Cfg (s6.rs)");
@@ -639,6 +639,8 @@ __device__ __noinline__ void attn_gqa(u32* A_, const LP* lp, float* scr, int* er
     attn_gqa_comb(part, hh, c, xp, x64 + 320, bm, tid, wid, lane);
 }
 
+#include "head4.cuh"   // cabeca com triagem (F_SCR) e o s6_head
+
 // O corpo e compilado duas vezes (s6_run / s6_run_long, abaixo): com LG = true a atencao vai por attn_gqa (n > MAXP).
 // Duas instancias para o caminho curto nao pagar a alocacao de registradores do longo (+250 us/token medidos com um so).
 // KQ: KV q4_0 (kvq4.cuh), mais duas (s6_run_q4 / s6_run_long_q4); a f16 compila como antes.
@@ -720,7 +722,7 @@ __device__ __forceinline__ void s6_body(const Cfg& C) {
 #pragma unroll
                         for (int j = 0; j < 9; j++) hh[j] = __ldcs(C.phist + j * 8192 + cch); }
                     if (C.prow) {   // linhas do host: so o bloco 0 vai ao PCIe (64 blocos lendo a memoria do host custavam ~110 us)
-                        u32* pdone = (u32*)C.err + 2;   // C.err[2]: o ple_embd deste passo (C.pseq) esta em C.emb
+                        u32* pdone = (u32*)C.err + 3;   // C.err[3] (err[1], err[2] sao da cabeca, head4.cuh): o ple_embd deste passo (C.pseq) esta em C.emb
                         if (sm == 0) {   // espera a flag na memoria do host e dequantiza as 16 linhas, bit a bit o dequant_row da CPU
                             if (tid == 0) { const long long c0 = clock64(); int it = 0;
                                 while (ld_acq_sys(C.pflag) != C.pseq) if ((++it & 255) == 0 && (*(volatile int*)C.err || clock64() - c0 > TIMEOUT_CYC)) { atomicCAS(C.err, 0, 1 + L); break; } }
@@ -824,9 +826,11 @@ __device__ __forceinline__ void s6_body(const Cfg& C) {
             cp_wait_all(); __syncthreads(); ST(mix * 12 + 5);   // os cp.async de todos (pref / stage) terminam antes desta barreira
 
             if (head) {   // ---------------- cabeca: linhas do output.weight nos nsm SMs; os logits vao para a memoria global
-                const int t0 = (int)((long long)sm * C.nht / nsm), nt_ = (int)((long long)(sm + 1) * C.nht / nsm) - t0;
-                rows<14, false, true>(mw + (size_t)t0 * T14, nt_, 8, x64, C.logits + (size_t)t0 * 4, wid, lane);
-                ST(6);
+                if (!(C.flags & F_SCR)) {   // F_SCR: a cabeca com triagem vai pelo s6_hscr, lancado depois deste (head4.cuh)
+                    const int t0 = (int)((long long)sm * C.nht / nsm), nt_ = (int)((long long)(sm + 1) * C.nht / nsm) - t0;
+                    rows<14, false, true>(mw + (size_t)t0 * T14, nt_, 8, x64, C.logits + (size_t)t0 * 4, wid, lane);
+                    ST(6);
+                }
             } else if (mix == 0) {
               if (wk) {
                 float* GQ = (float*)(A_ + OGQ) + g * 264;

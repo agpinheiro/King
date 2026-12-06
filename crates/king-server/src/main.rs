@@ -6,7 +6,9 @@
 //! `timings` por token e o fim do raciocinio por `/v1/chat/completions/control`.
 //!
 //! king-server [--model GGUF] [--ctx 32768] [--kv q4_0|f16] [--host 127.0.0.1] [--port 8090] [--alias king]
-//!             [--reasoning off|low|high|xhigh]  (esforco quando o pedido nao diz; o pedido ainda manda)
+//!             [--reasoning off|low|high|xhigh]  (esforco quando o pedido nao diz; o pedido ainda manda) [--env ARQ]
+//! Tudo isso tambem vem de um `.env` (KING_MODEL, KING_CTX, KING_KV, KING_HOST, KING_PORT, KING_ALIAS, KING_REASONING e
+//! qualquer QR_*); veja `.env.example`. Prioridade: flag > ambiente > arquivo.
 mod api;
 mod sample;
 mod ui;
@@ -303,14 +305,53 @@ fn handle(rq: Request, jobs: &Sender<Job>, info: &Info) {
     if let Err(e) = r { eprintln!("http {url}: {e}"); }
 }
 
+/// Le `KEY=VALUE` de um `.env` para o ambiente do processo (linhas vazias e `#` ignoradas, aspas em volta do valor
+/// tiradas). O que ja esta no ambiente vence o arquivo; as flags vencem os dois. `--env ARQ` escolhe o arquivo; sem
+/// ele, `.env` na pasta atual, se existir.
+fn load_env() -> Res<()> {
+    let args: Vec<String> = std::env::args().collect();
+    let explicit = args.iter().position(|a| a == "--env").map(|i| args.get(i + 1).cloned().ok_or("--env precisa de valor")).transpose()?;
+    let path = explicit.clone().unwrap_or_else(|| ".env".into());
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(_) if explicit.is_none() => return Ok(()),
+        Err(e) => return Err(format!("{path}: {e}")),
+    };
+    for (n, l) in text.lines().enumerate() {
+        let l = l.trim();
+        if l.is_empty() || l.starts_with('#') { continue; }
+        let (k, v) = l.split_once('=').ok_or(format!("{path}:{}: esperava CHAVE=valor", n + 1))?;
+        let (k, v) = (k.trim().trim_start_matches("export ").trim(), v.trim());
+        let v = v.strip_prefix('"').and_then(|x| x.strip_suffix('"')).or_else(|| v.strip_prefix('\'').and_then(|x| x.strip_suffix('\''))).unwrap_or(v);
+        // SAFETY: chamada no comeco do main, single-thread.
+        if std::env::var_os(k).is_none() { unsafe { std::env::set_var(k, v) }; }
+    }
+    eprintln!("config de {path}");
+    Ok(())
+}
+
 fn main() -> Res<()> {
+    load_env()?;
+    // KING_KV do .env/ambiente vale como --kv
+    if let Ok(v) = std::env::var("KING_KV") {
+        // SAFETY: single-thread.
+        unsafe { std::env::set_var("QR_KV", v) };
+    }
     // KV q4_0 por padrao: com f16 em ctx 32768 sobram so ~1,4 GiB de VRAM; q4_0 deixa ~2,5 GiB (PPL +~0,5 %)
     if std::env::var_os("QR_KV").is_none() {
         // SAFETY: ainda single-thread, antes de qualquer outra thread existir.
         unsafe { std::env::set_var("QR_KV", "q4_0") };
     }
     let mut a = std::env::args().skip(1);
-    let (mut model, mut ctx, mut host, mut port, mut alias) = (std::env::var("KING_MODEL").ok(), 32768usize, "127.0.0.1".to_string(), 8090u16, "king".to_string());
+    let env = |k: &str, d: &str| std::env::var(k).unwrap_or_else(|_| d.to_string());
+    let (mut model, mut ctx, mut host, mut port, mut alias) = (
+        std::env::var("KING_MODEL").ok(),
+        env("KING_CTX", "32768").parse::<usize>().map_err(|_| "KING_CTX")?,
+        env("KING_HOST", "127.0.0.1"),
+        env("KING_PORT", "8090").parse::<u16>().map_err(|_| "KING_PORT")?,
+        env("KING_ALIAS", "king"),
+    );
+    let mut reasoning = std::env::var("KING_REASONING").ok();
     while let Some(k) = a.next() {
         let mut v = || a.next().ok_or(format!("{k} precisa de valor"));
         match k.as_str() {
@@ -319,11 +360,15 @@ fn main() -> Res<()> {
             "--host" => host = v()?,
             "--port" => port = v()?.parse().map_err(|_| "--port")?,
             "--alias" => alias = v()?,
-            "--reasoning" => { let e = api::effort_of(&v()?).map_err(|_| "--reasoning off|low|high|xhigh")?; api::DEFAULT_EFFORT.set(e).ok(); }
+            "--reasoning" => reasoning = Some(v()?),
+            "--env" => { v()?; } // ja lido em load_env
             // SAFETY: ainda single-thread; o Model le QR_KV ao criar os caches.
             "--kv" => unsafe { std::env::set_var("QR_KV", v()?) },
             _ => return Err(format!("argumento desconhecido {k}")),
         }
+    }
+    if let Some(r) = reasoning {
+        api::DEFAULT_EFFORT.set(api::effort_of(&r).map_err(|_| "--reasoning / KING_REASONING: off|low|high|xhigh")?).ok();
     }
     let model = model.ok_or("--model GGUF (o primeiro shard) ou KING_MODEL obrigatorio")?;
     let g = Gguf::open(&model).map_err(|e| format!("{model}: {e}"))?;

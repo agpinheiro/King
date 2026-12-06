@@ -9,3 +9,4 @@
 *.nsys-rep
 *.sqlite
 __pycache__/
+.env

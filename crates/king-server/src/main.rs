@@ -361,6 +361,40 @@ fn load_env() -> Res<()> {
     Ok(())
 }
 
+/// Folga minima de VRAM, tambem no meio do maior prefill: abaixo disso o WDDM pagina VRAM para a RAM e o Windows engasga.
+const MIN_FREE: usize = 1536 << 20;
+
+/// Depois da carga: com tudo ligado, o retrato do estado e o workspace do maior prefill ainda deixam `MIN_FREE` livres? Se
+/// nao, solta primeiro o que custa menos: o retrato vai para a RAM pinned (alguns ms por pedido que volta ao cache), depois
+/// o bloco do prefill encolhe de 1024 ate 128 colunas (prefill mais lento; o decode nao muda). Se nem assim couber, erro
+/// com o contexto que cabe. O padrao (ctx 32768) fica com tudo ligado.
+fn vram_policy(m: &Model, ctx: usize, per_pos: usize) -> Res<()> {
+    let free = m.free_vram()?;
+    let snap = m.state_bytes();
+    // a arena do workspace sobra ate uma regiao (32 MiB) alem do pedido
+    let ws = |t: usize| m.prefill_ws_bytes(t).unwrap_or(0) + (32 << 20);
+    let fits = |host: bool, t: usize| free >= MIN_FREE + ws(t) + if host { 0 } else { snap };
+    let mib = |b: usize| b >> 20;
+    let mut t = m.prefill_t();
+    let host = std::env::var("QR_SNAP_HOST").is_ok_and(|v| v == "1") || !fits(false, t);
+    if host {
+        m.set_snap_host(true);
+        eprintln!("VRAM: retrato do estado na RAM pinned ({} MiB a menos na GPU; +~5 ms por pedido que reaproveita o cache)", mib(snap));
+    }
+    while !fits(host, t) && t > 128 {
+        let t2 = t / 2;
+        eprintln!("VRAM: prefill em blocos de {t2} colunas em vez de {t} ({} MiB a menos de workspace; prefill mais lento, ver README)", mib(ws(t) - ws(t2)));
+        t = t2;
+    }
+    m.set_prefill_t(t);
+    if !fits(host, t) {
+        let short = MIN_FREE + ws(t) + if host { 0 } else { snap } - free;
+        return Err(format!("ctx {ctx} nao cabe: com o retrato na RAM e o prefill em blocos de {t} sobrariam {} MiB livres, o minimo e {}; cabe ~{} (--ctx)",
+                           mib(free.saturating_sub(ws(t))), mib(MIN_FREE), ctx.saturating_sub(short.div_ceil(per_pos))));
+    }
+    Ok(())
+}
+
 fn main() -> Res<()> {
     load_env()?;
     // KING_KV do .env/ambiente vale como --kv
@@ -409,29 +443,39 @@ fn main() -> Res<()> {
     let stops = vec![eos, id("<|endoftext|>")?, id("<|im_start|>")?];
     let sp = [id("<think>")?, id("</think>")?, id("<tool_call>")?, id("</tool_call>")?];
 
-    // pre-voo, como o `king`: pesos + KV (10 camadas) + indexer QSA + 1,5 GiB de folga; mais as copias por colunas do King
-    // Engine (~560 MiB), o retrato do estado (~64 MiB) e o workspace do prefill (~340 MiB a T = 1024)
+    // pre-voo, como o `king`: pesos + KV (10 camadas) + indexer QSA + 1,5 GiB de folga; mais o resto fixo medido (contexto
+    // CUDA, modulos, estados GDN, PLE, copias por colunas do King Engine, sobra das arenas: ~0,9 GiB) e o menor workspace do
+    // prefill. E a conta da configuracao minima (retrato na RAM, blocos de 128): so descarta o que nao tem chance; quem
+    // decide o que fica ligado e `vram_policy`, com a VRAM real depois da carga.
     let kvt = king_model::attn::KvType::from_env()?;
     let qsa = std::env::var("QR_QSA").map_or(true, |v| v != "0") && ctx > 2048 && std::env::var("QR_MK").map_or(true, |v| v != "0");
-    let need = resident_bytes(&g) + (ctx as u64) * (10 * kvt.token_bytes() as u64 + if qsa { 640 } else { 0 }) + (64 << 20) + (3 << 29) + ((560 + 64 + 350) << 20);
+    let per_pos = 10 * kvt.token_bytes() as u64 + if qsa { 640 } else { 0 };
+    let need = resident_bytes(&g) + ctx as u64 * per_pos + (900 << 20) + (MIN_FREE as u64) + (64 << 20);
     let dev = king_cuda::Device::new().map_err(|e| e.to_string())?;
     let (free, total) = dev.mem_info().map_err(|e| e.to_string())?;
-    eprintln!("VRAM livre {} MiB de {} MiB; precisa de {} MiB (ctx {ctx}, KV {kvt:?})", free >> 20, total >> 20, need >> 20);
-    if (free as u64) < need { return Err("VRAM livre insuficiente (pare o llama-server ou reduza --ctx)".into()); }
+    eprintln!("VRAM livre {} MiB de {} MiB; precisa de ~{} MiB (ctx {ctx}, KV {kvt:?})", free >> 20, total >> 20, need >> 20);
+    if (free as u64) < need {
+        let max = (ctx as u64).saturating_sub((need - free as u64).div_ceil(per_pos));
+        return Err(format!("VRAM livre insuficiente para ctx {ctx}: cabe ~{max} (ou pare o llama-server)"));
+    }
     let t0 = Instant::now();
     let mut m = Model::new(&g, Mode::Resident, ctx)?;
-    // aquecimento: monta o King Engine, os kernels do prefill e o retrato
-    let w = tok.encode("<|im_start|>user\nhi<|im_end|>\n", true);
+    // aquecimento: monta o King Engine e os kernels do prefill
+    let w = tok.encode("<|im_start|>user
+hi<|im_end|>
+", true);
     let (x, _) = m.prefill(&w, None, &mut |_, _| Ok(()))?;
+    m.vram_mark("prefill de aquecimento (workspace solto)");
     m.decode(x)?;
+    m.vram_mark("primeiro decode");
+    vram_policy(&m, ctx, per_pos as usize)?;
     let mut snap = None;
     m.save_state(&mut snap)?;
+    m.vram_mark("retrato do estado");
     m.reset()?;
     if let Some(s) = snap.as_mut() { s.tokens.clear(); }
-    let free = m.free_vram()?;
-    eprintln!("carga {:.1} s; caminho {}; VRAM livre {} MiB", t0.elapsed().as_secs_f64(),
-        if m.mk_level() == 2 { "King Engine" } else { "graph" }, free >> 20);
-    if free < (1536 + 350) << 20 { return Err(format!("sobram {} MiB de VRAM; o minimo e 1536 + o workspace do prefill (350)", free >> 20)); }
+    eprintln!("carga {:.1} s; caminho {}; VRAM livre {} MiB; prefill em blocos de {}", t0.elapsed().as_secs_f64(),
+        if m.mk_level() == 2 { "King Engine" } else { "graph" }, m.free_vram()? >> 20, m.prefill_t());
     let lg = PinnedBuf::new(VOCAB * 4).map_err(|e| e.to_string())?;
     let meta = |k: &str| g.metadata().get(k);
     let info = Arc::new(Info {

@@ -140,7 +140,7 @@ impl<'a> PleTable<'a> {
 
 /// Pesos da camada PLE (blk.<il>) na GPU + o estado da conv (9 vetores `nrm` anteriores, por sequencia).
 pub struct PleGpu {
-    _m: Module, mv: Function, inj: Function, mv_t: Function, inj_t: Function,
+    _m: Module, mv: Function, inj: Function, mv_t: Function, inj_t: Function, gate_t: Function, conv_t: Function, hist_t: Function,
     pub(crate) key_w: DevBuf, pub(crate) val_w: DevBuf, pub(crate) nk: DevBuf, pub(crate) nq: DevBuf, pub(crate) nc: DevBuf, pub(crate) conv_w: DevBuf, pub(crate) hist: DevBuf,
     pub(crate) emb: DevBuf, key: DevBuf, value: DevBuf,
     /// Saidas de depuracao do ultimo `step`: gate [4], gated [8192], silu(conv) [8192].
@@ -165,7 +165,8 @@ impl PleGpu {
         let ch = N_EMBD * HC;
         let this = Self {
             mv: m.function("ple_matvec_bf16").map_err(e)?, inj: m.function("ple_inject").map_err(e)?,
-            mv_t: m.function("ple_matvec_bf16_t").map_err(e)?, inj_t: m.function("ple_inject_t").map_err(e)?, _m: m,
+            mv_t: m.function("ple_matvec_bf16_t").map_err(e)?, inj_t: m.function("ple_inject_t").map_err(e)?,
+            gate_t: m.function("ple_gate_t").map_err(e)?, conv_t: m.function("ple_conv_t").map_err(e)?, hist_t: m.function("ple_hist_t").map_err(e)?, _m: m,
             key_w: raw(&nm("ple_key"), Q::BF16, PLE_ROW * N_HEADS, ch)?,
             val_w: raw(&nm("ple_value"), Q::BF16, N_EMBD, N_EMBD)?,
             nk: up32(&nm("ple_norm_key"), ch)?, nq: up32(&nm("ple_norm_query"), ch)?, nc: up32(&nm("ple_norm_conv"), ch)?,
@@ -222,6 +223,30 @@ impl PleGpu {
             w = self.val_w.ptr; y = value; n_out = N_EMBD as i32;
             s.launch(self.mv_t, Launch { grid: ((n_out as u32).div_ceil(8), t as u32, 1), block: (256, 1, 1), smem: 0 },
                      &mut [arg!(w), arg!(x), arg!(y), arg!(n_in), arg!(n_out)]).map_err(e)?;
+        }
+        self.inject_t(s, r, key, value, t)
+    }
+
+    /// `inject_t` em paralelo sobre os tokens (mesmo resultado, bit a bit): `g` = scratch de 8 T floats.
+    pub fn inject_par(&self, s: &Stream, r: u64, key: u64, value: u64, g: u64, t: usize) -> Res<()> {
+        let ch = N_EMBD * HC;
+        let (mut rp, mut kp, mut vp, mut nk, mut nq, mut gp, mut eps) = (r, key, value, self.nk.ptr, self.nq.ptr, g, self.eps);
+        let (mut nc, mut cw, mut h, mut go, mut gd, mut co, mut nt) = (self.nc.ptr, self.conv_w.ptr, self.hist.ptr, self.gate.ptr, self.gated.ptr, self.conv.ptr, t as i32);
+        // SAFETY: assinaturas em ple.cu (ple_gate_t, ple_conv_t, ple_hist_t); ponteiros de dispositivo vivos.
+        unsafe {
+            s.launch(self.gate_t, Launch { grid: (HC as u32, t as u32, 1), block: (512, 1, 1), smem: 0 },
+                     &mut [arg!(rp), arg!(kp), arg!(vp), arg!(nk), arg!(nq), arg!(gp), arg!(eps)]).map_err(e)?;
+            s.launch(self.conv_t, Launch { grid: ((ch / 256) as u32, t as u32, 1), block: (256, 1, 1), smem: 0 },
+                     &mut [arg!(rp), arg!(vp), arg!(gp), arg!(nc), arg!(cw), arg!(h), arg!(go), arg!(gd), arg!(co), arg!(nt)]).map_err(e)?;
+            s.launch(self.hist_t, Launch { grid: ((ch / 256) as u32, 1, 1), block: (256, 1, 1), smem: 0 },
+                     &mut [arg!(vp), arg!(gp), arg!(nc), arg!(h), arg!(nt)]).map_err(e)?;
+        }
+        Ok(())
+    }
+
+    /// So a injecao de `step_t` (key/value ja calculados, p. ex. pelo GEMM do prefill).
+    pub fn inject_t(&self, s: &Stream, r: u64, key: u64, value: u64, t: usize) -> Res<()> {
+        unsafe {
             let (mut rp, mut kp, mut vp, mut nk, mut nq, mut nc, mut cw, mut h, mut go, mut gd, mut co, mut eps, mut nt) =
                 (r, key, value, self.nk.ptr, self.nq.ptr, self.nc.ptr, self.conv_w.ptr,
                  self.hist.ptr, self.gate.ptr, self.gated.ptr, self.conv.ptr, self.eps, t as i32);
@@ -323,6 +348,44 @@ mod tests {
         let (m, c) = compare(got, want);
         eprintln!("{name:<28} cos {c:.7}  max-abs {m:.3e}");
         assert!(c > 0.9999, "{name}: cos {c}");
+    }
+
+    /// `inject_par` (tokens em paralelo) contra `inject_t` (sequencial) com pesos, historico e entradas sinteticos:
+    /// R, historico e saidas de depuracao iguais a 1 ulp (a contracao em FMA pode diferir entre os dois kernels). Sem modelo.
+    #[test]
+    fn ple_inject_par_matches_sequential() {
+        let _d = king_cuda::Device::new().unwrap();
+        let s = Stream::new().unwrap();
+        let mut seed = 0x2545f4914f6cdd1du64;
+        let mut v = |n: usize, a: f32| -> Vec<f32> { (0..n).map(|_| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
+            ((seed >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0) * a }).collect() };
+        let ch = N_EMBD * HC;
+        let m = Module::load(cubin::PLE).unwrap();
+        let (nk, nq, nc, cw, hist) = (v(ch, 1.0), v(ch, 1.0), v(ch, 1.0), v(ch * 4, 0.5), v(9 * ch, 1.0));
+        let mk = |m: &Module| PleGpu {
+            mv: m.function("ple_matvec_bf16").unwrap(), inj: m.function("ple_inject").unwrap(), mv_t: m.function("ple_matvec_bf16_t").unwrap(),
+            inj_t: m.function("ple_inject_t").unwrap(), gate_t: m.function("ple_gate_t").unwrap(), conv_t: m.function("ple_conv_t").unwrap(),
+            hist_t: m.function("ple_hist_t").unwrap(), _m: Module::load(cubin::PLE).unwrap(),
+            key_w: DevBuf::new(4).unwrap(), val_w: DevBuf::new(4).unwrap(), nk: upload(&s, &nk).unwrap(), nq: upload(&s, &nq).unwrap(),
+            nc: upload(&s, &nc).unwrap(), conv_w: upload(&s, &cw).unwrap(), hist: upload(&s, &hist).unwrap(), emb: DevBuf::new(4).unwrap(),
+            key: DevBuf::new(4).unwrap(), value: DevBuf::new(4).unwrap(), gate: DevBuf::new(16).unwrap(), gated: DevBuf::new(ch * 4).unwrap(),
+            conv: DevBuf::new(ch * 4).unwrap(), eps: 1e-6 };
+        for t in [1usize, 5, 40] {
+            let (r, key, value) = (v(t * ch, 2.0), v(t * ch, 2.0), v(t * N_EMBD, 1.5));
+            let (a, b) = (mk(&m), mk(&m));
+            let (ra, rb, dk, dv, g) = (upload(&s, &r).unwrap(), upload(&s, &r).unwrap(), upload(&s, &key).unwrap(), upload(&s, &value).unwrap(), DevBuf::new(t * 32).unwrap());
+            a.inject_t(&s, ra.ptr, dk.ptr, dv.ptr, t).unwrap();
+            b.inject_par(&s, rb.ptr, dk.ptr, dv.ptr, g.ptr, t).unwrap();
+            for (tag, x, y) in [("R", download(&s, &ra, t * ch).unwrap(), download(&s, &rb, t * ch).unwrap()),
+                                ("hist", download(&s, &a.hist, 9 * ch).unwrap(), download(&s, &b.hist, 9 * ch).unwrap()),
+                                ("gate", download(&s, &a.gate, 4).unwrap(), download(&s, &b.gate, 4).unwrap()),
+                                ("conv", download(&s, &a.conv, ch).unwrap(), download(&s, &b.conv, ch).unwrap())] {
+                let (mx, _) = compare(&x, &y);
+                let sc = x.iter().fold(0f32, |a, b| a.max(b.abs()));
+                eprintln!("ple inject t={t} {tag:<5} max|d| {mx:.3e} (max {sc:.2})");
+                assert!(mx <= 1e-6 * sc, "{tag}: max|d| {mx}");
+            }
+        }
     }
 
     #[test]

@@ -270,6 +270,197 @@ extern "C" __global__ void __launch_bounds__(256) pf_attn(const float* q, const 
     }
 }
 
+// ---------------------------------------------------------------- atencao de T tokens com tensor cores (mma f16)
+// Flash-attention com mma.sync m16n8k16 (f16, acumulo f32), no estilo do fattn-mma-f16 do llama.cpp (MIT; ver
+// THIRD_PARTY.md), reduzido a este caso: D = 256, GQA 8, um warp por par de tokens. As 16 linhas da mma sao as 8 cabecas q
+// da cabeca kv para 2 tokens consecutivos (densa causal: os dois leem as celulas 0..pos+1, com mascara) ou para 1 token
+// repetido (lista da selecao QSA, ou par misto). Tiles de 16 celulas de K e V em f16 na smem do warp (q4_0 dequantizado na
+// carga), S = Q K^T e O += P V em registradores, softmax online. Mesmas entradas e saidas do pf_attn.
+// grid (NKV, ceil(ceil(T / 2) / FA_WARPS)), FA_WARPS * 32 threads, smem dinamica FA_WARPS * FA_WSMEM.
+#define FA_WARPS 2
+#define FA_TC 16
+#define FA_KS 264                          // stride (halves) das linhas de K/V; 528 B: ldmatrix sem conflito de banco
+#define FA_WSMEM (2 * FA_TC * FA_KS * 2)   // K e V de um warp; tambem cabe a saida [16][264] f32
+__device__ __forceinline__ void mma_f16(float (&d)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ void ldsm4(unsigned (&r)[4], const __half* p) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"((unsigned)__cvta_generic_to_shared(p)));
+}
+__device__ __forceinline__ void ldsm4t(unsigned (&r)[4], const __half* p) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"((unsigned)__cvta_generic_to_shared(p)));
+}
+__device__ __forceinline__ unsigned h2u(float a, float b) { const __half2 h = __floats2half2_rn(a, b); return *(const unsigned*)&h; }
+__device__ __forceinline__ void cp16(void* s, const void* g) {
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 16;" :: "r"((unsigned)__cvta_generic_to_shared(s)), "l"(g));
+}
+
+// Um par (ta, tb) (tb == ta: um token so). n celulas; coluna ci vale para a linha de ta se ci <= la, de tb se ci <= lb;
+// celula da coluna = cl ? cl[ci] : ci.
+template <bool Q4>
+__device__ __forceinline__ void fa_pair(const float* q, const float* qkv, const void* kc, const void* vc, unsigned max_ctx, int kvh,
+                                        int ta, int tb, int n, int la, int lb, const int* cl, float scale, bool vrot,
+                                        __half* Ks, float* pregate, float* gated) {
+    __half* Vs = Ks + FA_TC * FA_KS;
+    const int lane = threadIdx.x & 31, g = lane >> 2, c = lane & 3;
+    unsigned qa[16][4];
+    {
+        const float* q0 = q + (size_t)ta * 4096 + (kvh * GQ + g) * HD + 2 * c;
+        const float* q1 = q + (size_t)tb * 4096 + (kvh * GQ + g) * HD + 2 * c;
+#pragma unroll
+        for (int ks = 0; ks < 16; ks++) {
+            const float2 a0 = *(const float2*)(q0 + 16 * ks), a1 = *(const float2*)(q1 + 16 * ks);
+            const float2 a2 = *(const float2*)(q0 + 16 * ks + 8), a3 = *(const float2*)(q1 + 16 * ks + 8);
+            qa[ks][0] = h2u(a0.x * scale, a0.y * scale); qa[ks][1] = h2u(a1.x * scale, a1.y * scale);
+            qa[ks][2] = h2u(a2.x * scale, a2.y * scale); qa[ks][3] = h2u(a3.x * scale, a3.y * scale);
+        }
+    }
+    float o[32][4];
+#pragma unroll
+    for (int i = 0; i < 32; i++) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.f;
+    float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f};
+    const int lr = lane & 7, lj = lane >> 3;   // ldmatrix: linha e matriz que esta lane enderessa
+    for (int c0 = 0; c0 < n; c0 += FA_TC) {
+        // celula de cada linha do tile (colunas alem de n leem a celula 0: valores validos, mascarados abaixo)
+        const int myc = lane < FA_TC && c0 + lane < n ? (cl ? cl[c0 + lane] : c0 + lane) : 0;
+        __syncwarp();   // tile anterior consumido
+        if (!Q4) {
+            const __half* K16 = (const __half*)kc + (size_t)kvh * max_ctx * HD;
+            const __half* V16 = (const __half*)vc + (size_t)kvh * max_ctx * HD;
+#pragma unroll 4
+            for (int r = 0; r < FA_TC; r++) {
+                const size_t off = (size_t)__shfl_sync(0xffffffffu, myc, r) * HD + lane * 8;
+                cp16(Ks + r * FA_KS + lane * 8, K16 + off);
+                cp16(Vs + r * FA_KS + lane * 8, V16 + off);
+            }
+            asm volatile("cp.async.wait_all;" ::: "memory");
+        } else {
+            // q4_0: unidade = (celula, bloco de 32): 16 B de nibbles + escala -> 32 halves
+#pragma unroll
+            for (int it = 0; it < 4; it++) {
+                const int u = lane + 32 * it, r = u >> 3, b = u & 7;
+                const unsigned cc = (unsigned)__shfl_sync(0xffffffffu, myc, r);
+#pragma unroll
+                for (int kv = 0; kv < 2; kv++) {
+                    void* base = (void*)(kv ? vc : kc);
+                    const uint4 nb = *(const uint4*)(kv_nib(base, max_ctx, kvh, cc) + 16 * b);
+                    const float d = __half2float(kv_sc(base, max_ctx, kvh, cc)[b]);
+                    const unsigned w4[4] = {nb.x, nb.y, nb.z, nb.w};
+                    unsigned lo[8], hi[8];
+#pragma unroll
+                    for (int i = 0; i < 4; i++) {
+                        lo[2 * i] = h2u(q4n(w4[i], 0) * d, q4n(w4[i], 8) * d); lo[2 * i + 1] = h2u(q4n(w4[i], 16) * d, q4n(w4[i], 24) * d);
+                        hi[2 * i] = h2u(q4n(w4[i], 4) * d, q4n(w4[i], 12) * d); hi[2 * i + 1] = h2u(q4n(w4[i], 20) * d, q4n(w4[i], 28) * d);
+                    }
+                    uint4* dst = (uint4*)((kv ? Vs : Ks) + r * FA_KS + 32 * b);
+                    dst[0] = make_uint4(lo[0], lo[1], lo[2], lo[3]); dst[1] = make_uint4(lo[4], lo[5], lo[6], lo[7]);
+                    dst[2] = make_uint4(hi[0], hi[1], hi[2], hi[3]); dst[3] = make_uint4(hi[4], hi[5], hi[6], hi[7]);
+                }
+            }
+        }
+        __syncwarp();
+        float s[2][4] = {};
+#pragma unroll
+        for (int ks = 0; ks < 16; ks++) {
+            unsigned kb[4];
+            ldsm4(kb, Ks + ((lj >> 1) * 8 + lr) * FA_KS + 16 * ks + (lj & 1) * 8);
+            mma_f16(s[0], qa[ks], kb[0], kb[1]);
+            mma_f16(s[1], qa[ks], kb[2], kb[3]);
+        }
+        float mx[2] = {-INFINITY, -INFINITY};
+#pragma unroll
+        for (int nt = 0; nt < 2; nt++)
+#pragma unroll
+            for (int e = 0; e < 4; e++) {
+                const int ci = c0 + nt * 8 + 2 * c + (e & 1);
+                if (ci > (e < 2 ? la : lb)) s[nt][e] = -INFINITY;
+                mx[e >> 1] = fmaxf(mx[e >> 1], s[nt][e]);
+            }
+        float corr[2];
+#pragma unroll
+        for (int r = 0; r < 2; r++) {
+            mx[r] = fmaxf(mx[r], __shfl_xor_sync(0xffffffffu, mx[r], 1));
+            mx[r] = fmaxf(mx[r], __shfl_xor_sync(0xffffffffu, mx[r], 2));
+            const float mn = fmaxf(m[r], mx[r]);
+            corr[r] = __expf(m[r] - mn);
+            m[r] = mn;
+        }
+        float ls[2] = {0.f, 0.f};
+#pragma unroll
+        for (int nt = 0; nt < 2; nt++)
+#pragma unroll
+            for (int e = 0; e < 4; e++) { s[nt][e] = __expf(s[nt][e] - m[e >> 1]); ls[e >> 1] += s[nt][e]; }
+        l[0] = l[0] * corr[0] + ls[0]; l[1] = l[1] * corr[1] + ls[1];
+#pragma unroll
+        for (int i = 0; i < 32; i++) { o[i][0] *= corr[0]; o[i][1] *= corr[0]; o[i][2] *= corr[1]; o[i][3] *= corr[1]; }
+        const unsigned pa[4] = {h2u(s[0][0], s[0][1]), h2u(s[0][2], s[0][3]), h2u(s[1][0], s[1][1]), h2u(s[1][2], s[1][3])};
+#pragma unroll
+        for (int n0 = 0; n0 < 16; n0++) {
+            unsigned vb[4];
+            ldsm4t(vb, Vs + ((lj & 1) * 8 + lr) * FA_KS + 16 * n0 + (lj >> 1) * 8);
+            mma_f16(o[2 * n0], pa, vb[0], vb[1]);
+            mma_f16(o[2 * n0 + 1], pa, vb[2], vb[3]);
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < 2; r++) { l[r] += __shfl_xor_sync(0xffffffffu, l[r], 1); l[r] += __shfl_xor_sync(0xffffffffu, l[r], 2); l[r] = 1.f / l[r]; }
+    // saida [16 linhas][FA_KS] f32 na smem do warp, depois uma linha por vez (rotacao de V desfeita, gate)
+    __syncwarp();
+    float* os = (float*)Ks;
+#pragma unroll
+    for (int i = 0; i < 32; i++) {
+        *(float2*)(os + g * FA_KS + 8 * i + 2 * c) = make_float2(o[i][0] * l[0], o[i][1] * l[0]);
+        *(float2*)(os + (g + 8) * FA_KS + 8 * i + 2 * c) = make_float2(o[i][2] * l[1], o[i][3] * l[1]);
+    }
+    __syncwarp();
+    const int nr = ta == tb ? 8 : 16;
+    for (int r = 0; r < nr; r++) {
+        float* orow = os + r * FA_KS;
+        if (vrot) {
+            for (int b = 0; b < 4; b++) {
+                float v[2] = {orow[b * 64 + 2 * lane], orow[b * 64 + 2 * lane + 1]};
+                fwht_warp<2>(v, lane);
+                orow[b * 64 + 2 * lane] = v[0]; orow[b * 64 + 2 * lane + 1] = v[1];
+            }
+            __syncwarp();
+        }
+        const int t = r < 8 ? ta : tb, h = kvh * GQ + (r & 7);
+        const float* gp = qkv + (size_t)t * 9216 + h * 2 * HD + HD;
+#pragma unroll
+        for (int i = 0; i < 8; i++) {
+            const int d = lane + 32 * i;
+            const float a = orow[d];
+            pregate[(size_t)t * 4096 + h * HD + d] = a;
+            gated[(size_t)t * 4096 + h * HD + d] = a / (1.f + __expf(-gp[d]));
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(FA_WARPS * 32) pf_fa(const float* q, const float* qkv, const void* kc, const void* vc, unsigned max_ctx,
+                                                                 const unsigned* posp, const int* clall, const int* ncl, float scale, int kvm,
+                                                                 float* pregate, float* gated, int T) {
+    extern __shared__ __align__(16) unsigned char fsm[];
+    const int kvh = blockIdx.x, w = threadIdx.x >> 5, t0 = 2 * (blockIdx.y * FA_WARPS + w);
+    if (t0 >= T) return;
+    __half* Ks = (__half*)(fsm + w * FA_WSMEM);
+    const int t1 = t0 + 1 < T ? t0 + 1 : -1;
+    const int n0 = ncl ? ncl[t0] : -1, n1 = t1 >= 0 && ncl ? ncl[t1] : -1;
+    const bool q4 = kvm & 1, vrot = kvm & 2;
+    auto run = [&](int ta, int tb, int n, int la, int lb, const int* cl) {
+        if (q4) fa_pair<true>(q, qkv, kc, vc, max_ctx, kvh, ta, tb, n, la, lb, cl, scale, vrot, Ks, pregate, gated);
+        else fa_pair<false>(q, qkv, kc, vc, max_ctx, kvh, ta, tb, n, la, lb, cl, scale, vrot, Ks, pregate, gated);
+    };
+    auto one = [&](int t, int nc) {
+        if (nc < 0) { const int p = (int)posp[t]; run(t, t, p + 1, p, p, nullptr); }
+        else run(t, t, nc, nc - 1, nc - 1, clall + (size_t)t * CLMAX);
+    };
+    if (t1 >= 0 && n0 < 0 && n1 < 0) { const int p0 = (int)posp[t0], p1 = (int)posp[t1]; run(t0, t1, max(p0, p1) + 1, p0, p1, nullptr); }
+    else { one(t0, n0); if (t1 >= 0) one(t1, n1); }
+}
+
 // ---------------------------------------------------------------- experts agrupados por expert
 // Os npair = 8 T pares (token, expert) em grupos de ate 4 do mesmo expert (Fast::group4 le o peso uma vez por grupo):
 // gid[g] = expert do grupo, gcol[4 g + c] = par da coluna c (-1 = coluna vazia), *ngp = numero de grupos. 1 bloco.
@@ -307,15 +498,22 @@ extern "C" __global__ void pf_moe_scatter(const float* Y, const int* gcol, float
 
 // Roteador do prefill: Y[n*ldy + m] = sum_k W[m][k] X[n*ldx + k] em f32 (W F32 repacked = linha a linha). Tiles 64x64,
 // BK = 16, 256 threads com 4x4 saidas (linhas ty + 16i, colunas tx + 16j). Soma em k na ordem, por thread.
-// Exige K % 16 == 0 e ldx % 4 == 0. grid (ceil(M/64), ceil(N/64)).
-extern "C" __global__ void __launch_bounds__(256) pf_sgemm_nt(const float* __restrict__ W, int M, const float* __restrict__ X, int ldx, int N, int K,
-                                                              float* __restrict__ Y, int ldy) {
+// Exige K % 16 == 0 e ldx % 4 == 0. grid (ceil(M/64), ceil(N/64)). pf_sgemm_bf16: o mesmo com W em BF16 (PLE, indexer;
+// ldw = elementos por linha de W).
+template <bool BF>
+__device__ __forceinline__ float4 ldw4(const void* W, long long i) {
+    if (BF) { const uint2 u = *(const uint2*)((const unsigned short*)W + i); return make_float4(bf(u.x & 0xffffu), bf(u.x >> 16), bf(u.y & 0xffffu), bf(u.y >> 16)); }
+    return *(const float4*)((const float*)W + i);
+}
+template <bool BF>
+__device__ __forceinline__ void sgemm_nt(const void* __restrict__ W, int ldw, int M, const float* __restrict__ X, int ldx, int N, int K,
+                                         float* __restrict__ Y, int ldy) {
     __shared__ float As[16][64 + 4], Bs[16][64 + 4];
     const int m0 = blockIdx.x * 64, n0 = blockIdx.y * 64, tx = threadIdx.x % 16, ty = threadIdx.x / 16;
     const int lr = threadIdx.x / 4, lc = (threadIdx.x % 4) * 4;
     float acc[4][4] = {};
     for (int k0 = 0; k0 < K; k0 += 16) {
-        const float4 a = m0 + lr < M ? *(const float4*)(W + (long long)(m0 + lr) * K + k0 + lc) : make_float4(0.f, 0.f, 0.f, 0.f);
+        const float4 a = m0 + lr < M ? ldw4<BF>(W, (long long)(m0 + lr) * ldw + k0 + lc) : make_float4(0.f, 0.f, 0.f, 0.f);
         const float4 b = n0 + lr < N ? *(const float4*)(X + (long long)(n0 + lr) * ldx + k0 + lc) : make_float4(0.f, 0.f, 0.f, 0.f);
         As[lc][lr] = a.x; As[lc + 1][lr] = a.y; As[lc + 2][lr] = a.z; As[lc + 3][lr] = a.w;
         Bs[lc][lr] = b.x; Bs[lc + 1][lr] = b.y; Bs[lc + 2][lr] = b.z; Bs[lc + 3][lr] = b.w;
@@ -340,3 +538,9 @@ extern "C" __global__ void __launch_bounds__(256) pf_sgemm_nt(const float* __res
             if (m < M && n < N) Y[(long long)n * ldy + m] = acc[i][j];
         }
 }
+extern "C" __global__ void __launch_bounds__(256) pf_sgemm_nt(const float* __restrict__ W, int M, const float* __restrict__ X, int ldx, int N, int K,
+                                                              float* __restrict__ Y, int ldy) {
+    sgemm_nt<false>(W, K, M, X, ldx, N, K, Y, ldy); }
+extern "C" __global__ void __launch_bounds__(256) pf_sgemm_bf16(const unsigned short* __restrict__ W, int ldw, int M, const float* __restrict__ X, int ldx,
+                                                                int N, int K, float* __restrict__ Y, int ldy) {
+    sgemm_nt<true>(W, ldw, M, X, ldx, N, K, Y, ldy); }

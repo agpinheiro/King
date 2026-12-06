@@ -4,7 +4,8 @@
 //! - densos, HC, shared e experts em MMQ (`crate::mmq`, tensor cores int8 portados do llama.cpp; experts em grupos de 16
 //!   pares por expert); `QR_MMQ=0` volta ao `Fast::gemv_t` / `group4`. Roteador F32 em `pf_sgemm_nt`;
 //! - GDN: `gdn_decode_t` (a recorrencia de T tokens dentro do kernel);
-//! - atencao: `prep_t` grava K/V das T posicoes, depois `pf_attn` (prefill.cu): causal, um bloco por (cabeca kv, token);
+//! - atencao: `prep_t` grava K/V das T posicoes, depois `pf_fa` (prefill.cu): flash-attention causal com mma f16, um warp por
+//!   par de tokens (`QR_PF_FA=0`: `pf_attn`, escalar, um bloco por (cabeca kv, token));
 //! - QSA (King Engine com o indexer ligado): k_raw, pools que fecham, anel e, acima de 2048, top-512 pools + cauda por token,
 //!   com a mesma conta do s6.cu. O estado do indexer fica como o decode token a token deixaria.
 //! Depois do prefill o decode continua por qualquer caminho: estados GDN, KV, historico da PLE e indexer sao os mesmos.
@@ -18,10 +19,15 @@ const CLMAX: usize = 4 * 512 + 4;
 /// Tokens por grupo de score/selecao do indexer (o buffer de chaves e [TS][ctx / 4]).
 const TS: usize = 32;
 const ATTN_SMEM: usize = (2 * 32 * 257 + 8 * 256) * 4;
+/// pf_fa (prefill.cu): warps por bloco (pares de tokens) e smem dinamica por warp (FA_WARPS, FA_WSMEM).
+const FA_WARPS: usize = 2;
+const FA_SMEM: usize = FA_WARPS * 2 * 16 * 264 * 2;
+/// Atencao do prefill com tensor cores (`pf_fa`)? `QR_PF_FA=0` volta ao `pf_attn` escalar.
+fn fa_on() -> bool { std::env::var("QR_PF_FA").map_or(true, |v| v != "0") }
 const NCAT: usize = 10;
 const CATS: [&str; NCAT] = ["hc (mix/norm/post)", "densos (gemv_t)", "GDN recorrencia", "atencao", "indexer QSA", "roteador", "experts", "shared", "PLE", "cabeca/logits"];
 
-pub(super) struct PfK { _m: Module, proj: Function, qk: Function, pool: Function, ring: Function, score: Function, select: Function, attn: Function,
+pub(super) struct PfK { _m: Module, proj: Function, qk: Function, pool: Function, ring: Function, score: Function, select: Function, attn: Function, fa: Function,
     group: Function, gather: Function, scatter: Function, sgemm: Function, mq: Option<Mmq> }
 impl PfK {
     fn new() -> Res<Self> {
@@ -30,7 +36,7 @@ impl PfK {
         let attn = f("pf_attn")?;
         attn.set_max_dynamic_smem(ATTN_SMEM as u32).map_err(e)?;
         let mq = if mmq_on() { Some(Mmq::new().map_err(e)?) } else { None };
-        Ok(Self { mq, sgemm: f("pf_sgemm_nt")?, group: f("pf_moe_group")?, gather: f("pf_moe_gather")?, scatter: f("pf_moe_scatter")?, proj: f("pf_ix_proj")?, qk: f("pf_ix_qk")?, pool: f("pf_ix_pool")?, ring: f("pf_ix_ring")?, score: f("pf_ix_score")?, select: f("pf_ix_select")?, attn, _m: m })
+        Ok(Self { mq, fa: f("pf_fa")?, sgemm: f("pf_sgemm_nt")?, group: f("pf_moe_group")?, gather: f("pf_moe_gather")?, scatter: f("pf_moe_scatter")?, proj: f("pf_ix_proj")?, qk: f("pf_ix_qk")?, pool: f("pf_ix_pool")?, ring: f("pf_ix_ring")?, score: f("pf_ix_score")?, select: f("pf_ix_select")?, attn, _m: m })
     }
 }
 
@@ -277,9 +283,16 @@ impl<'g> Model<'g> {
                 } else {
                     let (mut q, mut x, mut kc, mut vc, mut mc, mut pp, mut clp, mut nclp) = (qrb, w.big.ptr, kv.k.ptr, kv.v.ptr, kv.max_ctx as u32, w.pos.ptr, cl, ncl);
                     let (mut sc, mut kvm, mut pg, mut gt) = (1.0f32 / 16.0, kv.kvm(), bo, by);
-                    // SAFETY: pf_attn(const float*, const float*, const void*, const void*, unsigned, const unsigned*, const int*, const int*, float, int, float*, float*).
-                    unsafe { s.launch(k.attn, Launch { grid: (N_KV as u32, t as u32, 1), block: (256, 1, 1), smem: ATTN_SMEM as u32 },
-                        &mut [arg!(q), arg!(x), arg!(kc), arg!(vc), arg!(mc), arg!(pp), arg!(clp), arg!(nclp), arg!(sc), arg!(kvm), arg!(pg), arg!(gt)]).map_err(e)?; }
+                    if fa_on() {
+                        let mut tt = t as i32;
+                        // SAFETY: pf_fa(as do pf_attn, int T); grid (N_KV, pares / FA_WARPS).
+                        unsafe { s.launch(k.fa, Launch { grid: (N_KV as u32, t.div_ceil(2).div_ceil(FA_WARPS) as u32, 1), block: (32 * FA_WARPS as u32, 1, 1), smem: FA_SMEM as u32 },
+                            &mut [arg!(q), arg!(x), arg!(kc), arg!(vc), arg!(mc), arg!(pp), arg!(clp), arg!(nclp), arg!(sc), arg!(kvm), arg!(pg), arg!(gt), arg!(tt)]).map_err(e)?; }
+                    } else {
+                        // SAFETY: pf_attn(const float*, const float*, const void*, const void*, unsigned, const unsigned*, const int*, const int*, float, int, float*, float*).
+                        unsafe { s.launch(k.attn, Launch { grid: (N_KV as u32, t as u32, 1), block: (256, 1, 1), smem: ATTN_SMEM as u32 },
+                            &mut [arg!(q), arg!(x), arg!(kc), arg!(vc), arg!(mc), arg!(pp), arg!(clp), arg!(nclp), arg!(sc), arg!(kvm), arg!(pg), arg!(gt)]).map_err(e)?; }
+                    }
                 }
                 self.tick(w, 3)?;
                 self.pmm(fw, w, o, by, 4096, w.y.ptr, t, 0)?;
@@ -393,5 +406,90 @@ impl<'g> Model<'g> {
             g0 += tg;
         }
         Ok((cl.ptr, ncl.ptr))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{compare, download, upload};
+    use king_cuda::Device;
+
+    struct Rng(u32);
+    impl Rng {
+        fn u(&mut self) -> u32 { self.0 ^= self.0 << 13; self.0 ^= self.0 >> 17; self.0 ^= self.0 << 5; self.0 }
+        fn f(&mut self) -> f32 { (self.u() as f32 / u32::MAX as f32) * 2.0 - 1.0 }
+    }
+
+    /// `pf_fa` (mma f16) contra o `pf_attn` (escalar f32) sobre KV e q sinteticos: densa causal (pares e token impar no fim)
+    /// e listas QSA misturadas, KV f16 e q4_0 (com e sem a rotacao de V). Sem modelo.
+    #[test]
+    fn pf_fa_matches_pf_attn() {
+        let _d = Device::new().unwrap();
+        let s = Stream::new().unwrap();
+        let m = Module::load(king_cuda::cubin::PREFILL).unwrap();
+        let (attn, fa) = (m.function("pf_attn").unwrap(), m.function("pf_fa").unwrap());
+        attn.set_max_dynamic_smem(ATTN_SMEM as u32).unwrap();
+        let mut r = Rng(0x1234_5678);
+        let (t, pos0, max_ctx) = (37usize, 300usize, 400usize);
+        let q: Vec<f32> = (0..t * 4096).map(|_| r.f() * 3.0).collect();
+        let qkv: Vec<f32> = (0..t * 9216).map(|_| r.f() * 2.0).collect();
+        let pos: Vec<u32> = (0..t).map(|i| (pos0 + i) as u32).collect();
+        // listas: tokens de indice impar >= 9 leem uma lista crescente de celulas <= pos (tamanho variavel); os outros, densa
+        let (mut cl, mut ncl) = (vec![0i32; t * CLMAX], vec![-1i32; t]);
+        for i in (9..t).step_by(2) {
+            let p = pos0 + i;
+            let cells: Vec<i32> = (0..=p as i32).filter(|_| r.u() % 3 != 0).collect();
+            ncl[i] = cells.len() as i32;
+            cl[i * CLMAX..][..cells.len()].copy_from_slice(&cells);
+        }
+        let h16 = |x: f32| half_bits(x);
+        let f16kv: Vec<u16> = (0..N_KV * max_ctx * 256).map(|_| h16(r.f())).collect();
+        let mut q4kv = vec![0u8; N_KV * max_ctx * 144];
+        for (i, b) in q4kv.iter_mut().enumerate() { if i < N_KV * max_ctx * 128 { *b = r.u() as u8; } }
+        for i in 0..N_KV * max_ctx * 8 { let h = h16(0.05 + 0.1 * r.f().abs()).to_le_bytes(); q4kv[N_KV * max_ctx * 128 + 2 * i..][..2].copy_from_slice(&h); }
+        let (dq, dqkv, dpos, dcl, dncl) = (upload(&s, &q).unwrap(), upload(&s, &qkv).unwrap(), upload(&s, &pos).unwrap(), upload(&s, &cl).unwrap(), upload(&s, &ncl).unwrap());
+        for (kvm, lists) in [(0i32, false), (0, true), (1, true), (3, false), (3, true)] {
+            let (kc, vc) = if kvm == 0 {
+                (upload(&s, &f16kv).unwrap(), upload(&s, &f16kv.iter().rev().copied().collect::<Vec<_>>()).unwrap())
+            } else { (upload(&s, &q4kv).unwrap(), upload(&s, &q4kv.iter().rev().copied().collect::<Vec<_>>()).unwrap()) };
+            // V do q4: a ordem invertida embaralha nibbles e escalas; as escalas precisam continuar finitas
+            if kvm != 0 { let mut v = q4kv.clone(); v[..N_KV * max_ctx * 128].reverse(); s.copy_htod(&vc, &v).unwrap(); }
+            let outs: Vec<Vec<f32>> = [false, true].iter().map(|&use_fa| {
+                let (pg, gt) = (DevBuf::new(t * 4096 * 4).unwrap(), DevBuf::new(t * 4096 * 4).unwrap());
+                let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5) = (dq.ptr, dqkv.ptr, kc.ptr, vc.ptr, max_ctx as u32, dpos.ptr);
+                let (mut a6, mut a7, mut a8, mut a9, mut a10, mut a11, mut a12) =
+                    (if lists { dcl.ptr } else { 0 }, if lists { dncl.ptr } else { 0 }, 1.0f32 / 16.0, kvm, pg.ptr, gt.ptr, t as i32);
+                unsafe {
+                    if use_fa {
+                        s.launch(fa, Launch { grid: (N_KV as u32, t.div_ceil(2).div_ceil(FA_WARPS) as u32, 1), block: (32 * FA_WARPS as u32, 1, 1), smem: FA_SMEM as u32 },
+                            &mut [arg!(a0), arg!(a1), arg!(a2), arg!(a3), arg!(a4), arg!(a5), arg!(a6), arg!(a7), arg!(a8), arg!(a9), arg!(a10), arg!(a11), arg!(a12)]).unwrap();
+                    } else {
+                        s.launch(attn, Launch { grid: (N_KV as u32, t as u32, 1), block: (256, 1, 1), smem: ATTN_SMEM as u32 },
+                            &mut [arg!(a0), arg!(a1), arg!(a2), arg!(a3), arg!(a4), arg!(a5), arg!(a6), arg!(a7), arg!(a8), arg!(a9), arg!(a10), arg!(a11)]).unwrap();
+                    }
+                }
+                let mut v = download(&s, &pg, t * 4096).unwrap();
+                v.extend(download(&s, &gt, t * 4096).unwrap());
+                v
+            }).collect();
+            let (mx, cs) = compare(&outs[1], &outs[0]);
+            let scale = outs[0].iter().fold(0f32, |a, b| a.max(b.abs()));
+            eprintln!("pf_fa kvm {kvm} listas {lists}: cos {cs:.7} max|d| {mx:.3e} (max {scale:.3})");
+            assert!(cs > 0.99999 && mx < 1e-2 * scale, "pf_fa kvm {kvm}: cos {cs} max {mx}");
+        }
+    }
+
+    /// f32 -> bits de f16 (arredondamento ao mais proximo; so valores normais pequenos, como no teste).
+    fn half_bits(x: f32) -> u16 {
+        let b = x.to_bits();
+        let sign = ((b >> 16) & 0x8000) as u16;
+        let a = x.abs();
+        if a < 6.1e-5 { return sign; }
+        let e = ((b >> 23) & 0xff) as i32 - 127 + 15;
+        let m = b & 0x7f_ffff;
+        let mut h = ((e as u32) << 10) | (m >> 13);
+        if (m >> 12) & 1 == 1 { h += 1; }
+        sign | h as u16
     }
 }

@@ -11,12 +11,12 @@ pub const CONV_STATE_LEN: usize = N_CH * 3;
 pub const S_LEN: usize = N_HEADS * HEAD * HEAD;
 
 /// Os tres kernels da camada (o `Module` precisa viver tanto quanto as funcoes).
-pub struct GdnKernels { _m: Module, conv: Function, delta: Function, norm: Function, conv_t: Function, delta_t: Function, norm_t: Function }
+pub struct GdnKernels { _m: Module, conv: Function, delta: Function, norm: Function, conv_t: Function, prep_t: Function, delta_t: Function, norm_t: Function }
 impl GdnKernels {
     pub fn new() -> king_cuda::Result<Self> {
         let m = Module::load(cubin::GDN)?;
         Ok(Self { conv: m.function("gdn_conv")?, delta: m.function("gdn_delta")?, norm: m.function("gdn_norm")?,
-                   conv_t: m.function("gdn_conv_t")?, delta_t: m.function("gdn_delta_t")?, norm_t: m.function("gdn_norm_t")?, _m: m })
+                   conv_t: m.function("gdn_conv_t")?, prep_t: m.function("gdn_prep_t")?, delta_t: m.function("gdn_delta_t")?, norm_t: m.function("gdn_norm_t")?, _m: m })
     }
 }
 
@@ -82,7 +82,8 @@ pub fn gdn_decode(k: &GdnKernels, st: &Stream, w: &GdnWeights, state: &GdnState,
 }
 
 /// `gdn_decode` para `nt` tokens (F6b): qkvz [nt][12288], ba [nt][64], saidas `y` [nt][4096]; `c` [nt][8192] e `o` [nt][4096] sao
-/// scratch. A recorrencia roda dentro dos kernels.
+/// scratch; `ba` e sobrescrito (beta | decaimento). A recorrencia roda dentro dos kernels, com o estado S em registradores;
+/// estado e saidas iguais bit a bit aos de `nt` chamadas de `gdn_decode`.
 pub fn gdn_decode_t(k: &GdnKernels, st: &Stream, w: &GdnWeights, state: &GdnState, c: u64, o: u64, qkvz: u64, ba: u64, y: u64,
                     nt: usize) -> king_cuda::Result<()> {
     let (mut qkv, mut z) = (qkvz, qkvz + (N_CH * 4) as u64);
@@ -90,10 +91,12 @@ pub fn gdn_decode_t(k: &GdnKernels, st: &Stream, w: &GdnWeights, state: &GdnStat
     let (mut bap, mut dt, mut sa, mut s, mut op) = (ba, w.dt_bias.ptr, w.ssm_a.ptr, state.s.ptr, o);
     let (mut nw, mut yp, mut eps) = (w.norm.ptr, y, w.eps);
     unsafe {
-        st.launch(k.conv_t, Launch { grid: ((N_CH / 256) as u32, 1, 1), block: (256, 1, 1), smem: 0 },
+        st.launch(k.conv_t, Launch { grid: ((N_CH / 64) as u32, 1, 1), block: (64, 1, 1), smem: 0 },
                   &mut [arg!(qkv), arg!(cs), arg!(cw), arg!(cp), arg!(n_)])?;
+        st.launch(k.prep_t, Launch { grid: (16, nt as u32, 1), block: (128, 1, 1), smem: 0 },
+                  &mut [arg!(cp), arg!(bap), arg!(dt), arg!(sa)])?;
         st.launch(k.delta_t, Launch { grid: (8, N_HEADS as u32, 1), block: (128, 1, 1), smem: 0 },
-                  &mut [arg!(cp), arg!(bap), arg!(dt), arg!(sa), arg!(s), arg!(op), arg!(n_)])?;
+                  &mut [arg!(cp), arg!(bap), arg!(s), arg!(op), arg!(n_)])?;
         st.launch(k.norm_t, Launch { grid: (N_HEADS as u32, nt as u32, 1), block: (128, 1, 1), smem: 0 },
                   &mut [arg!(op), arg!(z), arg!(nw), arg!(yp), arg!(eps)])?;
     }
@@ -167,30 +170,33 @@ mod tests {
         let w = GdnWeights { conv_w: upload(&st, &v(N_CH * 4, 0.5)).unwrap(), dt_bias: upload(&st, &v(N_HEADS, 1.0)).unwrap(),
                              ssm_a: upload(&st, &v(N_HEADS, 1.0).iter().map(|x| -x.abs() - 0.1).collect::<Vec<_>>()).unwrap(),
                              norm: upload(&st, &v(HEAD, 1.0)).unwrap(), eps: 1e-6 };
-        let nt = 37;
+        for nt in [37, 300] { chunk_vs_seq(&k, &st, &w, &mut v, nt); }
+    }
+
+    fn chunk_vs_seq(k: &GdnKernels, st: &Stream, w: &GdnWeights, v: &mut impl FnMut(usize, f32) -> Vec<f32>, nt: usize) {
         let (qkvz, ba) = (v(nt * 12288, 1.0), v(nt * 64, 2.0));
         let (c0, s0) = (v(CONV_STATE_LEN, 1.0), v(S_LEN, 0.1));
         // sequencial
-        let a = GdnState::from_host(&st, &c0, &s0).unwrap();
+        let a = GdnState::from_host(st, &c0, &s0).unwrap();
         let sc = GdnScratch::new().unwrap();
         let (dq, db, y1) = (DevBuf::new(12288 * 4).unwrap(), DevBuf::new(64 * 4).unwrap(), DevBuf::new(4096 * 4).unwrap());
         let mut ya = vec![];
         for i in 0..nt {
             st.copy_htod(&dq, &qkvz[i * 12288..][..12288]).unwrap();
             st.copy_htod(&db, &ba[i * 64..][..64]).unwrap();
-            gdn_decode(&k, &st, &w, &a, &sc, &dq, &db, &y1).unwrap();
-            ya.extend(download(&st, &y1, 4096).unwrap());
+            gdn_decode(k, st, w, &a, &sc, &dq, &db, &y1).unwrap();
+            ya.extend(download(st, &y1, 4096).unwrap());
         }
         // em lote
-        let b = GdnState::from_host(&st, &c0, &s0).unwrap();
-        let (dqt, dbt, c, o, y) = (upload(&st, &qkvz).unwrap(), upload(&st, &ba).unwrap(), DevBuf::new(nt * N_CH * 4).unwrap(), DevBuf::new(nt * 4096 * 4).unwrap(), DevBuf::new(nt * 4096 * 4).unwrap());
-        gdn_decode_t(&k, &st, &w, &b, c.ptr, o.ptr, dqt.ptr, dbt.ptr, y.ptr, nt).unwrap();
-        let yb = download(&st, &y, nt * 4096).unwrap();
-        for (tag, x, z) in [("y", ya.clone(), yb), ("conv", download(&st, &a.conv, CONV_STATE_LEN).unwrap(), download(&st, &b.conv, CONV_STATE_LEN).unwrap()),
-                            ("S", download(&st, &a.s, S_LEN).unwrap(), download(&st, &b.s, S_LEN).unwrap())] {
+        let b = GdnState::from_host(st, &c0, &s0).unwrap();
+        let (dqt, dbt, c, o, y) = (upload(st, &qkvz).unwrap(), upload(st, &ba).unwrap(), DevBuf::new(nt * N_CH * 4).unwrap(), DevBuf::new(nt * 4096 * 4).unwrap(), DevBuf::new(nt * 4096 * 4).unwrap());
+        gdn_decode_t(k, st, w, &b, c.ptr, o.ptr, dqt.ptr, dbt.ptr, y.ptr, nt).unwrap();
+        let yb = download(st, &y, nt * 4096).unwrap();
+        for (tag, x, z) in [("y", ya.clone(), yb), ("conv", download(st, &a.conv, CONV_STATE_LEN).unwrap(), download(st, &b.conv, CONV_STATE_LEN).unwrap()),
+                            ("S", download(st, &a.s, S_LEN).unwrap(), download(st, &b.s, S_LEN).unwrap())] {
             let (m, cs) = compare(&x, &z);
             eprintln!("gdn chunk {nt} {tag:<5} cos={cs:.9} max_abs={m:.3e}");
-            assert!(m <= 1e-5 * x.iter().fold(1f32, |a, &b| a.max(b.abs())), "{tag}: max_abs {m}");
+            assert!(m == 0.0, "{tag}: max_abs {m} (esperado bit a bit)");
         }
     }
 

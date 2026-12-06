@@ -40,12 +40,16 @@ const STAGE_BYTES: usize = OFF_FLAG + 4;
 /// Blocos do argmax multi-bloco.
 const ARGMAX_G: u32 = 96;
 const QKV_ROWS: usize = 8192 + 512 + 512;
+/// Bytes de uma linha do `token_embd` Q5_K (2048 = 8 blocos de 176).
+pub(super) const EROW: usize = 8 * 176;
 
 pub(super) struct FastW {
     fast: Fast, layers: Vec<FLayer>, head_hc: FHc, head_out: FMat,
     stage: PinnedBuf, use_graph: bool,
-    /// `token_embd` (Q5_K) residente: a linha do token sai de `b.tok` no dispositivo.
-    tbl: DevBuf, vocab: usize,
+    /// `token_embd` (Q5_K, 350 MiB) residente: o graph le a linha de `b.tok` no dispositivo. So existe com o graph
+    /// (`mk` = 0, subida no `set_mk`) ou com `QR_TBL=1`: no King Engine e no prefill o host ja sabe o token e sobe so a
+    /// linha (`erow`, indice `zi` = 0) para o mesmo `embed_q5k`, bit a bit igual.
+    tbl: Option<DevBuf>, vocab: usize, erow: DevBuf, zi: DevBuf,
     /// Parciais do argmax multi-bloco e o contador do ultimo bloco.
     pv: DevBuf, pi: DevBuf, cnt: DevBuf,
     /// Dois graphs por token: A = embedding + camadas antes da PLE (so depende do id no dispositivo), B = o resto.
@@ -63,8 +67,21 @@ pub(super) struct FastW {
 impl FastW {
     pub(super) fn pending(&self) -> bool { self.pending.get() }
     pub(super) fn mk_level(&self) -> u8 { self.mk }
-    /// Liga o King Engine (se a GPU o roda) ou volta para o graph.
-    pub(super) fn set_mk(&mut self, on: bool) { self.mk = if on && self.ke.is_some() { 2 } else { 0 }; }
+    /// Liga o King Engine (se a GPU o roda) ou volta para o graph, que precisa da tabela `tbl` (`raw`) inteira.
+    pub(super) fn set_mk(&mut self, on: bool, s: &Stream, raw: &[u8]) -> Res<()> {
+        self.mk = if on && self.ke.is_some() { 2 } else { 0 };
+        if self.mk == 0 && self.tbl.is_none() { self.tbl = Some(upload(s, raw).map_err(e)?); }
+        Ok(())
+    }
+    /// Tabela e ponteiro do indice para o `embed_q5k` do token `tok` (que o host conhece): a tabela residente com
+    /// `tokp`, ou a linha do token copiada para `erow` com o indice 0.
+    pub(super) fn embed_src(&self, s: &Stream, raw: &[u8], tok: u32, tokp: u64) -> Res<(u64, u64, i32)> {
+        if let Some(t) = &self.tbl { return Ok((t.ptr, tokp, self.vocab as i32)); }
+        // fora do vocabulario o kernel le a linha 0; aqui tambem
+        let t = if (tok as usize) < self.vocab { tok as usize } else { 0 };
+        s.copy_htod(&self.erow, &raw[t * EROW..(t + 1) * EROW]).map_err(e)?;
+        Ok((self.erow.ptr, self.zi.ptr, 1))
+    }
     /// Libera o `wait_flag` do graph B: o `ple_embd` na area ja esta escrito.
     fn release(&self) {
         // SAFETY: area pinned com STAGE_BYTES; OFF_FLAG alinhado a 4.
@@ -163,8 +180,9 @@ impl<'g> Model<'g> {
         let head_out = self.fmat(&["output.weight"])?;
         if head_out.cols != N_EMBD || head_out.rows != self.b.logits.bytes / 4 { return Err(format!("output.weight {}x{}", head_out.rows, head_out.cols)); }
         let (raw, vocab) = self.te.raw().ok_or("token_embd nao e Q5_K")?;
-        let cnt = DevBuf::new(4).map_err(e)?;
+        let (cnt, zero) = (DevBuf::new(4).map_err(e)?, DevBuf::new(4).map_err(e)?);
         self.s.memset(&cnt, 0).map_err(e)?;
+        self.s.memset(&zero, 0).map_err(e)?;
         // King Engine por padrao. Ele nao tem limite de contexto proprio (acima de 2048 vira flash-decoding, ate o KV);
         // o que o impede e a GPU: o lancamento cooperativo precisa de um bloco residente por SM, e o layout de NSM_MIN SMs.
         let mk = match std::env::var("QR_MK").as_deref() {
@@ -183,7 +201,10 @@ impl<'g> Model<'g> {
         Ok(FastW {
             fast: Fast::new().map_err(e)?, layers, head_hc, head_out, stage: PinnedBuf::new(STAGE_BYTES).map_err(e)?,
             use_graph: !std::env::var("QR_NO_GRAPH").is_ok_and(|v| v == "1"),
-            tbl: upload(&self.s, raw).map_err(e)?, vocab, pv: DevBuf::new(ARGMAX_G as usize * 4).map_err(e)?,
+            // sem a tabela na GPU as linhas saem do mmap token a token: pede as paginas ja, como o upload fazia na carga
+            // (senao, com o cache de paginas frio, cada token novo e uma falta de pagina em serie)
+            tbl: if mk == 0 || std::env::var("QR_TBL").is_ok_and(|v| v == "1") { Some(upload(&self.s, raw).map_err(e)?) } else { crate::ple::prefetch(&[raw]); None },
+            vocab, erow: DevBuf::new(EROW).map_err(e)?, zi: zero, pv: DevBuf::new(ARGMAX_G as usize * 4).map_err(e)?,
             pi: DevBuf::new(ARGMAX_G as usize * 4).map_err(e)?, cnt,
             graphs: RefCell::new(None), pending: Cell::new(false), last_id: Cell::new(0), seen: Cell::new(None),
             mk, ke, s6: std::cell::OnceCell::new(), pf: std::cell::OnceCell::new(), samp: std::cell::OnceCell::new(),
@@ -264,7 +285,8 @@ impl<'g> Model<'g> {
     /// Parte A do token: embedding (da linha `b.tok`, no dispositivo) nas 4 streams e as camadas antes da PLE.
     fn fenqueue_a(&self, fw: &FastW, hook: &mut Option<Hook>) -> Res<()> {
         let (s, b) = (&self.s, &self.b);
-        let (mut t, mut tp, mut v, mut r) = (fw.tbl.ptr, b.tok.ptr, fw.vocab as i32, b.r.ptr);
+        // o graph so roda com `mk` = 0, e ai a tabela existe (`load_fast`/`set_mk`)
+        let (mut t, mut tp, mut v, mut r) = (fw.tbl.as_ref().ok_or("graph sem token_embd na GPU")?.ptr, b.tok.ptr, fw.vocab as i32, b.r.ptr);
         // SAFETY: embed_q5k(const uchar*, const int*, int, float*); grid 8 x 256 = 2048 elementos.
         unsafe { s.launch(self.embed, Launch { grid: (8, 1, 1), block: (256, 1, 1), smem: 0 }, &mut [arg!(t), arg!(tp), arg!(v), arg!(r)]).map_err(e)?; }
         for il in 0..self.ple_il {

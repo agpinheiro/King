@@ -184,6 +184,8 @@ impl<'g> Model<'g> {
         ly.check(fw.head_out.rows / 4)?;
         let ev = |n: &str| std::env::var(n).is_ok_and(|v| v == "1");
         let free0 = self.free_vram()?;
+        // copias, buffers do QSA e scratch vivem tanto quanto o modelo (`Model::with_path`)
+        let _arena = king_cuda::Arena::open();
         let chk = |m: &FMat, ty: GgmlType, bytes: usize, what: &str| if m.ty == ty && m.buf.bytes == bytes { Ok(()) } else { Err(format!("S6: {what} {:?} com {} bytes, esperado {ty:?} com {bytes}", m.ty, m.buf.bytes)) };
         if fw.head_hc.fused { return Err("S6: output_hc_up permutado (esperado Q8_0 por linhas)".into()); }
         chk(&fw.head_hc.up, GgmlType::Q8_0, 1024 * 2176, "output_hc_up")?;
@@ -245,6 +247,7 @@ impl<'g> Model<'g> {
             p.rt = lw.router.buf.ptr; p.sgu = lw.sh_gu.buf.ptr; p.sdn = sd.ptr; p.egu = lw.exp_gu.buf.ptr; p.edn = lw.exp_down.buf.ptr;
             cols.push(sd);
         }
+        self.vram_mark("S6: copias por colunas e QSA");
         let s = &self.s;
         let d_lp = upload(s, &lp).map_err(e)?;
         let (acc, scr, dbg) = (DevBuf::new((NLAY + 1) * LW * 4).map_err(e)?, f32buf(SCR_IX + if qsa { IXR + kv_ctx / 4 + 64 } else { 0 })?, f32buf(NLAY * R_LEN)?);
@@ -259,6 +262,7 @@ impl<'g> Model<'g> {
         for g in [&f, &fl] { g.set_max_dynamic_smem(SMEM as u32).map_err(e)?; }
         let (fi, fpool) = (m.function("s6_idx").map_err(e)?, m.function("s6_idx_pool").map_err(e)?);
         s.sync().map_err(e)?;
+        self.vram_mark("S6: modulo e scratch");
         let free = self.free_vram()?;
         let x8r = std::env::var("QR_S6_X8R").map_or(true, |v| v != "0");
         let flags = x8r as i32 | (ev("QR_S6_X8C") as i32) << 1 | (ev("QR_S6_PERT") as i32) << 2 | ((q4 && kv0.rot) as i32) << 3 | (qsa as i32) << 4;
@@ -288,7 +292,8 @@ impl<'g> Model<'g> {
         s.copy_htod(&b.tok, &[tok as i32]).map_err(e)?;
         s.copy_htod(&b.pos, &[pos as u32]).map_err(e)?;
         s.copy_htod(&p.emb, &emb).map_err(e)?;
-        let (mut t, mut tp, mut v, mut r) = (fw.tbl.ptr, b.tok.ptr, fw.vocab as i32, b.r.ptr);
+        let (t, tp, v) = fw.embed_src(s, self.te.raw().map_or(&[][..], |r| r.0), tok, b.tok.ptr)?;
+        let (mut t, mut tp, mut v, mut r) = (t, tp, v, b.r.ptr);
         // SAFETY: embed_q5k(const uchar*, const int*, int, float*); grid 8 x 256 = 2048 elementos.
         unsafe { s.launch(self.embed, Launch { grid: (8, 1, 1), block: (256, 1, 1), smem: 0 }, &mut [arg!(t), arg!(tp), arg!(v), arg!(r)]).map_err(e)?; }
         let t1 = Instant::now();

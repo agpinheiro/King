@@ -229,7 +229,7 @@ fn main() -> Result<(), String> {
             }
         } else {
             let dump = std::env::var("QR_RDUMP").ok();
-            if dump.is_none() { m.set_mk(false); }
+            if dump.is_none() { m.set_mk(false)?; }
             for (i, &t) in p.iter().enumerate() {
                 let mut per = Vec::new();
                 if !keep(i) { out_ref.push(m.decode(t)?); rs.push(per); continue; }
@@ -245,7 +245,7 @@ fn main() -> Result<(), String> {
             }
             m.reset()?;
         }
-        m.set_mk(true);
+        m.set_mk(true)?;
         let (mut agree, mut worst) = (0usize, vec![(1f64, 0usize); 40]);
         let (mut agree_l, mut n_l, mut csum, mut cn) = (0usize, 0usize, vec![0f64; 40], 0usize);
         for (i, &t) in p.iter().enumerate() {

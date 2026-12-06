@@ -110,7 +110,7 @@ $K --ppl texto.txt --ctx 4096
 | `QR_PREFILL=0` / `QR_MMQ=0` | prefill token a token / prefill em lote sem MMQ |
 | `QR_CUDA_ARCHS` | arquiteturas compiladas, padrão `86,120` (3090 e 5090); `86` compila na metade do tempo |
 | `KING_MODEL` | primeiro shard do GGUF; padrão do `--model` no `king`, no `king-server` e no `gemv_bench`, e o modelo dos testes |
-| `KING_GOLDEN` | diretório dos dumps do `tools/golden` (`ref64`, `dec160`, `dec8`, `ref600`), usado pelos testes |
+| `KING_GOLDEN` | diretório dos dumps do `tools/golden` (`ref64`, `dec160`, `dec8`, `ref600`) e do vocab do tokenizer (`tok/`), usado pelos testes |
 | `KING_GPU_LOCK` | caminho do lock dos scripts em `tools/` (padrão `logs/gpu.lock` na raiz do repo) |
 
 Sem `KING_MODEL` (ou com o arquivo ausente) os testes que precisam do modelo imprimem `SKIP: ...` e passam; o mesmo

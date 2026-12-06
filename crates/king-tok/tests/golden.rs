@@ -1,10 +1,12 @@
 //! Compara com ids gerados por `llama-tokenize --ids` (vocab_only, sem GPU).
-//! Precisa de `golden/tok/vocab.json` (gitignored; ver crates/king-tok/README abaixo no teste).
+//! Precisa de `$KING_GOLDEN/tok/vocab.json` (sem `KING_GOLDEN`, `golden/` na raiz do repo; gitignored).
 use king_tok::Tokenizer;
 use std::path::PathBuf;
 
 fn load() -> Option<Tokenizer> {
-    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../golden/tok/vocab.json");
+    let root = std::env::var_os("KING_GOLDEN").map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../golden"));
+    let p = root.join("tok/vocab.json");
     let Ok(s) = std::fs::read_to_string(&p) else {
         eprintln!("SKIP: {} ausente (gerar com gguf-py)", p.display());
         return None;

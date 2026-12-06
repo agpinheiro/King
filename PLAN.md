@@ -231,6 +231,19 @@ Velocidade X8R f16, mínimo densa/QSA (µs): pos<300 4903/4987 (+1,7%, os 2 kern
 6446/5944 (−8%), 32k 7377/6064 (−18%); q4_0 32k 7439/6035. Custo de VRAM: 640 B/token + pesos; f16 63.488 cai de 1636
 para 1501 MiB livres, q4_0 225.280 de 1591 para 1437, então os tetos caem um pouco (guardar pooled em q4_0 recupera).
 
+*Prefill em lote (branch `ke-prefill`, 2026-12-06, padrão em `--prompt` e `--ppl`; `QR_PREFILL=0` volta ao token a token):*
+chunks de T = 128 tokens pelas 40 camadas: GEMV denso de 8 colunas, experts agrupados por expert (grupos de 4, `group4`),
+`gdn_decode_t`, atenção causal `pf_attn` (8 cabeças q por tile de K/V, f16/q4_0) e indexer QSA de T posições com a mesma
+conta do s6.cu; densa até MAX_CELLS sem QSA usa o kernel do decode. Graph (`QR_MK=0`): bit a bit igual ao token a token
+(logits, h, estados GDN, greedy, PPL ctx 4096 2,3853 / 2,3853 q4_0). King Engine (`QR_MK=2`, QSA): top-1 igual a 1k/3k/8k
+nos dois KV, cos logits 0,991–0,999 (f16) / 0,954–0,998 (q4_0), greedy 64/64 a 1k e diverge cedo a 3k/8k; PPL prefill /
+token a token ctx 4096 2,3492 / 2,3703 (q4_0, −0,89%) e 2,3637 / 2,3590 (f16, +0,20%), ctx 8192 3,3031 / 3,2982
+(+0,15%) e 3,2889 / 3,2863 (+0,08%); o piso entre dois kernels densos de decode (graph × S6) é 0,32% — portão de ±0,1% só
+no graph. Velocidade King Engine f16 (llama-bench `-lm none` na mesma sessão): pp512 382 t/s (3950), pp4096 366 (3916),
+32k 311 antes do agrupamento; ~10× abaixo do llama.cpp: hc (norm/down/up) 35%, densos 30%, experts 16%, shared 8% (os
+GEMV ainda são por coluna, sem tensor cores). Recall a 95.951 tokens (q4_0, QR_MK=2): prefill 301 s (318 t/s), resposta
+"St. Petersburg ... reception hosted by Anna Pávlovna Schérer" — correta. Workspace 58,9 MiB por chamada (liberado no fim).
+
 **F6 — MTP e servidor.** Cabeça `blk.40` com verificação de 2–3 tokens no mesmo passo (pesos densos
 lidos uma vez); endpoint OpenAI `/v1/chat/completions` com streaming, depois `/v1/messages`.
 Só aqui avaliar requantizar a parte densa (2,0 GiB em Q5/Q6/Q8): cada GiB a menos é +40% de teto,

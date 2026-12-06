@@ -13,6 +13,7 @@ pub(super) mod mtp;
 pub(super) mod spec;
 pub(super) mod s4;
 pub(super) mod s6;
+pub(super) mod prefill;
 
 /// Matriz repacked: `rows x cols` (ou `n` experts de `rows x cols` consecutivos).
 struct FMat { buf: DevBuf, ty: GgmlType, rows: usize, cols: usize }
@@ -58,6 +59,8 @@ pub(super) struct FastW {
     /// `QR_MK=1`: o decode vai pelo motor S4 (`s4.rs`); `QR_MK=2`: pelo S6 (`s6.rs`). Sobre estes mesmos pesos; montados no
     /// primeiro token. `mk` = nivel em uso (0 = graph), `mk_env` = o do ambiente.
     mk: u8, mk_env: u8, s4: std::cell::OnceCell<s4::S4>, s6: std::cell::OnceCell<s6::S6>,
+    /// Kernels do prefill em lote (`prefill.rs`), carregados no primeiro uso.
+    pf: std::cell::OnceCell<prefill::PfK>,
 }
 impl FastW {
     pub(super) fn pending(&self) -> bool { self.pending.get() }
@@ -175,7 +178,7 @@ impl<'g> Model<'g> {
             fork: Stream::new().map_err(e)?, ev: Event::new().map_err(e)?, evj: Event::new().map_err(e)?,
             pf_mask: std::env::var("QR_PF").ok().and_then(|v| v.parse().ok()).unwrap_or(0), pf_last: std::env::var("QR_PFLAST").is_ok_and(|v| v == "1"),
             pf_used: Cell::new(false),
-            mk, mk_env: mk, s4: std::cell::OnceCell::new(), s6: std::cell::OnceCell::new(),
+            mk, mk_env: mk, s4: std::cell::OnceCell::new(), s6: std::cell::OnceCell::new(), pf: std::cell::OnceCell::new(),
         })
     }
 

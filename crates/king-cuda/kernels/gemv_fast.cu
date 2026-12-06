@@ -67,11 +67,12 @@ __device__ __forceinline__ void body(const u8* __restrict__ w, const int* __rest
 
     // x -> smem com folga por unidade. f32: nos K-quants tambem as somas de cada sub-bloco de 32 (termo `min`).
     // int8: quantiza cada sub-bloco de 32 (d = amax/127) e guarda d e d*soma(q) (xsum).
-    // NT colunas: coluna tc em x + tc*x_stride; NT == 1: x + (blockIdx.y/ydiv)*x_stride
+    // NT colunas: coluna tc em x + (blockIdx.y*NT + tc)*x_stride (grupos de experts do prefill; densa: grid.y = 1);
+    // NT == 1: x + (blockIdx.y/ydiv)*x_stride
 #pragma unroll 1
     for (int tc = 0; tc < NT; tc++) {
     float* xs = xs0 + (long long)tc * xwords;
-    const float* xg = NT == 1 ? x + (long long)(blockIdx.y / ydiv) * x_stride : x + (long long)tc * x_stride;
+    const float* xg = NT == 1 ? x + (long long)(blockIdx.y / ydiv) * x_stride : x + ((long long)blockIdx.y * NT + tc) * x_stride;
     float* xsum = I8 ? xs + (U * (Fm::UEL + XPAD) + 3) / 4 : xs + U * (Fm::UEL + Fm::PAD);
     // SBU sub-blocos em voo por warp, com as cadeias de shuffle (amax, soma) intercaladas: uma volta por sub-bloco
     // esperava ~300 ns de L2 mais ~350 ciclos de reducao, e o prologo de um x de 8192 elementos passava de 20 us.
@@ -234,15 +235,16 @@ GEMV(q4_k, 12, true, 8)
 GEMV(q5_k, 13, true, 8)
 GEMV(q6_k, 14, true, 8)
 GEMV(iq4_xs, 23, true, 8)
-// NT colunas de x (tokens) por lancamento (so matriz densa: ids = 0, grid.y = 1): coluna tc em x + tc*x_stride, y[tc*rows + r].
+// NT colunas de x (tokens) por lancamento: coluna tc do bloco y em x + (y*NT + tc)*x_stride, matriz ids[y] (ou y), saida
+// y[(y*NT + tc)*rows + r]. Densa: ids = 0, grid.y = 1; prefill: um bloco y por grupo de ate NT tokens do mesmo expert.
 #define GEMVN(NAME, TY, I8, SUF, N)                                                                                          extern "C" __global__ void __launch_bounds__(C<TY>::W * 32) gemv_fast##SUF##_##NAME##_n##N(                                    const u8* w, const int* ids, const float* x, long long x_stride, float* y, int rows, int U, int J, long long mat_bytes, int ydiv) {         body<TY, I8, 0, 0, false, N>(w, ids, x, x_stride, y, rows, U, J, mat_bytes);                                        }
 #define GEMVNS(N) GEMVN(f32, 0, false, , N) GEMVN(q8_0, 8, false, , N) GEMVN(q4_k, 12, false, , N) GEMVN(q5_k, 13, false, , N) GEMVN(q6_k, 14, false, , N) GEMVN(iq4_xs, 23, false, , N) GEMVN(q8_0, 8, true, 8, N) GEMVN(q4_k, 12, true, 8, N) GEMVN(q5_k, 13, true, 8, N) GEMVN(q6_k, 14, true, 8, N) GEMVN(iq4_xs, 23, true, 8, N)
-GEMVNS(2) GEMVNS(3) GEMVNS(4)
+GEMVNS(2) GEMVNS(3) GEMVNS(4) GEMVNS(8)
 
 // Down do MoE com o swiglu no staging de x (SW): `_sw` (1 coluna, ids/ydiv como o GEMV normal) e `_sw_n{2,3,4}`.
 #define GEMVSW(NAME, TY, I8, SUF)                                                                                            extern "C" __global__ void __launch_bounds__(C<TY>::W * 32) gemv_fast##SUF##_##NAME##_sw(                                       const u8* w, const int* ids, const float* x, long long x_stride, float* y, int rows, int U, int J, long long mat_bytes, int ydiv) {         body<TY, I8, 0, 0, false, 1, true>(w, ids, x, x_stride, y, rows, U, J, mat_bytes, nullptr, nullptr, nullptr, ydiv);                  }
 #define GEMVSWN(NAME, TY, I8, SUF, N)                                                                                        extern "C" __global__ void __launch_bounds__(C<TY>::W * 32) gemv_fast##SUF##_##NAME##_sw_n##N(                                  const u8* w, const int* ids, const float* x, long long x_stride, float* y, int rows, int U, int J, long long mat_bytes, int ydiv) {         body<TY, I8, 0, 0, false, N, true>(w, ids, x, x_stride, y, rows, U, J, mat_bytes);                                                  }
-#define GEMVSWS(NAME, TY, I8, SUF) GEMVSW(NAME, TY, I8, SUF) GEMVSWN(NAME, TY, I8, SUF, 2) GEMVSWN(NAME, TY, I8, SUF, 3) GEMVSWN(NAME, TY, I8, SUF, 4)
+#define GEMVSWS(NAME, TY, I8, SUF) GEMVSW(NAME, TY, I8, SUF) GEMVSWN(NAME, TY, I8, SUF, 2) GEMVSWN(NAME, TY, I8, SUF, 3) GEMVSWN(NAME, TY, I8, SUF, 4) GEMVSWN(NAME, TY, I8, SUF, 8)
 GEMVSWS(q8_0, 8, false, ) GEMVSWS(q4_k, 12, false, ) GEMVSWS(q5_k, 13, false, ) GEMVSWS(q6_k, 14, false, ) GEMVSWS(iq4_xs, 23, false, )
 GEMVSWS(q8_0, 8, true, 8) GEMVSWS(q4_k, 12, true, 8) GEMVSWS(q5_k, 13, true, 8) GEMVSWS(q6_k, 14, true, 8) GEMVSWS(iq4_xs, 23, true, 8)
 
@@ -252,7 +254,7 @@ extern "C" __global__ void __launch_bounds__(C<14>::W * 32) gemv_fast_q6_k_hcup(
     body<14, false, 0, 0, true>(w, ids, x, x_stride, y, rows, U, J, mat_bytes, hxn, ha, hinj);
 }
 #define HCUPN(N)                                                                                                             extern "C" __global__ void __launch_bounds__(C<14>::W * 32) gemv_fast_q6_k_hcup_n##N(                                        const u8* w, const int* ids, const float* x, long long x_stride, float* y, int rows, int U, int J, long long mat_bytes,         const float* hxn, float* ha, float* hinj) {                                                                               body<14, false, 0, 0, true, N>(w, ids, x, x_stride, y, rows, U, J, mat_bytes, hxn, ha, hinj);                        }
-HCUPN(2) HCUPN(3) HCUPN(4)
+HCUPN(2) HCUPN(3) HCUPN(4) HCUPN(8)
 
 // Variantes (W,P) so para varredura de configuracao (QR_WP=w,p no Rust).
 #define GEMVWP(NAME, TY, I8, SUF, WO, PO)                                                                                    extern "C" __global__ void __launch_bounds__(WO * 32) gemv_fast##SUF##_##NAME##_w##WO##p##PO(                                const u8* w, const int* ids, const float* x, long long x_stride, float* y, int rows, int U, int J, long long mat_bytes) {         body<TY, I8, WO, PO>(w, ids, x, x_stride, y, rows, U, J, mat_bytes);                                                 }

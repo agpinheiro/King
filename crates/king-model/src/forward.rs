@@ -18,6 +18,7 @@ mod fast;
 pub use fast::token_bytes;
 pub use fast::mtp::HSrc;
 pub use fast::spec::SpecStats;
+pub use fast::prefill::PrefillStats;
 
 pub type Res<T> = Result<T, String>;
 fn e<E: std::fmt::Display>(x: E) -> String { x.to_string() }
@@ -442,6 +443,11 @@ impl<'g> Model<'g> {
         self.ple.reset(&self.s)?;
         self.tokens.clear();
         self.s.sync().map_err(e)
+    }
+
+    /// Estados GDN (conv, S) de todas as camadas recorrentes, no host (para conferir caminhos).
+    pub fn gdn_host(&self) -> Res<Vec<(Vec<f32>, Vec<f32>)>> {
+        self.gdn.iter().flatten().map(|st| Ok((crate::download(&self.s, &st.conv, CONV_STATE_LEN).map_err(e)?, crate::download(&self.s, &st.s, S_LEN).map_err(e)?))).collect()
     }
 
     /// Logits do ultimo `decode` (248320 f32).

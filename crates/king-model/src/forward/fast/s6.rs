@@ -40,7 +40,9 @@ struct Cfg { lp: u64, acc: u64, ctr0: u64, err: u64, r: u64, logits: u64, scr: u
              emb: u64, pk: u64, pv: u64, pnk: u64, pnq: u64, pnc: u64, pcw: u64, phist: u64,
              pos: u32, max_ctx: u32, epoch: u32, nht: u32, flags: i32, ple_il: i32, eps: f32, peps: f32 }
 
-pub(super) struct S6 { _m: Module, f: Function, fl: Function, fi: Function, fpool: Function, qsa: bool, lp: DevBuf, acc: DevBuf, ctr0: DevBuf, err: DevBuf, scr: DevBuf, dbg: DevBuf, tl: Option<DevBuf>, _cols: Vec<DevBuf>,
+pub(super) struct S6 { _m: Module, f: Function, fl: Function, fi: Function, fpool: Function, pub(super) qsa: bool,
+                      /// Por camada: (linhas BF16, normas, anel + pooled) do indexer QSA (para o prefill em lote).
+                      pub(super) ix: Vec<Option<[u64; 3]>>, lp: DevBuf, acc: DevBuf, ctr0: DevBuf, err: DevBuf, scr: DevBuf, dbg: DevBuf, tl: Option<DevBuf>, _cols: Vec<DevBuf>,
                       epoch: Cell<u32>, flags: i32, eps: f32, max_ctx: u32, nht: u32,
                       /// QR_S6_PROF=1: soma dos trechos (ns, media dos 64 SMs trabalhadores) por (tipo de camada, carimbo) e tokens
                       prof: RefCell<(Vec<f64>, u64)> }
@@ -107,6 +109,7 @@ impl<'g> Model<'g> {
         chk(&fw.head_hc.up, GgmlType::Q8_0, 1024 * 2176, "output_hc_up")?;
         chk(&fw.head_out, GgmlType::Q6K, fw.head_out.rows / 4 * 6720, "output.weight")?;
         let (mut lp, mut cols) = (vec![Lp::default(); NLAY + 1], Vec::new());
+        let mut ix = vec![None; NLAY];
         let mut eps = 1e-6f32;
         let kv_ctx = self.kv.iter().flatten().next().map_or(0, |k| k.max_ctx);
         // QSA: so faz diferenca acima de S6_MAX_POS posicoes (abaixo, top 512 pools = todas as celulas)
@@ -145,6 +148,7 @@ impl<'g> Model<'g> {
                     if qsa {   // indexer (s6.cu: LP.pad): linhas BF16 q_proj ; k_proj, normas, anel + pooled
                         let (w, nw, st) = self.s6_qsa_bufs(il, kv.max_ctx)?;
                         p.pad[0] = w.ptr; p.pad[1] = nw.ptr; p.pad[2] = st.ptr;
+                        ix[il] = Some([w.ptr, nw.ptr, st.ptr]);
                         cols.extend([w, nw, st]);
                     }
                     self.s6_ocols(&format!("blk.{il}.attn_output.weight"), |eb| eb * 2)?
@@ -180,7 +184,7 @@ impl<'g> Model<'g> {
         eprintln!("S6 (QR_MK=2): copias por colunas {} MiB; VRAM livre {} MiB; KV {:?}; flags {flags} (1 = linhas Q8_0 em int8, 2 = colunas, 4 = atrasos, 8 = rotacao, 16 = QSA)",
                   cols.iter().map(|b| b.bytes).sum::<usize>() >> 20, free >> 20, kv0.ty);
         if free < MIN_FREE { return Err(format!("S6: sobram {} MiB de VRAM (tinha {} antes das copias por colunas); o minimo e 1536", free >> 20, free0 >> 20)); }
-        Ok(S6 { _m: m, f, fl, fi, fpool, qsa, lp: d_lp, acc, ctr0, err, scr, dbg, tl, _cols: cols, epoch: Cell::new(0), flags, eps,
+        Ok(S6 { _m: m, f, fl, fi, fpool, qsa, ix, lp: d_lp, acc, ctr0, err, scr, dbg, tl, _cols: cols, epoch: Cell::new(0), flags, eps,
                 max_ctx: self.kv.iter().flatten().next().map_or(0, |k| k.max_ctx) as u32, nht: (fw.head_out.rows / 4) as u32,
                 prof: RefCell::new((vec![0f64; 3 * NST], 0)) })
     }

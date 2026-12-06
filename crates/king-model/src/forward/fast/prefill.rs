@@ -1,0 +1,324 @@
+//! Prefill em lote: o prompt entra em blocos de T tokens (QR_PREFILL_T, padrao 128) em vez de um `decode` por token.
+//!
+//! Por bloco, camada a camada, o mesmo forward do `flayer_v` (spec.rs) com T colunas:
+//! - GEMV densos com T colunas (`Fast::gemv_t`, que le o peso uma vez a cada 4 colunas), hc_up fundido em grupos de 4;
+//! - experts: os 8*T pares (token, expert) num lancamento (`batch_y`);
+//! - GDN: `gdn_decode_t` (a recorrencia de T tokens dentro do kernel, sem retratos);
+//! - atencao: `prep_t` grava K/V das T posicoes, depois `pf_attn` (prefill.cu): causal, um bloco por (cabeca kv, token);
+//! - QSA (`QR_MK=2` com o indexer ligado): k_raw, pools que fecham, anel e, acima de 2048, top-512 pools + cauda por token,
+//!   com a mesma conta do s6.cu. O estado do indexer fica como o decode token a token deixaria.
+//! Depois do prefill o decode continua por qualquer caminho: estados GDN, KV, historico da PLE e indexer sao os mesmos.
+use super::*;
+use crate::gdn::gdn_decode_t;
+use std::time::Instant;
+
+const IXR: usize = 640;
+const CLMAX: usize = 4 * 512 + 4;
+/// Tokens por grupo de score/selecao do indexer (o buffer de chaves e [TS][ctx / 4]).
+const TS: usize = 32;
+const ATTN_SMEM: usize = (2 * 32 * 257 + 8 * 256) * 4;
+const NCAT: usize = 10;
+const CATS: [&str; NCAT] = ["hc (mix/norm/post)", "densos (gemv_t)", "GDN recorrencia", "atencao", "indexer QSA", "roteador", "experts", "shared", "PLE", "cabeca/logits"];
+
+pub(super) struct PfK { _m: Module, proj: Function, qk: Function, pool: Function, ring: Function, score: Function, select: Function, attn: Function,
+    group: Function, gather: Function, scatter: Function }
+impl PfK {
+    fn new() -> Res<Self> {
+        let m = Module::load(king_cuda::cubin::PREFILL).map_err(e)?;
+        let f = |n: &str| m.function(n).map_err(e);
+        let attn = f("pf_attn")?;
+        attn.set_max_dynamic_smem(ATTN_SMEM as u32).map_err(e)?;
+        Ok(Self { group: f("pf_moe_group")?, gather: f("pf_moe_gather")?, scatter: f("pf_moe_scatter")?, proj: f("pf_ix_proj")?, qk: f("pf_ix_qk")?, pool: f("pf_ix_pool")?, ring: f("pf_ix_ring")?, score: f("pf_ix_score")?, select: f("pf_ix_select")?, attn, _m: m })
+    }
+}
+
+/// Buffers de um bloco de T tokens (f32 salvo indicado). `big` [T][20480] e `bb` [T][8192] sao reaproveitados por fase:
+/// big = qkvz | qkv ; (conv | q_normed+q_rope | gate do hc nao fundido), depois saida dos experts, e key/value da PLE;
+/// bb = saida do delta | entrada do ssm_out (ou pregate | gated), depois gate;up dos experts, e o ple_embd.
+struct Ws {
+    t: usize,
+    r: DevBuf, xn: DevBuf, li: DevBuf, lo: DevBuf, inj: DevBuf, a: DevBuf, y: DevBuf, big: DevBuf, bb: DevBuf, ba: DevBuf, kn: DevBuf,
+    logits_r: DevBuf, ids: DevBuf, wts: DevBuf, sgu: DevBuf, sh: DevBuf, moe: DevBuf, ffn: DevBuf, c: DevBuf, toks: DevBuf, pos: DevBuf,
+    lg: DevBuf, out: DevBuf,
+    /// QSA: IX [T][640], qi [T][512], kr [T][128], chaves u32 [TS][scs], celulas i32 [T][CLMAX], ncl i32 [T].
+    ix: Option<(DevBuf, DevBuf, DevBuf, DevBuf, DevBuf, DevBuf, usize)>,
+    /// Experts agrupados (QR_PF_GROUP != 0): gid [G], gcol [4G], ng [1], X [4G][2048] (entrada do gate-up e saida do down),
+    /// Y [4G][1024] (gate;up), com G = 2T + 256 grupos no maximo.
+    grp: Option<(DevBuf, DevBuf, DevBuf, DevBuf, DevBuf)>,
+    prof: Option<RefCell<([f64; NCAT], Instant)>>,
+}
+impl Ws {
+    fn new(t: usize, qsa_ctx: Option<usize>) -> Res<Self> {
+        let ix = match qsa_ctx {
+            Some(ctx) => { let scs = ctx.div_ceil(4);
+                Some((f32buf(t * IXR)?, f32buf(t * 512)?, f32buf(t * 128)?, f32buf(TS * scs)?, f32buf(t * CLMAX)?, f32buf(t)?, scs)) }
+            None => None,
+        };
+        let g = 2 * t + N_EXPERT;
+        let grp = if std::env::var("QR_PF_GROUP").map_or(true, |v| v != "0") {
+            Some((f32buf(g)?, f32buf(4 * g)?, f32buf(1)?, f32buf(4 * g * N_EMBD)?, f32buf(4 * g * 2 * N_FF)?)) } else { None };
+        Ok(Self { grp, t, r: f32buf(t * R_LEN)?, xn: f32buf(t * R_LEN)?, li: f32buf(t * 260)?, lo: f32buf(t * 256)?, inj: f32buf(t * 4)?,
+            a: f32buf(t * N_EMBD)?, y: f32buf(t * N_EMBD)?, big: f32buf(t * 20480)?, bb: f32buf(t * 8192)?, ba: f32buf(t * 64)?, kn: f32buf(t * 512)?,
+            logits_r: f32buf(t * N_ROUTER)?, ids: f32buf(t * N_USED)?, wts: f32buf(t * N_USED)?, sgu: f32buf(t * 2 * N_FF)?, sh: f32buf(t * N_EMBD)?,
+            moe: f32buf(t * N_EMBD)?, ffn: f32buf(t * N_EMBD)?, c: f32buf(t * N_EMBD)?, toks: f32buf(t)?, pos: f32buf(t)?,
+            lg: f32buf(4 * 248320)?, out: f32buf(4)?, ix,
+            prof: std::env::var("QR_PF_PROF").is_ok_and(|v| v == "1").then(|| RefCell::new(([0.0; NCAT], Instant::now()))) })
+    }
+    fn bytes(&self) -> usize {
+        let mut n = [&self.r, &self.xn, &self.li, &self.lo, &self.inj, &self.a, &self.y, &self.big, &self.bb, &self.ba, &self.kn, &self.logits_r, &self.ids,
+            &self.wts, &self.sgu, &self.sh, &self.moe, &self.ffn, &self.c, &self.toks, &self.pos, &self.lg, &self.out].iter().map(|b| b.bytes).sum::<usize>();
+        if let Some((a, b, c, d, f, g, _)) = &self.ix { n += a.bytes + b.bytes + c.bytes + d.bytes + f.bytes + g.bytes; }
+        if let Some((a, b, c, d, f)) = &self.grp { n += a.bytes + b.bytes + c.bytes + d.bytes + f.bytes; }
+        n
+    }
+    fn at(b: &DevBuf, floats: usize) -> u64 { b.ptr + (floats * 4) as u64 }
+}
+
+/// Estatisticas do ultimo prefill.
+#[derive(Clone, Debug, Default)]
+pub struct PrefillStats { pub tokens: usize, pub chunk: usize, pub secs: f64, pub ws_bytes: usize, pub prof: Vec<(&'static str, f64)> }
+
+impl<'g> Model<'g> {
+    /// Liga o prefill em lote? (caminho rapido e `QR_PREFILL` != 0)
+    pub fn prefill_on(&self) -> bool { self.fast.is_some() && std::env::var("QR_PREFILL").map_or(true, |v| v != "0") }
+
+    /// Consome `toks` nas posicoes `tokens.len()..` em blocos e devolve o argmax depois do ultimo (como o ultimo `decode`);
+    /// `logits()` fica com os logits do ultimo. Para cada posicao absoluta p >= `from`, `sink(p, logits)` recebe os logits
+    /// depois do token p (ordem crescente).
+    pub fn prefill(&mut self, toks: &[u32], from: Option<usize>, sink: &mut dyn FnMut(usize, &[f32]) -> Res<()>) -> Res<(u32, PrefillStats)> {
+        if toks.is_empty() { return Err("prefill vazio".into()); }
+        let t0 = Instant::now();
+        let fw = self.fast.as_ref().ok_or("prefill so no caminho rapido")?;
+        if fw.pending() { return Err("prefill com decode_chain pendente".into()); }
+        let kv0 = self.kv.iter().flatten().next().ok_or("sem KV")?;
+        let max_ctx = kv0.max_ctx;
+        if self.tokens.len() + toks.len() > max_ctx { return Err(format!("prefill: {} + {} tokens passa do KV ({max_ctx})", self.tokens.len(), toks.len())); }
+        if fw.pf.get().is_none() { let k = PfK::new()?; let _ = fw.pf.set(k); }
+        // QSA: o mesmo S6 que o decode vai usar (montado agora, se ainda nao foi), para o indexer ficar em dia
+        let qsa = if fw.mk == 2 {
+            if fw.s6.get().is_none() { let k = self.s6_build(fw)?; let _ = fw.s6.set(k); }
+            fw.s6.get().unwrap().qsa
+        } else { false };
+        let tmax = std::env::var("QR_PREFILL_T").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(128).clamp(1, 512);
+        let w = Ws::new(tmax.min(toks.len()), qsa.then_some(max_ctx))?;
+        let mut last = 0u32;
+        let mut p = 0;
+        while p < toks.len() {
+            let t = w.t.min(toks.len() - p);
+            let pos0 = self.tokens.len();
+            let mut emb = Vec::with_capacity(t * 2048);
+            for &tk in &toks[p..p + t] { emb.extend(self.ple_embd(tk)?); self.tokens.push(tk); }
+            let fw = self.fast.as_ref().unwrap();
+            let s = &self.s;
+            let ti: Vec<i32> = toks[p..p + t].iter().map(|&x| x as i32).collect();
+            let tp: Vec<u32> = (0..t).map(|i| (pos0 + i) as u32).collect();
+            s.copy_htod(&w.toks, &ti).map_err(e)?;
+            s.copy_htod(&w.pos, &tp).map_err(e)?;
+            {
+                let (mut tb, mut tkp, mut v, mut r) = (fw.tbl.ptr, w.toks.ptr, fw.vocab as i32, w.r.ptr);
+                // SAFETY: embed_q5k_t(const uchar*, const int*, int, float*): coluna = gridDim.y, R_LEN por coluna.
+                unsafe { s.launch(self.embed_t, Launch { grid: (8, t as u32, 1), block: (256, 1, 1), smem: 0 }, &mut [arg!(tb), arg!(tkp), arg!(v), arg!(r)]).map_err(e)?; }
+            }
+            for il in 0..N_LAYER {
+                if il == self.ple_il {
+                    s.copy_htod(&w.bb, &emb).map_err(e)?;
+                    self.ple.step_t(s, w.r.ptr, w.bb.ptr, w.big.ptr, Ws::at(&w.big, w.t * 8192), t, 0)?;
+                    self.tick(&w, 8)?;
+                }
+                self.pf_layer(fw, &w, il, t, pos0, qsa)?;
+            }
+            self.pmix(fw, &w, &fw.head_hc, t, true, w.c.ptr)?;
+            // logits pedidos (em grupos de 4 colunas) e o do ultimo token
+            let (rows, hc) = (fw.head_out.rows, &fw.head_out);
+            if let Some(f) = from {
+                let mut i = f.saturating_sub(pos0);
+                while i < t {
+                    let n = 4.min(t - i);
+                    fw.fast.gemv_t(s, hc.ty, hc.buf.ptr, Ws::at(&w.c, i * N_EMBD), N_EMBD, w.lg.ptr, rows, hc.cols, n).map_err(e)?;
+                    let v = crate::download(s, &w.lg, n * rows).map_err(e)?;
+                    for j in 0..n { sink(pos0 + i + j, &v[j * rows..][..rows])?; }
+                    i += n;
+                }
+                self.tick(&w, 9)?;
+            }
+            p += t;
+            if p == toks.len() {
+                fw.fast.gemv_t(s, hc.ty, hc.buf.ptr, Ws::at(&w.c, (t - 1) * N_EMBD), N_EMBD, self.b.logits.ptr, rows, hc.cols, 1).map_err(e)?;
+                let (mut x, mut nn, mut pv, mut pi, mut cnt, mut o) = (self.b.logits.ptr, rows as i32, fw.pv.ptr, fw.pi.ptr, fw.cnt.ptr, w.out.ptr);
+                // SAFETY: argmax_mb_t(const float*, int, float*, int*, unsigned*, int*), uma coluna.
+                unsafe { s.launch(self.argmax_mb_t, Launch { grid: (ARGMAX_G, 1, 1), block: (1024, 1, 1), smem: 0 }, &mut [arg!(x), arg!(nn), arg!(pv), arg!(pi), arg!(cnt), arg!(o)]).map_err(e)?; }
+                s.copy_dtod_raw(self.hn.ptr, Ws::at(&w.r, (t - 1) * R_LEN), R_LEN * 4).map_err(e)?;
+                let mut id = [0i32];
+                s.copy_dtoh(&mut id, &w.out).map_err(e)?;
+                s.sync().map_err(e)?;
+                last = id[0] as u32;
+                self.tick(&w, 9)?;
+            } else { s.sync().map_err(e)?; }
+        }
+        let st = PrefillStats { tokens: toks.len(), chunk: w.t, secs: t0.elapsed().as_secs_f64(), ws_bytes: w.bytes(),
+                                prof: w.prof.as_ref().map_or(vec![], |p| CATS.iter().copied().zip(p.borrow().0.iter().copied()).collect()) };
+        Ok((last, st))
+    }
+
+    /// QR_PF_PROF=1: sincroniza e soma o tempo desde o ultimo `tick` na categoria `cat`.
+    fn tick(&self, w: &Ws, cat: usize) -> Res<()> {
+        if let Some(p) = &w.prof {
+            self.s.sync().map_err(e)?;
+            let mut p = p.borrow_mut();
+            let now = Instant::now();
+            p.0[cat] += (now - p.1).as_secs_f64();
+            p.1 = now;
+        }
+        Ok(())
+    }
+
+    fn pgt(&self, fw: &FastW, m: &FMat, x: u64, x_stride: usize, y: u64, t: usize) -> Res<()> {
+        fw.fast.gemv_t(&self.s, m.ty, m.buf.ptr, x, x_stride, y, m.rows, m.cols, t).map_err(e)
+    }
+
+    /// HC_MIX de T colunas (`vmix` do spec.rs com o hc_up fundido em grupos de 4).
+    fn pmix(&self, fw: &FastW, w: &Ws, hc: &FHc, t: usize, normed: bool, out: u64) -> Res<()> {
+        let s = &self.s;
+        if !normed { self.hcm.hc_norm_t(s, w.r.ptr, hc.norm.ptr, w.xn.ptr, t).map_err(e)?; }
+        self.tick(w, 0)?;
+        self.pgt(fw, &hc.down, w.xn.ptr, R_LEN, w.li.ptr, t)?;
+        if hc.fused {
+            if hc.down.rows != 260 { return Err("hc fundido espera down com 260 linhas".into()); }
+            let mut c0 = 0;
+            while c0 < t {
+                let n = if t - c0 >= 8 && crate::gemv_fast::nt_max() >= 8 { 8 } else { (t - c0).min(4).min(crate::gemv_fast::nt_max()) };
+                fw.fast.hc_up_t(s, hc.up.buf.ptr, Ws::at(&w.li, c0 * 260), Ws::at(&w.xn, c0 * R_LEN), out + (c0 * N_EMBD * 4) as u64, Ws::at(&w.inj, c0 * 4), n).map_err(e)?;
+                c0 += n;
+            }
+        } else {
+            let gate = Ws::at(&w.big, w.t * 12288);
+            self.hcm.hc_split_t(s, w.li.ptr, hc.down.rows, w.lo.ptr, w.inj.ptr, t).map_err(e)?;
+            self.pgt(fw, &hc.up, w.lo.ptr, 256, gate, t)?;
+            self.hcm.hc_pre_t(s, w.xn.ptr, gate, hc.up.rows, out, t).map_err(e)?;
+        }
+        self.tick(w, 0)
+    }
+
+    fn pf_layer(&self, fw: &FastW, w: &Ws, il: usize, t: usize, pos0: usize, qsa: bool) -> Res<()> {
+        let (s, lw, tt) = (&self.s, &fw.layers[il], w.t);
+        self.pmix(fw, w, &lw.hc[0], t, il != 0 && il != self.ple_il, w.a.ptr)?;
+        let (bo, by) = (w.bb.ptr, Ws::at(&w.bb, tt * 4096));
+        match &lw.mixer {
+            FMixer::Gdn { qkvz, ba, out, w: gw } => {
+                self.pgt(fw, qkvz, w.a.ptr, N_EMBD, w.big.ptr, t)?;
+                self.pgt(fw, ba, w.a.ptr, N_EMBD, w.ba.ptr, t)?;
+                self.tick(w, 1)?;
+                let st = self.gdn[il].as_ref().unwrap();
+                gdn_decode_t(&self.gdn_k, s, gw, st, Ws::at(&w.big, tt * 12288), bo, w.big.ptr, w.ba.ptr, by, t, 0, 0).map_err(e)?;
+                self.tick(w, 2)?;
+                self.pgt(fw, out, by, 4096, w.y.ptr, t)?;
+                self.tick(w, 1)?;
+            }
+            FMixer::Attn { qkv, o, qn, kn } => {
+                let kv = self.kv[il].as_ref().unwrap();
+                self.pgt(fw, qkv, w.a.ptr, N_EMBD, w.big.ptr, t)?;
+                self.tick(w, 1)?;
+                let (qnb, qrb) = (Ws::at(&w.big, tt * 12288), Ws::at(&w.big, tt * 16384));
+                self.attn.prep_t(s, w.big.ptr, qn, kn, w.pos.ptr, kv, qnb, qrb, w.kn.ptr, t).map_err(e)?;
+                self.tick(w, 3)?;
+                let (cl, ncl) = if qsa { self.pf_index(fw, w, il, t, pos0)? } else { (0, 0) };
+                self.tick(w, 4)?;
+                let k = fw.pf.get().unwrap();
+                // Atencao densa ate attn::MAX_CELLS: o mesmo kernel do decode do graph (resultado bit a bit igual ao token a
+                // token). Com QSA, acima disso ou QR_PF_ATTN=1: pf_attn (le cada tile de K/V uma vez para as 8 cabecas do
+                // grupo; softmax online, entao difere do decode no arredondamento).
+                let exact = !qsa && pos0 + t <= crate::attn::MAX_CELLS && !std::env::var("QR_PF_ATTN").is_ok_and(|v| v == "1");
+                if exact {
+                    self.attn.decode_t(s, qrb, w.big.ptr, kv, w.pos.ptr, bo, by, t).map_err(e)?;
+                } else {
+                    let (mut q, mut x, mut kc, mut vc, mut mc, mut pp, mut clp, mut nclp) = (qrb, w.big.ptr, kv.k.ptr, kv.v.ptr, kv.max_ctx as u32, w.pos.ptr, cl, ncl);
+                    let (mut sc, mut kvm, mut pg, mut gt) = (1.0f32 / 16.0, kv.kvm(), bo, by);
+                    // SAFETY: pf_attn(const float*, const float*, const void*, const void*, unsigned, const unsigned*, const int*, const int*, float, int, float*, float*).
+                    unsafe { s.launch(k.attn, Launch { grid: (N_KV as u32, t as u32, 1), block: (256, 1, 1), smem: ATTN_SMEM as u32 },
+                        &mut [arg!(q), arg!(x), arg!(kc), arg!(vc), arg!(mc), arg!(pp), arg!(clp), arg!(nclp), arg!(sc), arg!(kvm), arg!(pg), arg!(gt)]).map_err(e)?; }
+                }
+                self.tick(w, 3)?;
+                self.pgt(fw, o, by, 4096, w.y.ptr, t)?;
+                self.tick(w, 1)?;
+            }
+        }
+        self.hcm.hc_post_norm_t(s, w.y.ptr, w.r.ptr, w.inj.ptr, lw.hc[1].norm.ptr, w.xn.ptr, t).map_err(e)?;
+        self.pmix(fw, w, &lw.hc[1], t, true, w.a.ptr)?;
+        self.pgt(fw, &lw.router, w.a.ptr, N_EMBD, w.logits_r.ptr, t)?;
+        self.hcm.moe_route_t(s, w.logits_r.ptr, w.ids.ptr, w.wts.ptr, t).map_err(e)?;
+        self.tick(w, 5)?;
+        let (g, d) = (&lw.exp_gu, &lw.exp_down);
+        let (gu, ed) = (w.bb.ptr, w.big.ptr);
+        if let Some((gid, gcol, ngb, xg, yg)) = w.grp.as_ref() {
+            // pares agrupados por expert: o peso de cada expert sai da DRAM uma vez a cada 4 tokens que o escolheram
+            let k = fw.pf.get().unwrap();
+            let (mut ids, mut np, mut gi, mut gc, mut nb) = (w.ids.ptr, (t * N_USED) as i32, gid.ptr, gcol.ptr, ngb.ptr);
+            // SAFETY: pf_moe_group(const int*, int, int*, int*, int*), 1 bloco de 1024.
+            unsafe { s.launch(k.group, Launch { grid: (1, 1, 1), block: (1024, 1, 1), smem: 0 }, &mut [arg!(ids), arg!(np), arg!(gi), arg!(gc), arg!(nb)]).map_err(e)?; }
+            let ng = crate::download(s, ngb, 1).map_err(e)?[0].to_bits() as usize;
+            let (mut a, mut x) = (w.a.ptr, xg.ptr);
+            // SAFETY: pf_moe_gather(const float*, const int*, float*), grid 4 ng.
+            unsafe { s.launch(k.gather, Launch { grid: (4 * ng as u32, 1, 1), block: (256, 1, 1), smem: 0 }, &mut [arg!(a), arg!(gc), arg!(x)]).map_err(e)?; }
+            fw.fast.group4(s, g.ty, g.buf.ptr, gid.ptr, ng, xg.ptr, N_EMBD, yg.ptr, g.rows, g.cols, false).map_err(e)?;
+            fw.fast.group4(s, d.ty, d.buf.ptr, gid.ptr, ng, yg.ptr, 2 * N_FF, xg.ptr, d.rows, d.cols, true).map_err(e)?;
+            let mut ed_ = ed;
+            // SAFETY: pf_moe_scatter(const float*, const int*, float*), grid 4 ng.
+            unsafe { s.launch(k.scatter, Launch { grid: (4 * ng as u32, 1, 1), block: (256, 1, 1), smem: 0 }, &mut [arg!(x), arg!(gc), arg!(ed_)]).map_err(e)?; }
+        } else {
+            fw.fast.batch_y(s, g.ty, g.buf.ptr, w.ids.ptr, t * N_USED, w.a.ptr, N_EMBD, N_USED, gu, g.rows, g.cols).map_err(e)?;
+            fw.fast.batch_y_sw(s, d.ty, d.buf.ptr, w.ids.ptr, t * N_USED, gu, 2 * N_FF, 1, ed, d.rows, d.cols, true).map_err(e)?;
+        }
+        self.tick(w, 6)?;
+        self.pgt(fw, &lw.sh_gu, w.a.ptr, N_EMBD, w.sgu.ptr, t)?;
+        let m = &lw.sh_down;
+        fw.fast.gemv_t_sw(s, m.ty, m.buf.ptr, w.sgu.ptr, 2 * N_FF, w.sh.ptr, m.rows, m.cols, t, true).map_err(e)?;
+        self.tick(w, 7)?;
+        let next = if il + 1 < N_LAYER { &fw.layers[il + 1].hc[0].norm } else { &fw.head_hc.norm };
+        let sgate = w.logits_r.ptr + (N_EXPERT * 4) as u64;
+        if il + 1 != self.ple_il { self.hcm.moe_post_norm_t(s, ed, w.wts.ptr, w.sh.ptr, sgate, N_ROUTER, w.r.ptr, w.inj.ptr, next.ptr, w.xn.ptr, t).map_err(e)?; }
+        else {
+            self.hcm.moe_out_t(s, ed, w.wts.ptr, w.sh.ptr, sgate, N_ROUTER, w.moe.ptr, w.ffn.ptr, t).map_err(e)?;
+            self.hcm.hc_post_t(s, w.ffn.ptr, w.r.ptr, w.inj.ptr, w.r.ptr, t).map_err(e)?;
+        }
+        self.tick(w, 0)
+    }
+
+    /// Indexer QSA da camada `il` para as posicoes pos0..pos0+t: estado (anel, pools) e, se algum token passa de 2048,
+    /// a lista de celulas por token. Devolve (cl, ncl) ou (0, 0) (todos densos).
+    fn pf_index(&self, fw: &FastW, w: &Ws, il: usize, t: usize, pos0: usize) -> Res<(u64, u64)> {
+        let (s, k) = (&self.s, fw.pf.get().unwrap());
+        let [wp, nw, st] = fw.s6.get().unwrap().ix[il].ok_or("QSA sem indexer nesta camada")?;
+        let (ix, qi, kr, sc, cl, ncl, scs) = w.ix.as_ref().unwrap();
+        // SAFETY: assinaturas em prefill.cu (pf_ix_*); ponteiros de dispositivo vivos ate o fim do prefill.
+        unsafe {
+            let (mut a0, mut a1, mut a2) = (wp, w.a.ptr, ix.ptr);
+            s.launch(k.proj, Launch { grid: ((IXR / 16) as u32, t as u32, 1), block: (512, 1, 1), smem: 0 }, &mut [arg!(a0), arg!(a1), arg!(a2)]).map_err(e)?;
+            let (mut b0, mut b1, mut b2, mut b3, mut b4) = (ix.ptr, nw, w.pos.ptr, qi.ptr, kr.ptr);
+            s.launch(k.qk, Launch { grid: (t as u32, 1, 1), block: (160, 1, 1), smem: 0 }, &mut [arg!(b0), arg!(b1), arg!(b2), arg!(b3), arg!(b4)]).map_err(e)?;
+            let pf = pos0 + ((3 - (pos0 & 3)) & 3);
+            if pf < pos0 + t {
+                let np = (pos0 + t - 1 - pf) / 4 + 1;
+                let (mut c0, mut c1, mut c2, mut c3, mut c4) = (kr.ptr, nw, st, pos0 as i32, pf as i32);
+                s.launch(k.pool, Launch { grid: (np as u32, 1, 1), block: (32, 1, 1), smem: 0 }, &mut [arg!(c0), arg!(c1), arg!(c2), arg!(c3), arg!(c4)]).map_err(e)?;
+            }
+            let nr = 4.min(t);
+            let (mut d0, mut d1, mut d2, mut d3) = (kr.ptr, st, pos0 as i32, (t - nr) as i32);
+            s.launch(k.ring, Launch { grid: (nr as u32, 1, 1), block: (128, 1, 1), smem: 0 }, &mut [arg!(d0), arg!(d1), arg!(d2), arg!(d3)]).map_err(e)?;
+        }
+        if (pos0 + t) >> 2 <= 512 { return Ok((0, 0)); }
+        let mut g0 = 0;
+        while g0 < t {
+            let tg = TS.min(t - g0);
+            let maxnv = (pos0 + g0 + tg) >> 2;
+            // SAFETY: idem.
+            unsafe {
+                let (mut e0, mut e1, mut e2, mut e3, mut e4) = (Ws::at(qi, g0 * 512), st, Ws::at(&w.pos, g0), sc.ptr, *scs as i32);
+                s.launch(k.score, Launch { grid: (maxnv.div_ceil(64) as u32, tg as u32, 1), block: (256, 1, 1), smem: 0 }, &mut [arg!(e0), arg!(e1), arg!(e2), arg!(e3), arg!(e4)]).map_err(e)?;
+                let (mut f0, mut f1, mut f2, mut f3, mut f4) = (sc.ptr, *scs as i32, Ws::at(&w.pos, g0), Ws::at(cl, g0 * CLMAX), Ws::at(ncl, g0));
+                s.launch(k.select, Launch { grid: (tg as u32, 1, 1), block: (512, 1, 1), smem: 0 }, &mut [arg!(f0), arg!(f1), arg!(f2), arg!(f3), arg!(f4)]).map_err(e)?;
+            }
+            g0 += tg;
+        }
+        Ok((cl.ptr, ncl.ptr))
+    }
+}

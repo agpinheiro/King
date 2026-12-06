@@ -276,6 +276,9 @@ Resultado (t/s, prosa dura/media/facil; greedy normal 133,7/121,4/102,6 nesta ro
 138,3/139,6/162,5 (1,03x/1,15x/1,58x); n=2 110,1/117,4/140,6 (0,82x/0,97x/1,37x). n=1 e o otimo; ganho real 1,0-1,15x
 em prosa dificil e ~1,1-1,5x em texto facil. O portao de 400 t/s e inalcancavel por esse caminho (teto realista ~1,5x do
 greedy, ~220 t/s); so voltaria com o megakernel ou experts compartilhados entre os tokens do lote.
+*Servidor medido (2026-12-06, `king-server`, ctx 4096, King Engine):* temp 0 identico ao `king --prompt` (200 tokens);
+passo mediano 5,03 ms contra 5,62 do `king --bench` no mesmo prompt e sessao; sampling no host +0,2 ms/token; cache de
+prompt 2433 tokens (2413 do cache) em 51 ms contra 1319 ms frio, saida igual.
 
 ## Como medir sempre igual
 

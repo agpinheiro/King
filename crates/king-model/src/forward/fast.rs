@@ -400,6 +400,11 @@ impl<'g> Model<'g> {
         Ok(unsafe { p.add(OFF_TOK).cast::<i32>().read() } as u32)
     }
 
+    /// Aneis f32 [4][128] do indexer QSA (inicio do estado de cada camada de atencao), se o S6 ja foi montado com QSA.
+    pub(super) fn qsa_rings(&self) -> Vec<(u64, usize)> {
+        self.fast.as_ref().and_then(|f| f.s6.get()).map_or(vec![], |k| k.ix.iter().flatten().map(|x| (x[2], 2048)).collect())
+    }
+
     /// Token de entrada e posicao da area pinned para o dispositivo (fora do graph: so quando o host os conhece primeiro).
     fn upload_in(&self, fw: &FastW) -> Res<()> {
         // SAFETY: area pinned com STAGE_BYTES; offsets alinhados a 4.

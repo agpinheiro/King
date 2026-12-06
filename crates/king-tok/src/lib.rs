@@ -10,7 +10,7 @@ use std::collections::{BinaryHeap, HashMap};
 use std::cmp::Reverse;
 
 mod chat;
-pub use chat::{Effort, Message, Role, format_chat};
+pub use chat::{Effort, Message, Role, ToolCall, format_chat};
 
 // token_type do GGUF (enum llama_token_type)
 const TYPE_UNKNOWN: i32 = 2;

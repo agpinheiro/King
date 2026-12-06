@@ -110,6 +110,9 @@ pub struct Model<'g> {
     pub router: std::rc::Rc<Cell<[f32; N_EXPERT]>>,
 }
 
+/// Estado recorrente salvo por `Model::save_state` (GDN, historico da PLE, anel do QSA) e os tokens daquele ponto.
+pub struct Snapshot { buf: DevBuf, pub tokens: Vec<u32> }
+
 /// Bytes de VRAM dos pesos do tronco no modo Resident (aproximado: inclui o indexer, que nao sobe).
 pub fn resident_bytes(g: &Gguf) -> u64 {
     g.tensors().iter().filter(|t| {
@@ -452,6 +455,48 @@ impl<'g> Model<'g> {
 
     /// Logits do ultimo `decode` (248320 f32).
     pub fn logits(&self) -> Res<Vec<f32>> { crate::download(&self.s, &self.b.logits, self.b.logits.bytes / 4).map_err(e) }
+
+    /// Como `logits`, num buffer do chamador (pinned, para o sampling do servidor).
+    pub fn logits_into(&self, out: &mut [f32]) -> Res<()> {
+        if out.len() != self.b.logits.bytes / 4 { return Err(format!("logits_into: {} f32, esperado {}", out.len(), self.b.logits.bytes / 4)); }
+        self.s.copy_dtoh(out, &self.b.logits).map_err(e)?;
+        self.s.sync().map_err(e)
+    }
+
+    /// Regioes do estado que nao voltam atras: GDN (conv, S) por camada, historico da conv da PLE e o anel do indexer QSA.
+    fn state_regions(&self) -> Vec<(u64, usize)> {
+        let mut v: Vec<(u64, usize)> = self.gdn.iter().flatten().flat_map(|st| [(st.conv.ptr, st.conv.bytes), (st.s.ptr, st.s.bytes)]).collect();
+        v.push((self.ple.hist.ptr, self.ple.hist.bytes));
+        v.extend(self.qsa_rings());
+        v
+    }
+
+    /// Guarda o estado recorrente e `tokens` em `snap` (aloca na primeira vez, ~63 MiB). O KV nao e copiado: e indexado por
+    /// posicao, e voltar a um prefixo so precisa truncar `tokens` (`restore_state`).
+    pub fn save_state(&self, snap: &mut Option<Snapshot>) -> Res<()> {
+        let rg = self.state_regions();
+        let total: usize = rg.iter().map(|r| r.1).sum();
+        if snap.as_ref().is_none_or(|s| s.buf.bytes != total) { *snap = Some(Snapshot { buf: DevBuf::new(total).map_err(e)?, tokens: vec![] }); }
+        let sn = snap.as_mut().unwrap();
+        let mut off = 0u64;
+        for (p, n) in rg { self.s.copy_dtod_raw(sn.buf.ptr + off, p, n).map_err(e)?; off += n as u64; }
+        self.s.sync().map_err(e)?;
+        sn.tokens.clone_from(&self.tokens);
+        Ok(())
+    }
+
+    /// Volta ao estado de `save_state`: copia o estado recorrente de volta e trunca `tokens` (o KV das posicoes seguintes
+    /// fica la e e sobrescrito).
+    pub fn restore_state(&mut self, snap: &Snapshot) -> Res<()> {
+        if self.fast.as_ref().is_some_and(|f| f.pending()) { return Err("restore_state com decode_chain pendente".into()); }
+        let rg = self.state_regions();
+        if rg.iter().map(|r| r.1).sum::<usize>() != snap.buf.bytes { return Err("restore_state: snapshot de outro layout".into()); }
+        let mut off = 0u64;
+        for (p, n) in rg { self.s.copy_dtod_raw(p, snap.buf.ptr + off, n).map_err(e)?; off += n as u64; }
+        self.s.sync().map_err(e)?;
+        self.tokens.clone_from(&snap.tokens);
+        Ok(())
+    }
 
     /// Memoria livre da GPU em bytes.
     pub fn free_vram(&self) -> Res<usize> { Ok(self.dev.mem_info().map_err(e)?.0) }

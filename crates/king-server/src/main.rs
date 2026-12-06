@@ -5,7 +5,7 @@
 //! Em `/` serve a web UI do llama.cpp (embutida, `ui.rs`) e o que ela pede: `/props`, `/v1/models`, progresso do prefill,
 //! `timings` por token e o fim do raciocinio por `/v1/chat/completions/control`.
 //!
-//! king-server [--model GGUF] [--ctx 32768] [--kv f16|q4_0] [--host 127.0.0.1] [--port 8090] [--alias king]
+//! king-server [--model GGUF] [--ctx 32768] [--kv q4_0|f16] [--host 127.0.0.1] [--port 8090] [--alias king]
 mod api;
 mod sample;
 mod ui;
@@ -301,6 +301,11 @@ fn handle(rq: Request, jobs: &Sender<Job>, info: &Info) {
 }
 
 fn main() -> Res<()> {
+    // KV q4_0 por padrao: com f16 em ctx 32768 sobram so ~1,4 GiB de VRAM; q4_0 deixa ~2,5 GiB (PPL +~0,5 %)
+    if std::env::var_os("QR_KV").is_none() {
+        // SAFETY: ainda single-thread, antes de qualquer outra thread existir.
+        unsafe { std::env::set_var("QR_KV", "q4_0") };
+    }
     let mut a = std::env::args().skip(1);
     let (mut model, mut ctx, mut host, mut port, mut alias) = (std::env::var("KING_MODEL").ok(), 32768usize, "127.0.0.1".to_string(), 8090u16, "king".to_string());
     while let Some(k) = a.next() {

@@ -130,7 +130,7 @@ Antes de carregar, o `king` confere a VRAM livre e recusa subir sem 1,5 GiB de f
 
 ```sh
 cargo build --release -p king-server
-target/release/king-server --ctx 32768 --kv q4_0 --port 8090
+target/release/king-server --ctx 32768 --port 8090
 curl localhost:8090/v1/chat/completions -d '{"messages":[{"role":"user","content":"oi"}],"stream":true}'
 ```
 
@@ -140,7 +140,7 @@ velocidade ao vivo, progresso do prompt e o botão de pular o raciocínio (`/v1/
 de imagem/áudio (o King é só texto), ferramentas e MCP do servidor, streams retomáveis, `/slots` e o "continuar" de uma
 resposta.
 Um modelo, batch 1, pedidos em fila; o decode vai pelo King Engine, como no `king` (`QR_MK=0` troca pelo graph).
-Flags: `--model`, `--ctx` (32768), `--kv f16|q4_0`, `--host` (127.0.0.1), `--port` (8090), `--alias` (`king`, o nome
+Flags: `--model`, `--ctx` (32768), `--kv q4_0|f16` (q4_0; f16 em ctx 32768 deixa só ~1,4 GiB de VRAM livre), `--host` (127.0.0.1), `--port` (8090), `--alias` (`king`, o nome
 em `/v1/models`).
 
 - Raciocínio sai em `reasoning_content` (OpenAI) ou num bloco `thinking` (Anthropic). Esforço por `reasoning_effort`

@@ -1,15 +1,129 @@
+<div align="center">
+
+<img src="docs/king-engine.gif" alt="King Engine" width="498">
+
 # King
 
-Runner Rust + CUDA para Qwen4-35B-A3B numa RTX 3090 (o nome vem do King de One Punch Man e do
-seu "King Engine"). Binário: `king` (`cargo run --release --example king`). Motor de decode:
-**King Engine** = S6, intermediário local (`QR_MK=2`); o CUDA graph segue padrão.
-Plano em `PLAN.md`, regras em `CLAUDE.md`, forward em `docs/qwen4exp-forward.md`.
+**Decode do Qwen4-35B-A3B a ~197 tokens/s numa única RTX 3090.**
+Runner próprio em Rust + CUDA, sem runtime C++ no meio e sem crate de binding.
+
+</div>
+
+O nome vem do King de *One Punch Man*: o "King Engine" é o barulho que o coração dele faz e que
+todo mundo confunde com poder. Aqui o motor existe de verdade.
+
+## Números
+
+Batch 1, decode greedy, 300 tokens, modelo `Qwen4-35B-A3B-UD-IQ4_XS` (2.640 MiB de pesos lidos por
+token), RTX 3090 com o desktop do Windows na mesma placa.
+
+| motor | ms/token | t/s | banda efetiva |
+|---|---|---|---|
+| llama.cpp (`llama-server`, sem MTP) | ~9,0 | ~110 | ~37 % |
+| llama.cpp + MTP n=2 | — | 121–143 | — |
+| King, CUDA graph (padrão) | 6,52 | 153 | 48 % |
+| **King Engine** (`QR_MK=2 QR_S6_X8R=1`) | **5,09** | **197** | **62 %** |
+
+Lado a lado na mesma sessão (2026-12-05, ctx 4096, 300 tokens, t/s; llama.cpp com KV q4_0 e média
+de duas rodadas, King com KV f16):
+
+| prompt | llama.cpp | llama.cpp + MTP n=2 | aceitação do draft | **King Engine** |
+|---|---|---|---|---|
+| prosa | 107,0 | 120,7 | 52 % | **181,2** |
+| código | 106,5 | 136,2 | 62 % | **195,2** |
+| lista | 107,0 | 143,3 | 70 % | **195,2** |
+
+A banda é medida contra o teto real de leitura da placa, **884 GB/s** (`tools/bwtest`), e não contra
+os 936 GB/s nominais.
+
+Contexto longo (mediana ms/token, King Engine × graph):
+
+| contexto | 4k | 8k | 11k | 15,6k | 31k |
+|---|---|---|---|---|---|
+| King Engine | 5,56 | 6,23 | 6,01 | 6,22 | 7,3–7,5 |
+| graph | 10,57 | 14,65 | 17,72 | — | — |
+
+Qualidade: PPL (ctx 4096) de 4,4626 no King Engine int8 e 4,4818 no graph. Contra o llama.cpp, o
+KLD médio é 0,009, o mesmo piso que o llama.cpp tem entre o próprio batched e o batch 1.
+
+## O King Engine
+
+> O dado intermediário fica perto de quem vai consumi-lo.
+
+Num decode batch 1 a GPU passa mais tempo esperando entre kernels do que lendo pesos. Um token deste
+modelo tem cerca de 400 fronteiras dependentes (norm, roteador, top-k, experts, mistura HC…). Até a
+barreira mais barata custa ~0,63 µs, e depois de cada uma a memória leva ~1 µs para voltar a
+encher. Um grafo de kernels, por mais fundido que seja, para em torno de 85 %.
+
+O King Engine (`kernels/s6.cu`, `forward/fast/s6.rs`) roda **um lançamento por token**:
+
+- **64 SMs donos + 18 auxiliares.** Quem produz uma linha da saída é quem consome a coluna
+  correspondente no passo seguinte, no mesmo SM, então o intermediário não sai do chip.
+- **Reduções no L2:** `red.global.add` mais um contador, em vez de barreira de grade.
+- **Lookahead com `cp.async`** para a shared memory e top-k compacto dos experts.
+- A projeção *down* dos experts é lida **por colunas, no lugar**, a partir do layout por linhas.
+  Copiar tudo custaria 6,4 GiB; só as colunas Q8_0 são copiadas (560 MiB).
+- Variante `QR_S6_X8R=1`: o vetor de entrada vira int8 nas linhas Q8_0 e o produto usa `dp4a`.
+- Acima de 2048 posições a atenção vira flash-decoding por cabeça kv: 32 SMs por cabeça, parciais
+  (m, z, o) no L2.
+
+O gargalo hoje é a latência de cálculo por warp, não a banda.
+
+## Uso
+
+Requisitos: RTX 3090 (o código é compilado só para `sm_86`), Windows 11 com MSVC, CUDA 13.2 e Rust
+stable. O `build.rs` chama o `nvcc` e gera os cubins.
+
+```sh
+cargo build --release --example king
+K=target/release/examples/king
+
+# gerar a partir de um prompt (o arquivo pode ter tokens especiais literais, como <|im_start|>)
+$K --model Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --prompt prompt.txt -n 128 --ctx 4096
+
+# bench de decode com o King Engine
+QR_MK=2 QR_S6_X8R=1 $K --bench 300 --ctx 4096 --prompt prompt.txt
+
+# perplexidade sobre um arquivo de texto
+$K --ppl texto.txt --ctx 4096
+```
+
+| variável | efeito |
+|---|---|
+| `QR_MK=2` | liga o King Engine (sem ela roda o CUDA graph) |
+| `QR_S6_X8R=1` | vetor de entrada em int8 nas linhas Q8_0 (`dp4a`) |
+
+O modelo é o GGUF em dois shards: o segundo guarda a tabela PLE, lida do disco via mmap com prefetch.
+Antes de carregar, o `king` confere a VRAM livre e recusa subir sem 1,5 GiB de folga.
+
+## Estrutura
 
 | caminho | o que é |
 |---|---|
-| `crates/king-gguf` | leitura do GGUF (2 shards, mmap), hparams do `qwen4exp` |
+| `crates/king-gguf` | leitura do GGUF (2 shards, mmap) e hparams do `qwen4exp` |
 | `crates/king-quant` | dequant de referência na CPU (IQ4_XS, IQ4_NL, Q4_K, Q5_K, Q6_K, Q8_0, BF16, F16, F32) |
-| `crates/king-tok` | tokenizer BPE a partir do GGUF |
-| `crates/king-cuda` | contexto CUDA, `build.rs` que compila `kernels/*.cu` em cubin `sm_86` |
-| `tools/bwtest` | régua de banda (884 GB/s) e custo de sincronização |
-| `tools/golden` | dump de tensores intermediários do llama.cpp (referência) |
+| `crates/king-tok` | tokenizer BPE a partir do GGUF e formato de chat |
+| `crates/king-cuda` | FFI própria para o driver API (`nvcuda.dll`) e `build.rs` que compila `kernels/*.cu` |
+| `crates/king-model` | forward: CUDA graph (`forward/fast.rs`) e King Engine (`forward/fast/s6.rs`) |
+| `tools/bwtest` | mede a banda (884 GB/s) e o custo de sincronização |
+| `tools/golden` | dump de tensores intermediários do llama.cpp, usado como referência |
+
+O plano e o histórico de medições estão em [`PLAN.md`](PLAN.md). O forward passo a passo está em
+[`docs/qwen4exp-forward.md`](docs/qwen4exp-forward.md) e o estudo de banda em
+[`docs/banda-possibilidades.md`](docs/banda-possibilidades.md).
+
+## Estado
+
+- [x] Paridade com o llama.cpp (PPL e KLD)
+- [x] CUDA graph, um por token
+- [x] King Engine, contexto > 2048
+- [ ] KV cache q4_0 com rotação de Hadamard (hoje o KV é f16, ~20 KiB por token)
+- [ ] Indexer QSA (a atenção é densa nos dois caminhos)
+- [ ] King Engine como padrão
+
+MTP foi testado e descartado: no verify com T=2 cada token traz 8 experts distintos, o passo custa
+≥ 7,05 ms e o King Engine sozinho já é mais rápido.
+
+## Licença
+
+MIT — veja [`LICENSE`](LICENSE).

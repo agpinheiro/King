@@ -92,6 +92,9 @@ K=target/release/examples/king
 # gerar a partir de um prompt (o arquivo pode ter tokens especiais literais, como <|im_start|>)
 $K --model Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --prompt prompt.txt -n 128 --ctx 4096
 
+# com KING_MODEL definido, --model pode ficar de fora
+export KING_MODEL=/caminho/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf
+
 # bench de decode (King Engine; com QR_MK=0, o CUDA graph)
 $K --bench 300 --ctx 4096 --prompt prompt.txt
 
@@ -101,11 +104,17 @@ $K --ppl texto.txt --ctx 4096
 
 | variável | efeito |
 |---|---|
-| `QR_MK=0` | roda o CUDA graph no lugar do King Engine, que é o padrão (`--mtp`/`--vtest` sempre usam o graph) |
+| `QR_MK=0` | roda o CUDA graph no lugar do King Engine, que é o padrão |
 | `QR_S6_X8R=0` | desliga o vetor de entrada em int8 nas linhas Q8_0 (`dp4a`), ligado por padrão |
 | `QR_KV=q4_0` | KV cache em q4_0 com rotação de Hadamard (o mesmo que `--kv q4_0`) |
 | `QR_PREFILL=0` / `QR_MMQ=0` | prefill token a token / prefill em lote sem MMQ |
 | `QR_CUDA_ARCHS` | arquiteturas compiladas, padrão `86,120` (3090 e 5090); `86` compila na metade do tempo |
+| `KING_MODEL` | primeiro shard do GGUF; padrão do `--model` no `king`, no `king-server` e no `gemv_bench`, e o modelo dos testes |
+| `KING_GOLDEN` | diretório dos dumps do `tools/golden` (`ref64`, `dec160`, `dec8`, `ref600`), usado pelos testes |
+| `KING_GPU_LOCK` | caminho do lock dos scripts em `tools/` (padrão `logs/gpu.lock` na raiz do repo) |
+
+Sem `KING_MODEL` (ou com o arquivo ausente) os testes que precisam do modelo imprimem `SKIP: ...` e passam; o mesmo
+vale para `KING_GOLDEN` nos que comparam com o llama.cpp. O `king` e o `king-server` exigem `--model` ou `KING_MODEL`.
 
 O modelo é o GGUF em dois shards: o segundo guarda a tabela PLE, lida do disco via mmap com prefetch.
 Antes de carregar, o `king` confere a VRAM livre e recusa subir sem 1,5 GiB de folga.
@@ -166,7 +175,7 @@ O plano e o histórico de medições estão em [`PLAN.md`](PLAN.md). O forward p
 - [x] King Engine como padrão (o CUDA graph fica como alternativa, `QR_MK=0`)
 
 MTP foi testado e descartado: no verify com T=2 cada token traz 8 experts distintos, o passo custa
-≥ 7,05 ms e o King Engine sozinho já é mais rápido.
+≥ 7,05 ms e o King Engine sozinho já é mais rápido. O código foi removido; as medidas estão no [`PLAN.md`](PLAN.md).
 
 ## Licença
 

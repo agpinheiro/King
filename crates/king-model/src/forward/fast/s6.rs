@@ -256,6 +256,7 @@ impl<'g> Model<'g> {
         let s = &self.s;
         let d_lp = upload(s, &lp).map_err(e)?;
         let (acc, scr, dbg) = (DevBuf::new((NLAY + 1) * LW * 4).map_err(e)?, f32buf(SCR_IX + if qsa { IXR + IXH + kv_ctx / 4 + 64 } else { 0 })?, f32buf(NLAY * R_LEN)?);
+        // err: [0] = erro do kernel, [2] = sequencia do ple_embd que o bloco 0 deixou em `emb` (linhas PLE pela area pinned)
         let (ctr0, err) = (DevBuf::new(64).map_err(e)?, DevBuf::new(16).map_err(e)?);
         let tl = if ev("QR_S6_PROF") { Some(DevBuf::new(ly.nsm * (NLAY + 1) * NST * 4).map_err(e)?) } else { None };
         for b in [&acc, &scr, &dbg, &ctr0, &err] { s.memset(b, 0).map_err(e)?; }

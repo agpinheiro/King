@@ -76,7 +76,8 @@ struct Cfg {
     u32 pos, max_ctx, epoch, nht; int flags, ple_il; float eps, peps;
     int nsm;   // blocos da grade = SMs usados (s6.rs: Layout)
     // PLE pela area pinned (prow != 0): as 16 linhas IQ4_NL cruas (16 x 72 B) que o host copia do mmap DEPOIS de lancar
-    // este kernel, enquanto a camada 0 roda; ele grava *pflag = pseq quando terminou. Com prow == 0 o ple_embd vem de emb.
+    // este kernel, enquanto a camada 0 roda; ele grava *pflag = pseq quando terminou. O bloco 0 le e dequantiza para emb e
+    // grava err[2] = pseq; os outros esperam por isso. Com prow == 0 o ple_embd vem de emb, escrito pelo host.
     u32 pseq; const u8* prow; const u32* pflag;
 };
 static_assert(sizeof(Cfg) == 192, "Cfg (s6.rs)");
@@ -718,18 +719,31 @@ __device__ __forceinline__ void s6_body(const Cfg& C) {
                     if (tid < 128) { gk = __ldcs(C.pnk + cch); gq = __ldcs(C.pnq + cch); gc = __ldcs(C.pnc + cch); cw = __ldcs((const float4*)C.pcw + cch); gp = __ldcs(hg + cch);
 #pragma unroll
                         for (int j = 0; j < 9; j++) hh[j] = __ldcs(C.phist + j * 8192 + cch); }
-                    if (C.prow) {   // espera o host (flag na memoria dele) e dequantiza as 16 linhas, bit a bit o dequant_row da CPU
-                        if (tid == 0) { const long long c0 = clock64(); int it = 0;
-                            while (ld_acq_sys(C.pflag) != C.pseq) if ((++it & 255) == 0 && (*(volatile int*)C.err || clock64() - c0 > TIMEOUT_CYC)) { atomicCAS(C.err, 0, 1 + L); break; } }
-                        __syncthreads();
-                        if (tid < 72) ((uint4*)x64)[tid] = __ldcv((const uint4*)C.prow + tid);   // 1152 B; o x64 so volta a ser usado na difusao
-                        __syncthreads();
-                        // 4 valores do bloco tid / 8 (18 B: d f16 + 16 B de nibbles) por thread: y[j] = d * kv[q[j] & 15], y[j + 16] = d * kv[q[j] >> 4]
-                        const u8* bk = (const u8*)x64 + (tid >> 3) * 18;
-                        const float d = __half2float(__ushort_as_half(*(const unsigned short*)bk));
-                        const int sh = tid & 4, j0 = 2 + (tid & 3) * 4;
-                        *(float4*)(xp + tid * 4) = make_float4(d * (float)KV_NL[(bk[j0] >> sh) & 15], d * (float)KV_NL[(bk[j0 + 1] >> sh) & 15],
-                                                               d * (float)KV_NL[(bk[j0 + 2] >> sh) & 15], d * (float)KV_NL[(bk[j0 + 3] >> sh) & 15]);
+                    if (C.prow) {   // linhas do host: so o bloco 0 vai ao PCIe (64 blocos lendo a memoria do host custavam ~110 us)
+                        u32* pdone = (u32*)C.err + 2;   // C.err[2]: o ple_embd deste passo (C.pseq) esta em C.emb
+                        if (sm == 0) {   // espera a flag na memoria do host e dequantiza as 16 linhas, bit a bit o dequant_row da CPU
+                            if (tid == 0) { const long long c0 = clock64(); int it = 0;
+                                while (ld_acq_sys(C.pflag) != C.pseq) if ((++it & 255) == 0 && (*(volatile int*)C.err || clock64() - c0 > TIMEOUT_CYC)) { atomicCAS(C.err, 0, 1 + L); break; } }
+                            __syncthreads();
+                            if (tid < 72) ((uint4*)x64)[tid] = __ldcv((const uint4*)C.prow + tid);   // 1152 B; o x64 so volta a ser usado na difusao
+                            __syncthreads();
+                            // 4 valores do bloco tid / 8 (18 B: d f16 + 16 B de nibbles) por thread: y[j] = d * kv[q[j] & 15], y[j + 16] = d * kv[q[j] >> 4]
+                            const u8* bk = (const u8*)x64 + (tid >> 3) * 18;
+                            const float d = __half2float(__ushort_as_half(*(const unsigned short*)bk));
+                            const int sh = tid & 4, j0 = 2 + (tid & 3) * 4;
+                            const float4 y = make_float4(d * (float)KV_NL[(bk[j0] >> sh) & 15], d * (float)KV_NL[(bk[j0 + 1] >> sh) & 15],
+                                                         d * (float)KV_NL[(bk[j0 + 2] >> sh) & 15], d * (float)KV_NL[(bk[j0 + 3] >> sh) & 15]);
+                            *(float4*)(xp + tid * 4) = y;
+                            __stcg((float4*)C.emb + tid, y);
+                            __threadfence();
+                            __syncthreads();
+                            if (tid == 0) asm volatile("st.release.gpu.global.u32 [%0], %1;" :: "l"(pdone), "r"(C.pseq) : "memory");
+                        } else {   // os outros esperam o bloco 0 na L2
+                            if (tid == 0) { const long long c0 = clock64(); int it = 0;
+                                while (ld_acq(pdone) != C.pseq) if ((++it & 255) == 0 && (*(volatile int*)C.err || clock64() - c0 > TIMEOUT_CYC)) { atomicCAS(C.err, 0, 1 + L); break; } }
+                            __syncthreads();
+                            *(float4*)(xp + tid * 4) = __ldcg((const float4*)C.emb + tid);
+                        }
                     } else *(float4*)(xp + tid * 4) = __ldcg((const float4*)C.emb + tid);
                     __syncthreads();
                     for (int r = wid; r < 160; r += NWP) {

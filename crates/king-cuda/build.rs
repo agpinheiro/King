@@ -28,6 +28,16 @@ fn find_ccbin() -> Option<PathBuf> {
 
 fn main() {
     println!("cargo:rerun-if-env-changed=QR_NVCC");
+    println!("cargo:rerun-if-env-changed=QR_CUDA_ARCHS");
+    // arquiteturas no fatbin: 86 = RTX 3090, 120 = RTX 5090 (o driver escolhe o SASS da placa ao carregar).
+    // A ultima tambem vai como PTX, para placas mais novas. QR_CUDA_ARCHS=86 compila so a 3090 (metade do tempo).
+    let archs = env::var("QR_CUDA_ARCHS").unwrap_or_else(|_| "86,120".to_string());
+    let archs: Vec<&str> = archs.split(',').map(str::trim).filter(|a| !a.is_empty()).collect();
+    assert!(!archs.is_empty() && archs.iter().all(|a| a.chars().all(|c| c.is_ascii_digit())), "QR_CUDA_ARCHS: lista como 86,120");
+    let mut gencode: Vec<String> = archs.iter().map(|a| format!("-gencode=arch=compute_{a},code=sm_{a}")).collect();
+    let last = archs[archs.len() - 1];
+    gencode.push(format!("-gencode=arch=compute_{last},code=compute_{last}"));
+    let tag = archs.join("_");
     println!("cargo:rerun-if-changed=kernels");
     let nvcc = env::var("QR_NVCC").unwrap_or_else(|_| NVCC.to_string());
     if !Path::new(&nvcc).exists() {
@@ -37,7 +47,7 @@ fn main() {
         panic!("cl.exe not found (tried vswhere and VS 2022 default paths); install the MSVC x64 build tools")
     });
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
-    // um .cu por arquivo -> cubin + constante em cubins.rs; .cuh em kernels/ sao headers compartilhados
+    // um .cu por arquivo -> fatbin + constante em cubins.rs; .cuh em kernels/ sao headers compartilhados
     let mut srcs: Vec<PathBuf> = fs::read_dir("kernels").unwrap().map(|e| e.unwrap().path()).collect();
     srcs.sort();
     let mut consts = String::new();
@@ -45,15 +55,16 @@ fn main() {
         if src.extension().is_some_and(|e| e == "cuh") { println!("cargo:rerun-if-changed={}", src.display()); }
         if src.extension().is_none_or(|e| e != "cu") { continue; }
         println!("cargo:rerun-if-changed={}", src.display());
-        let dst = out.join(src.file_stem().unwrap()).with_extension("cubin");
-        // cubin em dia (mais novo que o .cu e que todos os .cuh): nao recompila (cada nvcc leva ~15 s)
+        let dst = out.join(format!("{}.sm{tag}.fatbin", src.file_stem().unwrap().to_str().unwrap()));
+        // fatbin em dia (mais novo que o .cu e que todos os .cuh): nao recompila (cada nvcc leva ~15 s)
         let newest = |dir: &Path| fs::read_dir(dir).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "cuh")).filter_map(|e| e.metadata().ok()?.modified().ok()).max();
         let fresh = fs::metadata(&dst).and_then(|m| m.modified()).ok().is_some_and(|d| {
             fs::metadata(&src).and_then(|m| m.modified()).is_ok_and(|s| s <= d) && newest(Path::new("kernels")).is_none_or(|h| h <= d)
         });
         if !fresh {
         let st = Command::new(&nvcc)
-            .args(["-cubin", "-arch=sm_86", "-O3", "-std=c++17", "-lineinfo", "-Xcompiler", "/Zc:preprocessor", "-Ikernels", "-ccbin"])
+            .arg("-fatbin").args(&gencode)
+            .args(["-O3", "-std=c++17", "-lineinfo", "-Xcompiler", "/Zc:preprocessor", "-Ikernels", "-ccbin"])
             .arg(&ccbin).arg("-o").arg(&dst).arg(&src)
             .status().unwrap_or_else(|e| panic!("failed to run {nvcc}: {e}"));
         if !st.success() { panic!("nvcc failed on {}", src.display()); }

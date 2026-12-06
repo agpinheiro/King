@@ -66,6 +66,11 @@ fn main() -> Result<(), String> {
     // pre-voo: pesos + KV (f16, 10 camadas, 2 KiB/token/camada) + estados GDN (2 MiB x 30) + 1.5 GiB de folga
     let need = resident_bytes(&g) + (ctx as u64) * 20480 + (64 << 20) + (3 << 29);
     let dev = king_cuda::Device::new().map_err(|e| e.to_string())?;
+    // 16 = CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT. O King Engine lanca 82 blocos cooperativos (layout da 3090):
+    // numa placa maior roda igual, mas usa so 82 SMs.
+    let nsm = dev.attr(16).map_err(|e| e.to_string())?;
+    eprintln!("GPU {} ({nsm} SMs){}", dev.name().map_err(|e| e.to_string())?,
+              if nsm > 82 { "; o King Engine usa 82 deles (layout da 3090)" } else { "" });
     let (free, total) = dev.mem_info().map_err(|e| e.to_string())?;
     eprintln!("VRAM livre {} MiB de {} MiB; precisa de {} MiB (pesos {} MiB + KV/estado + 1,5 GiB)",
         free >> 20, total >> 20, need >> 20, resident_bytes(&g) >> 20);

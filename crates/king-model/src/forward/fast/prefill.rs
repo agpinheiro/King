@@ -62,6 +62,8 @@ struct Ws {
     t: usize,
     r: DevBuf, xn: DevBuf, li: DevBuf, lo: DevBuf, inj: DevBuf, a: DevBuf, y: DevBuf, big: DevBuf, bb: DevBuf, ba: DevBuf, kn: DevBuf,
     logits_r: DevBuf, ids: DevBuf, wts: DevBuf, sgu: DevBuf, sh: DevBuf, moe: DevBuf, ffn: DevBuf, c: DevBuf, toks: DevBuf, pos: DevBuf,
+    /// Linhas do `token_embd` do bloco, quando a tabela inteira nao esta na GPU (`FastW::tbl`).
+    rows: DevBuf,
     lg: DevBuf, out: DevBuf,
     /// MMQ: ativacao quantizada (block_q8_1_mmq, K ate MMQ_KMAX) e parciais do split-K.
     mmq: Option<(DevBuf, DevBuf)>,
@@ -77,6 +79,8 @@ struct Ws {
 }
 impl Ws {
     fn new(t: usize, qsa_ctx: Option<usize>) -> Res<Self> {
+        // ~40 buffers que caem juntos: numa arena, a regiao inteira volta ao driver no drop
+        let _arena = king_cuda::Arena::open();
         let ix = match qsa_ctx {
             Some(ctx) => { let scs = ctx.div_ceil(4);
                 Some((f32buf(t * IXR)?, f32buf(t * 512)?, f32buf(t * 128)?, f32buf(TS * scs)?, f32buf(t * CLMAX)?, f32buf(t)?, scs)) }
@@ -95,13 +99,31 @@ impl Ws {
         Ok(Self { mmq, mgrp, grp, t, r: f32buf(t * R_LEN)?, xn: f32buf(t * R_LEN)?, li: f32buf(t * 260)?, lo: f32buf(t * 256)?, inj: f32buf(t * 4)?,
             a: f32buf(t * N_EMBD)?, y: f32buf(t * N_EMBD)?, big: f32buf(t * 20480)?, bb: f32buf(t * 8192)?, ba: f32buf(t * 64)?, kn: f32buf(t * 512)?,
             logits_r: f32buf(t * N_ROUTER)?, ids: f32buf(t * N_USED)?, wts: f32buf(t * N_USED)?, sgu: f32buf(t * 2 * N_FF)?, sh: f32buf(t * N_EMBD)?,
-            moe: f32buf(t * N_EMBD)?, ffn: f32buf(t * N_EMBD)?, c: f32buf(t * N_EMBD)?, toks: f32buf(t)?, pos: f32buf(t)?,
+            moe: f32buf(t * N_EMBD)?, ffn: f32buf(t * N_EMBD)?, c: f32buf(t * N_EMBD)?, toks: f32buf(t)?, pos: f32buf(t)?, rows: DevBuf::new(t * EROW).map_err(e)?,
             lg: f32buf(4 * 248320)?, out: f32buf(4)?, ix,
             prof: std::env::var("QR_PF_PROF").is_ok_and(|v| v == "1").then(|| RefCell::new(([0.0; NCAT], Instant::now()))) })
     }
+    /// Bytes que `new(t, qsa_ctx)` pede, sem alocar (o teste `ws_plan_matches` confere com `bytes`).
+    fn plan(t: usize, qsa_ctx: Option<usize>) -> usize {
+        let mut f = t * (2 * R_LEN + 260 + 256 + 4 + 2 * N_EMBD + 20480 + 8192 + 64 + 512 + N_ROUTER + 2 * N_USED + 2 * N_FF + 4 * N_EMBD + 2) + 4 * 248320 + 4;
+        if let Some(ctx) = qsa_ctx { f += t * (IXR + 512 + 128 + CLMAX + 1) + TS * ctx.div_ceil(4); }
+        let mut b = t * EROW;
+        let grp = std::env::var("QR_PF_GROUP").map_or(true, |v| v != "0");
+        let mmq = mmq_on();
+        if mmq { b += crate::mmq::y_bytes(MMQ_KMAX, t); f += MMQ_TMP; }
+        if mmq && grp && std::env::var("QR_MMQ_MOE").map_or(true, |v| v != "0") {
+            let np = t * N_USED;
+            f += 2 * crate::mmq::max_tiles(np, 16) + np + 1 + np * 2 * N_FF;
+            b += crate::mmq::y_bytes(N_EMBD, np) + crate::mmq::y_bytes(N_FF, np);
+        } else if grp {
+            let g = 2 * t + N_EXPERT;
+            f += g + 4 * g + 1 + 4 * g * N_EMBD + 4 * g * 2 * N_FF;
+        }
+        4 * f + b
+    }
     fn bytes(&self) -> usize {
         let mut n = [&self.r, &self.xn, &self.li, &self.lo, &self.inj, &self.a, &self.y, &self.big, &self.bb, &self.ba, &self.kn, &self.logits_r, &self.ids,
-            &self.wts, &self.sgu, &self.sh, &self.moe, &self.ffn, &self.c, &self.toks, &self.pos, &self.lg, &self.out].iter().map(|b| b.bytes).sum::<usize>();
+            &self.wts, &self.sgu, &self.sh, &self.moe, &self.ffn, &self.c, &self.toks, &self.pos, &self.rows, &self.lg, &self.out].iter().map(|b| b.bytes).sum::<usize>();
         if let Some((a, b, c, d, f, g, _)) = &self.ix { n += a.bytes + b.bytes + c.bytes + d.bytes + f.bytes + g.bytes; }
         if let Some((a, b, c, d, f)) = &self.grp { n += a.bytes + b.bytes + c.bytes + d.bytes + f.bytes; }
         if let Some((a, b)) = &self.mmq { n += a.bytes + b.bytes; }
@@ -116,6 +138,15 @@ impl Ws {
 pub struct PrefillStats { pub tokens: usize, pub chunk: usize, pub secs: f64, pub ws_bytes: usize, pub prof: Vec<(&'static str, f64)> }
 
 impl<'g> Model<'g> {
+    /// Bytes do workspace de um prefill de `t` colunas (sem a sobra da arena, < 32 MiB). Depois do primeiro prefill, que
+    /// monta o King Engine e define se o indexer QSA entra.
+    pub fn prefill_ws_bytes(&self, t: usize) -> Option<usize> {
+        let fw = self.fast.as_ref()?;
+        let qsa = fw.s6.get().is_some_and(|k| k.qsa);
+        let max_ctx = self.kv.iter().flatten().next()?.max_ctx;
+        Some(Ws::plan(t.clamp(1, 1024), qsa.then_some(max_ctx)))
+    }
+
     /// Liga o prefill em lote? (caminho rapido e `QR_PREFILL` != 0)
     pub fn prefill_on(&self) -> bool { self.fast.is_some() && std::env::var("QR_PREFILL").map_or(true, |v| v != "0") }
 
@@ -131,14 +162,14 @@ impl<'g> Model<'g> {
         let kv0 = self.kv.iter().flatten().next().ok_or("sem KV")?;
         let max_ctx = kv0.max_ctx;
         if self.tokens.len() + toks.len() > max_ctx { return Err(format!("prefill: {} + {} tokens passa do KV ({max_ctx})", self.tokens.len(), toks.len())); }
-        if fw.pf.get().is_none() { let k = PfK::new(self.dev.attr(king_cuda::ATTR_SM_COUNT).map_err(e)? as usize)?; let _ = fw.pf.set(k); }
+        if fw.pf.get().is_none() { let k = PfK::new(self.dev.attr(king_cuda::ATTR_SM_COUNT).map_err(e)? as usize)?; let _ = fw.pf.set(k); self.vram_mark("modulos do prefill"); }
         // QSA: o mesmo S6 que o decode vai usar (montado agora, se ainda nao foi), para o indexer ficar em dia
         let qsa = if fw.mk == 2 {
             if fw.s6.get().is_none() { let k = self.s6_build(fw)?; let _ = fw.s6.set(k); }
             fw.s6.get().unwrap().qsa
         } else { false };
-        let tmax = std::env::var("QR_PREFILL_T").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1024).clamp(1, 1024);
-        let w = Ws::new(tmax.min(toks.len()), qsa.then_some(max_ctx))?;
+        let w = Ws::new(self.pf_t.get().min(toks.len()), qsa.then_some(max_ctx))?;
+        self.vram_mark(&format!("workspace do prefill (T = {})", w.t));
         let mut last = 0u32;
         let mut p = 0;
         while p < toks.len() {
@@ -148,12 +179,22 @@ impl<'g> Model<'g> {
             for &tk in &toks[p..p + t] { emb.extend(self.ple_embd(tk)?); self.tokens.push(tk); }
             let fw = self.fast.as_ref().unwrap();
             let s = &self.s;
-            let ti: Vec<i32> = toks[p..p + t].iter().map(|&x| x as i32).collect();
             let tp: Vec<u32> = (0..t).map(|i| (pos0 + i) as u32).collect();
-            s.copy_htod(&w.toks, &ti).map_err(e)?;
             s.copy_htod(&w.pos, &tp).map_err(e)?;
             {
-                let (mut tb, mut tkp, mut v, mut r) = (fw.tbl.ptr, w.toks.ptr, fw.vocab as i32, w.r.ptr);
+                // sem a tabela na GPU: as t linhas do bloco vao para `w.rows`, e o indice i le a linha i
+                let raw = self.te.raw().map_or(&[][..], |r| r.0);
+                let (tb, ti, v): (u64, Vec<i32>, usize) = match &fw.tbl {
+                    Some(tb) => (tb.ptr, toks[p..p + t].iter().map(|&x| x as i32).collect(), fw.vocab),
+                    None => {
+                        let mut rows = Vec::with_capacity(t * EROW);
+                        for &x in &toks[p..p + t] { let x = if (x as usize) < fw.vocab { x as usize } else { 0 }; rows.extend_from_slice(&raw[x * EROW..(x + 1) * EROW]); }
+                        s.copy_htod(&w.rows, &rows).map_err(e)?;
+                        (w.rows.ptr, (0..t as i32).collect(), t)
+                    }
+                };
+                s.copy_htod(&w.toks, &ti).map_err(e)?;
+                let (mut tb, mut tkp, mut v, mut r) = (tb, w.toks.ptr, v as i32, w.r.ptr);
                 // SAFETY: embed_q5k_t(const uchar*, const int*, int, float*): coluna = gridDim.y, R_LEN por coluna.
                 unsafe { s.launch(self.embed_t, Launch { grid: (8, t as u32, 1), block: (256, 1, 1), smem: 0 }, &mut [arg!(tb), arg!(tkp), arg!(v), arg!(r)]).map_err(e)?; }
             }
@@ -443,6 +484,15 @@ mod tests {
     use super::*;
     use crate::{compare, download, upload};
     use king_cuda::Device;
+
+    /// `Ws::plan` (o pre-voo do servidor) bate com o que `Ws::new` aloca.
+    #[test]
+    fn ws_plan_matches() {
+        let _dev = Device::new().unwrap();
+        for (t, ctx) in [(1, None), (37, Some(4096)), (256, Some(262144)), (1024, None)] {
+            assert_eq!(Ws::plan(t, ctx), Ws::new(t, ctx).unwrap().bytes(), "t {t} ctx {ctx:?}");
+        }
+    }
 
     struct Rng(u32);
     impl Rng {

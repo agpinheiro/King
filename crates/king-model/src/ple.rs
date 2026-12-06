@@ -129,33 +129,39 @@ impl<'a> PleTable<'a> {
     /// As 16 linhas caem em paginas espalhadas pela tabela (~11 GB no disco): texto novo = paginas frias, e 16 faltas de
     /// pagina em serie custam ~3 ms por token num SSD SATA (o salto que parecia vir do contexto > 2048). Pedir as 16 de uma
     /// vez deixa o disco ler em paralelo: ~uma latencia de leitura. Pagina ja residente: a chamada e quase de graca.
-    #[cfg(windows)]
     fn prefetch(&self, rows: &[u64; N_HEADS]) {
-        #[repr(C)]
-        struct Range { va: *const u8, n: usize }
-        unsafe extern "system" {
-            fn GetCurrentProcess() -> isize;
-            fn PrefetchVirtualMemory(process: isize, n: usize, ranges: *const Range, flags: u32) -> i32;
-        }
-        let r: Vec<Range> = rows.iter().filter_map(|&r| self.row_bytes(r).ok()).map(|b| Range { va: b.as_ptr(), n: b.len() }).collect();
-        // SAFETY: as faixas apontam para dentro do mmap da tabela, vivo enquanto `self`; a chamada so le o mapeamento.
-        unsafe { PrefetchVirtualMemory(GetCurrentProcess(), r.len(), r.as_ptr(), 0); }
+        let r: Vec<&[u8]> = rows.iter().filter_map(|&r| self.row_bytes(r).ok()).collect();
+        prefetch(&r);
     }
-    /// O mesmo no Linux: `madvise(MADV_WILLNEED)` por linha, alinhado a pagina, dispara a leitura sem esperar por ela.
-    #[cfg(target_os = "linux")]
-    fn prefetch(&self, rows: &[u64; N_HEADS]) {
-        unsafe extern "C" { fn madvise(addr: *mut u8, len: usize, advice: i32) -> i32; }
-        const MADV_WILLNEED: i32 = 3;
-        for b in rows.iter().filter_map(|&r| self.row_bytes(r).ok()) {
-            let a = b.as_ptr() as usize & !4095;
-            // SAFETY: a faixa, arredondada para a pagina de 4 KiB, esta dentro do mmap da tabela, vivo enquanto `self`;
-            // WILLNEED so pede leitura antecipada, nao muda o mapeamento.
-            unsafe { madvise(a as *mut u8, b.as_ptr() as usize + b.len() - a, MADV_WILLNEED); }
-        }
-    }
-    #[cfg(not(any(windows, target_os = "linux")))]
-    fn prefetch(&self, _: &[u64; N_HEADS]) {}
 }
+
+/// Pede ao sistema as paginas destas faixas do mmap sem esperar por elas (leitura em paralelo, para o cache de paginas).
+#[cfg(windows)]
+pub(crate) fn prefetch(ranges: &[&[u8]]) {
+    #[repr(C)]
+    struct Range { va: *const u8, n: usize }
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn PrefetchVirtualMemory(process: isize, n: usize, ranges: *const Range, flags: u32) -> i32;
+    }
+    let r: Vec<Range> = ranges.iter().map(|b| Range { va: b.as_ptr(), n: b.len() }).collect();
+    // SAFETY: as faixas apontam para dentro do mmap do GGUF, vivo enquanto os slices; a chamada so le o mapeamento.
+    unsafe { PrefetchVirtualMemory(GetCurrentProcess(), r.len(), r.as_ptr(), 0); }
+}
+/// O mesmo no Linux: `madvise(MADV_WILLNEED)` por faixa, alinhado a pagina, dispara a leitura sem esperar por ela.
+#[cfg(target_os = "linux")]
+pub(crate) fn prefetch(ranges: &[&[u8]]) {
+    unsafe extern "C" { fn madvise(addr: *mut u8, len: usize, advice: i32) -> i32; }
+    const MADV_WILLNEED: i32 = 3;
+    for b in ranges {
+        let a = b.as_ptr() as usize & !4095;
+        // SAFETY: a faixa, arredondada para a pagina de 4 KiB, esta dentro do mmap do GGUF, vivo enquanto o slice;
+        // WILLNEED so pede leitura antecipada, nao muda o mapeamento.
+        unsafe { madvise(a as *mut u8, b.as_ptr() as usize + b.len() - a, MADV_WILLNEED); }
+    }
+}
+#[cfg(not(any(windows, target_os = "linux")))]
+pub(crate) fn prefetch(_: &[&[u8]]) {}
 
 // ---------------------------------------------------------------- injecao (GPU)
 

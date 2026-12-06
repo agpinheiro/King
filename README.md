@@ -51,7 +51,10 @@ Prefill em lote (MMQ int8 e flash-attention em tensor core, portados do llama.cp
 | 4096 | **3954** | 3927 |
 | 32k | **3589** | 3391 |
 
-Um prompt de 96k tokens entra em 70 s, e o recall da primeira página continua correto.
+Um prompt de 96k tokens entra em 70 s, e o recall da primeira página continua correto. Com o `king-server` em
+ctx 262144 (KV q4_0, tudo ligado), 249 334 tokens de *Guerra e Paz* entram em 166,6 s (1497 t/s), o decode a essa
+profundidade faz 121 t/s (8,2 ms/token) e a resposta acerta onde a narrativa começa (São Petersburgo, a soirée de
+Anna Pávlovna Schérer), ~249k tokens atrás.
 
 Qualidade: PPL (ctx 4096) de 4,4626 no King Engine int8 e 4,4818 no graph. Contra o llama.cpp, o
 KLD médio é 0,009, o mesmo piso que o llama.cpp tem entre o próprio batched e o batch 1.
@@ -115,6 +118,8 @@ $K --ppl texto.txt --ctx 4096
 | `QR_S6_X8R=0` | desliga o vetor de entrada em int8 nas linhas Q8_0 (`dp4a`), ligado por padrão |
 | `QR_KV=q4_0` | KV cache em q4_0 com rotação de Hadamard (o mesmo que `--kv q4_0`) |
 | `QR_PREFILL=0` / `QR_MMQ=0` | prefill token a token / prefill em lote sem MMQ |
+| `QR_PREFILL_T=n` | colunas por bloco do prefill (padrão e máximo 1024): menos VRAM, prefill mais lento |
+| `QR_VRAM=1` | imprime na carga a VRAM pedida e usada por parte (pesos, KV, King Engine, workspace) |
 | `QR_CUDA_ARCHS` | arquiteturas compiladas, padrão `86,120` (3090 e 5090); `86` compila na metade do tempo |
 | `KING_MODEL` | primeiro shard do GGUF; padrão do `--model` no `king`, no `king-server` e no `gemv_bench`, e o modelo dos testes |
 | `KING_GOLDEN` | diretório dos dumps do `tools/golden` (`ref64`, `dec160`, `dec8`, `ref600`) e do vocab do tokenizer (`tok/`), usado pelos testes |
@@ -124,7 +129,9 @@ Sem `KING_MODEL` (ou com o arquivo ausente) os testes que precisam do modelo imp
 vale para `KING_GOLDEN` nos que comparam com o llama.cpp. O `king` e o `king-server` exigem `--model` ou `KING_MODEL`.
 
 O modelo é o GGUF em dois shards: o segundo guarda a tabela PLE, lida do disco via mmap com prefetch.
-Antes de carregar, o `king` confere a VRAM livre e recusa subir sem 1,5 GiB de folga.
+Antes de carregar, o `king` confere a VRAM livre e recusa subir sem 1,5 GiB de folga. Ele não encolhe o bloco do prefill como o
+servidor: acima de ~300k de `--ctx`, um prompt que enche o contexto deixa menos de 1,5 GiB livres em blocos de 1024; use
+`QR_PREFILL_T=128` (o King Engine recusa subir a partir de ~370k).
 
 ## Servidor
 
@@ -142,7 +149,7 @@ raciocínio (`/v1/chat/completions/control`). Fora: anexos de imagem/áudio (o K
 o proxy CORS do MCP, streams retomáveis, `/slots` e o "continuar" de uma resposta. Para trocar a UI por um build novo:
 `tools/ui-refresh.sh` (veja THIRD_PARTY.md).
 Um modelo, batch 1, pedidos em fila; o decode vai pelo King Engine, como no `king` (`QR_MK=0` troca pelo graph).
-Flags: `--model`, `--ctx` (32768), `--kv q4_0|f16` (q4_0; f16 em ctx 32768 deixa só ~1,4 GiB de VRAM livre), `--host` (127.0.0.1), `--port` (8090), `--alias` (`king`, o nome
+Flags: `--model`, `--ctx` (32768; até ~345k, veja [Contexto longo](#contexto-longo)), `--kv q4_0|f16` (q4_0; f16 em ctx 32768 deixa só ~1,4 GiB de VRAM livre), `--host` (127.0.0.1), `--port` (8090), `--alias` (`king`, o nome
 em `/v1/models`), `--reasoning off|low|high|xhigh` (esforço de raciocínio quando o pedido não diz nenhum; padrão
 `high`).
 Tudo isso também pode vir de um `.env` na pasta de onde o servidor roda (ou `--env ARQ`): `KING_MODEL`, `KING_CTX`,
@@ -163,9 +170,44 @@ prioridade: flag > variável de ambiente > arquivo.
   `cached_tokens` (OpenAI) / `cache_read_input_tokens` (Anthropic) dizem quanto veio do cache. Um prefixo comum parcial
   não aproveita nada: o estado recorrente só existe nos pontos salvos.
 - Também aceitos, do formato do llama-server: `n_predict` (0 = só processa o prompt), `max_tokens: -1` (sem limite),
-  `thinking_budget_tokens`, `return_progress` (`prompt_progress` a cada bloco do prefill, de 1024 tokens) e
+  `thinking_budget_tokens`, `return_progress` (`prompt_progress` a cada bloco do prefill, de 1024 tokens ou menos, ver [Contexto longo](#contexto-longo)) e
   `timings_per_token`; os samplers que o King não tem (`dry_*`, `xtc_*`, `typ_p`, `samplers`, ...) são ignorados.
 - `"king_debug": true` devolve o prompt renderizado e os ids gerados. `python tools/server-check.py` confere tudo pela API.
+
+### Contexto longo
+
+```sh
+target/release/king-server --ctx 262144 --port 8090
+```
+
+Com KV q4_0 cada posição custa ~6,3 KiB (KV de 10 camadas, 5760 B, mais o indexer QSA, 640 B). Na 3090 com o desktop
+do Windows (~1,6 GiB ocupados), medido em 2026-12-06:
+
+| `--ctx` | o que fica ligado | VRAM livre depois da carga | durante o maior prefill |
+|---|---|---|---|
+| 32768 (padrão) | tudo | 3096 MiB | ~2,7 GiB |
+| 262144 | tudo | 2193 MiB | 1825 MiB |
+| 300000 | tudo | 1907 MiB | ~1,5 GiB |
+| 330000 | retrato na RAM, prefill em blocos de 512 | 1824 MiB | ~1,6 GiB |
+| 345000 | retrato na RAM, prefill em blocos de 256 | 1676 MiB | ~1,5 GiB |
+
+Depois da carga o servidor confere se o maior prefill ainda deixa 1,5 GiB livres. Se não deixa, solta o que custa menos
+velocidade, nesta ordem, e diz no log o que soltou e quanto liberou:
+
+1. **retrato do estado na RAM pinned** (63 MiB; `QR_SNAP_HOST=1` força): o pedido que reaproveita o cache paga
+   ~3 ms a mais para trazer o estado de volta (7k tokens em cache: 66 ms contra 63 ms), e o decode não muda;
+2. **bloco do prefill menor** (`QR_PREFILL_T`, 1024 → 512 → 256 → 128): o workspace cai de ~370 para ~90 MiB, mas o
+   prefill fica mais lento. Em 32k tokens: 3432 t/s em 1024, 3046 em 512 (−11 %), 2370 em 256 (−31 %), 1719 em 128 (−50 %).
+
+Se nem com os dois couber, ele não sobe e diz qual `--ctx` cabe (356000 já não cabe); acima de ~356k o pré-voo recusa
+antes de carregar.
+O decode é o mesmo em qualquer `--ctx`: 121 t/s a 249k tokens de profundidade (contra ~190 com o contexto vazio).
+
+O que liberou o espaço (contra a versão anterior, que parava em ~216k): os pesos vão para arenas de 32 MiB em vez de um
+`cuMemAlloc` por tensor (o driver arredonda cada um a 2 MiB: ~1 GiB de sobra em ~700 tensores); a tabela `token_embd`
+(350 MiB) fica no host, e o King Engine e o prefill copiam só as linhas dos tokens que chegam (a tabela só sobe para a GPU
+com `QR_MK=0`, ou com `QR_TBL=1`); e o HC da cabeça lenta, que o King Engine não usa, é solto depois da carga.
+`QR_VRAM=1` imprime na carga quanto cada parte pediu e usou.
 
 ## Estrutura
 
@@ -217,8 +259,9 @@ t/s. Só os passos 1 e 2 dizem o número de verdade.
 - [x] Paridade com o llama.cpp (PPL e KLD)
 - [x] CUDA graph, um por token
 - [x] King Engine, contexto > 2048
-- [x] KV cache q4_0 com rotação de Hadamard (`--kv q4_0`): contexto de ~63k (f16) para ~216k no
-  King Engine, PPL +0,16 % (ctx 1k) / +0,59 % (ctx 4k), 1–2 % mais lento
+- [x] KV cache q4_0 com rotação de Hadamard (`--kv q4_0`): contexto de ~63k (f16) para ~300k com tudo ligado (~345k
+  soltando o retrato e encolhendo o bloco do prefill, veja [Contexto longo](#contexto-longo)), PPL +0,16 % (ctx 1k) /
+  +0,59 % (ctx 4k), 1–2 % mais lento
 - [x] Kernels também para RTX 5090 (sm_120); o King Engine usa todos os SMs da placa, não medido lá (veja [RTX 5090](#rtx-5090))
 - [x] Indexer QSA no King Engine (atenção esparsa acima de 2048 tokens; `QR_QSA=0` desliga)
 - [x] Prefill em lote com MMQ e flash-attention em tensor core: empata com o llama.cpp em 4k e passa em 32k

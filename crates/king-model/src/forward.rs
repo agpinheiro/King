@@ -92,7 +92,8 @@ pub struct Model<'g> {
     gemv: Gemv, hcm: HcMoe, gdn_k: GdnKernels, attn: Attn, _fm: Module, argmax: Function, argmax_mb: Function, embed: Function, embed_t: Function, argmax_mb_t: Function, wait_flag: Function,
     te: TokenEmbd<'g>, hash: PleHash, table: PleTable<'g>, ple: PleGpu, ple_il: usize,
     resident: Option<Vec<LayerW>>,
-    head_hc: Hc, head_out: Option<Mat>,
+    /// HC da cabeca do caminho lento (o rapido tem a sua em `FastW`, e esta e solta).
+    head_hc: Option<Hc>, head_out: Option<Mat>,
     /// Estado por camada (indexado por camada; `None` onde nao se aplica).
     gdn: Vec<Option<GdnState>>, kv: Vec<Option<KvCache>>,
     /// Tokens ja vistos; a posicao do proximo token e `tokens.len()`.
@@ -107,10 +108,20 @@ pub struct Model<'g> {
     /// Diagnostico (so Streaming): experts escolhidos na ultima camada.
     pub topk: std::rc::Rc<Cell<[i32; N_USED]>>,
     pub router: std::rc::Rc<Cell<[f32; N_EXPERT]>>,
+    /// `QR_VRAM=1`: (livre, pedido) da ultima marca de `vram_mark`.
+    vmark: Cell<Option<(usize, usize)>>,
+    /// Colunas por bloco do prefill (`QR_PREFILL_T`, padrao e maximo 1024): o workspace e ~330 KiB por coluna.
+    pf_t: Cell<usize>,
+    /// O retrato do estado (`save_state`, ~63 MiB) fica na RAM pinned em vez da VRAM (`QR_SNAP_HOST=1`).
+    snap_host: Cell<bool>,
 }
 
 /// Estado recorrente salvo por `Model::save_state` (GDN, historico da PLE, anel do QSA) e os tokens daquele ponto.
-pub struct Snapshot { buf: DevBuf, pub tokens: Vec<u32> }
+pub struct Snapshot { buf: SnapBuf, pub tokens: Vec<u32> }
+enum SnapBuf { Dev(DevBuf), Host(king_cuda::PinnedBuf) }
+impl SnapBuf {
+    fn bytes(&self) -> usize { match self { Self::Dev(b) => b.bytes, Self::Host(b) => b.bytes } }
+}
 
 /// Bytes de VRAM dos pesos do tronco no modo Resident (aproximado: inclui o indexer, que nao sobe).
 pub fn resident_bytes(g: &Gguf) -> u64 {
@@ -132,6 +143,8 @@ impl<'g> Model<'g> {
         let dev = Device::new().map_err(e)?;
         let s = Stream::new().map_err(e)?;
         let fm = Module::load(cubin::FORWARD).map_err(e)?;
+        // pesos, caches e buffers vivem tanto quanto o modelo: numa arena, sem o arredondamento a 2 MiB de cada tensor
+        let _arena = king_cuda::Arena::open();
         let mut m = Self {
             g, mode, argmax: fm.function("argmax_f32").map_err(e)?, argmax_mb: fm.function("argmax_mb").map_err(e)?, embed: fm.function("embed_q5k").map_err(e)?, embed_t: fm.function("embed_q5k_t").map_err(e)?, argmax_mb_t: fm.function("argmax_mb_t").map_err(e)?, wait_flag: fm.function("wait_flag").map_err(e)?, _fm: fm,
             gemv: Gemv::new().map_err(e)?, hcm: HcMoe::new().map_err(e)?, gdn_k: GdnKernels::new().map_err(e)?,
@@ -139,23 +152,46 @@ impl<'g> Model<'g> {
             te: TokenEmbd::new(g)?, hash: PleHash::new(&hp)?, table: PleTable::new(g)?,
             ple: PleGpu::new(g, &hp, 1, &s)?, ple_il: 1,
             resident: None,
-            head_hc: Self::load_hc_head(g, &s)?, head_out: None,
+            head_hc: Some(Self::load_hc_head(g, &s)?), head_out: None,
             gdn: (0..N_LAYER).map(|_| None).collect(), kv: (0..N_LAYER).map(|_| None).collect(),
             tokens: vec![], b: Bufs::new()?, max_ctx, hp, dev, s, min_free: Cell::new(usize::MAX), fast: None, timing: Default::default(), topk: Default::default(), router: std::rc::Rc::new(Cell::new([0.0; N_EXPERT])),
+            vmark: Cell::new(None),
+            pf_t: Cell::new(std::env::var("QR_PREFILL_T").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1024).clamp(1, 1024)),
+            snap_host: Cell::new(std::env::var("QR_SNAP_HOST").is_ok_and(|v| v == "1")),
         };
+        m.vram_mark("contexto, modulos, PLE, buffers");
         let kt = KvType::from_env()?;
         for il in 0..N_LAYER {
             if m.hp.recurrent_layers[il] { m.gdn[il] = Some(GdnState::new(&m.s).map_err(e)?); }
             else { m.kv[il] = Some(KvCache::new(max_ctx, kt).map_err(e)?); }
         }
+        m.vram_mark("KV e estados GDN");
         if mode == Mode::Resident && fast {
             m.fast = Some(m.load_fast()?);
+            m.head_hc = None;
         } else if mode == Mode::Resident {
             m.head_out = Some(m.mat("output.weight", true)?);
             m.resident = Some((0..N_LAYER).map(|il| m.load_layer(il, true)).collect::<Res<_>>()?);
         }
         m.s.sync().map_err(e)?;
+        m.vram_mark("pesos");
         Ok(m)
+    }
+
+    /// `QR_VRAM=1`: imprime a VRAM livre e os bytes pedidos em `DevBuf` desde a marca anterior (a diferenca entre os dois
+    /// e o que o driver gasta por fora: contexto, codigo dos modulos, memoria local dos kernels, arredondamento).
+    pub fn vram_mark(&self, what: &str) {
+        if !std::env::var("QR_VRAM").is_ok_and(|v| v == "1") { return; }
+        let _ = self.s.sync();
+        let Ok((free, _)) = self.dev.mem_info() else { return };
+        let live = king_cuda::live_bytes();
+        let mib = |x: isize| x as f64 / (1 << 20) as f64;
+        match self.vmark.replace(Some((free, live))) {
+            Some((f0, l0)) => eprintln!("vram: {what:<40} usado {:8.1} MiB (pedido {:8.1}); livre {} MiB", mib(f0 as isize - free as isize), mib(live as isize - l0 as isize), free >> 20),
+            None => eprintln!("vram: {what:<40} pedido {:8.1} MiB; livre {} MiB", mib(live as isize), free >> 20),
+        }
+        let (cap, used) = king_cuda::arena_bytes();
+        if cap > 0 { eprintln!("      arenas {:.1} MiB, {:.1} MiB sem uso", mib(cap as isize), mib((cap - used) as isize)); }
     }
 
     // ------------------------------------------------------------ carga de pesos
@@ -371,7 +407,7 @@ impl<'g> Model<'g> {
     /// Cabeca: HC_MIX final -> `output.weight` (em chunks no Streaming) -> logits em `b.logits` -> argmax.
     fn head(&self) -> Res<u32> {
         let (s, b) = (&self.s, &self.b);
-        self.hc_mix(&self.head_hc, true)?;
+        self.hc_mix(self.head_hc.as_ref().ok_or("cabeca lenta sem HC")?, true)?;
         let t = self.g.tensor("output.weight").ok_or("output.weight ausente")?;
         let ty = ty_from_gguf(t.info.ty).ok_or("output.weight: tipo")?;
         let (cols, rows) = (t.info.shape[0] as usize, t.info.shape[1] as usize);
@@ -415,7 +451,12 @@ impl<'g> Model<'g> {
     /// 0 = graph (`QR_MK=0`, ou GPU com menos de 82 SMs), 2 = King Engine (S6, o padrao).
     pub fn mk_level(&self) -> u8 { self.fast.as_ref().map_or(0, |f| f.mk_level()) }
     /// Liga o King Engine ou volta ao graph (os dois caminhos dividem pesos e estado); so entre tokens, sem graph pendente.
-    pub fn set_mk(&mut self, on: bool) { if let Some(f) = self.fast.as_mut() { f.set_mk(on); } }
+    /// Voltar ao graph sobe o `token_embd` inteiro (350 MiB), que o King Engine dispensa.
+    pub fn set_mk(&mut self, on: bool) -> Res<()> {
+        let raw = self.te.raw().map_or(&[][..], |r| r.0);
+        if let Some(f) = self.fast.as_mut() { f.set_mk(on, &self.s, raw)?; }
+        Ok(())
+    }
 
     /// Como `decode`, chamando `hook(il, stream, R)` depois de cada camada (R = `[4][2048]` f32 ja escrito).
     pub fn decode_hook(&mut self, tok: u32, hook: &mut dyn FnMut(usize, &Stream, &DevBuf) -> Res<()>) -> Res<u32> {
@@ -471,15 +512,29 @@ impl<'g> Model<'g> {
         v
     }
 
+    /// Bytes do retrato do estado (`save_state`).
+    pub fn state_bytes(&self) -> usize { self.state_regions().iter().map(|r| r.1).sum() }
+
     /// Guarda o estado recorrente e `tokens` em `snap` (aloca na primeira vez, ~63 MiB). O KV nao e copiado: e indexado por
     /// posicao, e voltar a um prefixo so precisa truncar `tokens` (`restore_state`).
     pub fn save_state(&self, snap: &mut Option<Snapshot>) -> Res<()> {
         let rg = self.state_regions();
         let total: usize = rg.iter().map(|r| r.1).sum();
-        if snap.as_ref().is_none_or(|s| s.buf.bytes != total) { *snap = Some(Snapshot { buf: DevBuf::new(total).map_err(e)?, tokens: vec![] }); }
+        let host = self.snap_host.get();
+        if snap.as_ref().is_none_or(|s| s.buf.bytes() != total || matches!(s.buf, SnapBuf::Host(_)) != host) {
+            *snap = None; // solta o antigo antes de alocar o novo
+            let buf = if host { SnapBuf::Host(king_cuda::PinnedBuf::new(total).map_err(e)?) } else { SnapBuf::Dev(DevBuf::new(total).map_err(e)?) };
+            *snap = Some(Snapshot { buf, tokens: vec![] });
+        }
         let sn = snap.as_mut().unwrap();
-        let mut off = 0u64;
-        for (p, n) in rg { self.s.copy_dtod_raw(sn.buf.ptr + off, p, n).map_err(e)?; off += n as u64; }
+        let mut off = 0;
+        for (p, n) in rg {
+            match &mut sn.buf {
+                SnapBuf::Dev(b) => self.s.copy_dtod_raw(b.ptr + off as u64, p, n).map_err(e)?,
+                SnapBuf::Host(b) => self.s.copy_dtoh_raw(&mut b.as_mut_slice()[off..off + n], p).map_err(e)?,
+            }
+            off += n;
+        }
         self.s.sync().map_err(e)?;
         sn.tokens.clone_from(&self.tokens);
         Ok(())
@@ -490,9 +545,15 @@ impl<'g> Model<'g> {
     pub fn restore_state(&mut self, snap: &Snapshot) -> Res<()> {
         if self.fast.as_ref().is_some_and(|f| f.pending()) { return Err("restore_state com decode_chain pendente".into()); }
         let rg = self.state_regions();
-        if rg.iter().map(|r| r.1).sum::<usize>() != snap.buf.bytes { return Err("restore_state: snapshot de outro layout".into()); }
-        let mut off = 0u64;
-        for (p, n) in rg { self.s.copy_dtod_raw(p, snap.buf.ptr + off, n).map_err(e)?; off += n as u64; }
+        if rg.iter().map(|r| r.1).sum::<usize>() != snap.buf.bytes() { return Err("restore_state: snapshot de outro layout".into()); }
+        let mut off = 0;
+        for (p, n) in rg {
+            match &snap.buf {
+                SnapBuf::Dev(b) => self.s.copy_dtod_raw(p, b.ptr + off as u64, n).map_err(e)?,
+                SnapBuf::Host(b) => self.s.copy_htod_raw(p, &b.as_slice()[off..off + n]).map_err(e)?,
+            }
+            off += n;
+        }
         self.s.sync().map_err(e)?;
         self.tokens.clone_from(&snap.tokens);
         Ok(())
@@ -500,6 +561,11 @@ impl<'g> Model<'g> {
 
     /// Memoria livre da GPU em bytes.
     pub fn free_vram(&self) -> Res<usize> { Ok(self.dev.mem_info().map_err(e)?.0) }
+    /// Colunas por bloco do prefill (1..=1024); menos = workspace menor e prefill mais lento.
+    pub fn set_prefill_t(&self, t: usize) { self.pf_t.set(t.clamp(1, 1024)); }
+    pub fn prefill_t(&self) -> usize { self.pf_t.get() }
+    /// Retrato do estado na RAM pinned (vale no proximo `save_state`): ~63 MiB de VRAM a menos, alguns ms por restauracao.
+    pub fn set_snap_host(&self, on: bool) { self.snap_host.set(on); }
 }
 
 /// f32 -> f16, arredondando para o par mais proximo.

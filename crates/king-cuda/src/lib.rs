@@ -197,6 +197,10 @@ impl Stream {
         assert!(n <= src.bytes, "copy_dtoh overflows buffer");
         unsafe { ck(cuMemcpyDtoHAsync_v2(dst.as_mut_ptr().cast(), src.ptr, n, self.0)) }
     }
+    /// Dispositivo (ponteiro cru) -> host em `dst` (sem checagem de tamanho: o chamador garante).
+    pub fn copy_dtoh_raw<T: Copy>(&self, dst: &mut [T], src: u64) -> Result<()> {
+        unsafe { ck(cuMemcpyDtoHAsync_v2(dst.as_mut_ptr().cast(), src, std::mem::size_of_val(dst), self.0)) }
+    }
     /// Copia `bytes` entre ponteiros de dispositivo (dentro do stream; vira um no em captura).
     pub fn copy_dtod_raw(&self, dst: u64, src: u64, bytes: usize) -> Result<()> { unsafe { ck(cuMemcpyDtoDAsync_v2(dst, src, bytes, self.0)) } }
     /// Host -> dispositivo em `dst` (ponteiro cru, sem checagem de tamanho: o chamador garante).
@@ -248,14 +252,85 @@ impl Drop for Event { fn drop(&mut self) { unsafe { cuEventDestroy_v2(self.0); }
 
 /// Device allocation. `ptr` (CUdeviceptr) is what kernels take; pass `&mut buf.ptr` as an arg.
 pub struct DevBuf { pub ptr: u64, pub bytes: usize }
+/// Bytes pedidos em `DevBuf`s vivos (o que o processo alocou, sem o arredondamento do driver): a conta da VRAM na carga.
+static LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Bytes pedidos em `DevBuf`s vivos.
+pub fn live_bytes() -> usize { LIVE.load(std::sync::atomic::Ordering::Relaxed) }
+
+/// Regiao de uma arena: um `cuMemAlloc` dividido entre varios `DevBuf` (`live` deles vivos), do escopo `scope`.
+struct Region { base: u64, cap: usize, used: usize, live: usize, scope: usize }
+/// Regioes vivas e o escopo aberto (0 = nenhum: `DevBuf::new` vai direto ao driver).
+static ARENA: std::sync::Mutex<(Vec<Region>, usize, usize)> = std::sync::Mutex::new((Vec::new(), 0, 0));
+/// Regiao minima de uma arena.
+const REGION: usize = 32 << 20;
+
+/// Arena aberta ate o drop: os `DevBuf::new` desse meio tempo sub-alocam regioes de >= 32 MiB em vez de um `cuMemAlloc`
+/// cada. O driver arredonda toda alocacao grande a 2 MiB: nos ~700 tensores do modelo isso eram ~1 GiB de VRAM. Cada
+/// regiao e liberada quando o ultimo `DevBuf` dela cai; so as do escopo atual recebem alocacoes novas (as de um escopo
+/// anterior nao reaproveitam buracos). Para o que vive junto (pesos, caches, um workspace), nao para temporarios soltos.
+pub struct Arena { prev: usize }
+impl Arena {
+    pub fn open() -> Self {
+        let mut a = ARENA.lock().unwrap();
+        let id = a.2 + 1;
+        a.2 = id;
+        let prev = std::mem::replace(&mut a.1, id);
+        Self { prev }
+    }
+}
+impl Drop for Arena { fn drop(&mut self) { ARENA.lock().unwrap().1 = self.prev; } }
+
+/// Bytes das regioes de arena vivas e quanto delas ja foi dado a `DevBuf`s (a diferenca e a sobra das regioes).
+pub fn arena_bytes() -> (usize, usize) {
+    let a = ARENA.lock().unwrap();
+    (a.0.iter().map(|r| r.cap).sum(), a.0.iter().map(|r| r.used).sum())
+}
+
 impl DevBuf {
     pub fn new(bytes: usize) -> Result<Self> {
         let mut p = 0;
-        unsafe { ck(cuMemAlloc_v2(&mut p, bytes))?; }
+        {
+            let mut a = ARENA.lock().unwrap();
+            let scope = a.1;
+            if scope != 0 {
+                let b = bytes.max(1).next_multiple_of(256);
+                // a regiao do escopo em que o pedido sobra menos espaco
+                let best = (0..a.0.len()).filter(|&i| a.0[i].scope == scope && a.0[i].cap - a.0[i].used >= b).min_by_key(|&i| a.0[i].cap - a.0[i].used);
+                let i = match best {
+                    Some(i) => i,
+                    None => {
+                        let cap = b.max(REGION).next_multiple_of(2 << 20);
+                        let mut base = 0;
+                        unsafe { ck(cuMemAlloc_v2(&mut base, cap))?; }
+                        a.0.push(Region { base, cap, used: 0, live: 0, scope });
+                        a.0.len() - 1
+                    }
+                };
+                let r = &mut a.0[i];
+                p = r.base + r.used as u64;
+                r.used += b;
+                r.live += 1;
+            }
+        }
+        if p == 0 { unsafe { ck(cuMemAlloc_v2(&mut p, bytes))?; } }
+        LIVE.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
         Ok(Self { ptr: p, bytes })
     }
 }
-impl Drop for DevBuf { fn drop(&mut self) { unsafe { cuMemFree_v2(self.ptr); } } }
+impl Drop for DevBuf {
+    fn drop(&mut self) {
+        // `ManuallyDrop` de vistas (`DevBuf { ptr, bytes }` montado a mao) nunca chega aqui; so o que `new` contou
+        LIVE.fetch_sub(self.bytes, std::sync::atomic::Ordering::Relaxed);
+        let mut a = ARENA.lock().unwrap();
+        match a.0.iter().position(|r| self.ptr >= r.base && self.ptr < r.base + r.cap as u64) {
+            Some(i) => {
+                a.0[i].live -= 1;
+                if a.0[i].live == 0 { let r = a.0.swap_remove(i); unsafe { cuMemFree_v2(r.base); } }
+            }
+            None => unsafe { cuMemFree_v2(self.ptr); },
+        }
+    }
+}
 
 /// Pinned host memory mapped into the device address space (zero-copy for kernels).
 pub struct PinnedBuf { host: Ptr, pub dev_ptr: u64, pub bytes: usize }
@@ -308,6 +383,28 @@ mod tests {
         s.sync().unwrap();
         assert!(c.iter().enumerate().all(|(i, &v)| v == 3.0 * i as f32));
         let _ = (&mut pa, &mut pb, &mut n_, &mut dc);
+    }
+
+    /// Dois `DevBuf` numa arena dividem a mesma regiao sem se sobrepor; fora dela, `DevBuf::new` volta ao driver.
+    #[test]
+    fn arena_packs_without_overlap() {
+        let _dev = Device::new().unwrap();
+        let s = Stream::new().unwrap();
+        let (a, b) = {
+            let _ar = Arena::open();
+            (DevBuf::new(1000).unwrap(), DevBuf::new(3 << 20).unwrap())
+        };
+        assert!(b.ptr >= a.ptr + 1024 && b.ptr - a.ptr < (REGION as u64), "a {:x} b {:x}", a.ptr, b.ptr);
+        let c = DevBuf::new(4).unwrap();
+        assert!(c.ptr < a.ptr || c.ptr >= a.ptr + REGION as u64, "fora da arena caiu dentro da regiao");
+        let (va, vb) = (vec![7u8; 1000], vec![9u8; 3 << 20]);
+        s.copy_htod(&a, &va).unwrap();
+        s.copy_htod(&b, &vb).unwrap();
+        let (mut ra, mut rb) = (vec![0u8; 1000], vec![0u8; 3 << 20]);
+        s.copy_dtoh(&mut ra, &a).unwrap();
+        s.copy_dtoh(&mut rb, &b).unwrap();
+        s.sync().unwrap();
+        assert!(ra == va && rb == vb);
     }
 
     /// Captura `c = a + b` com copia DtoH para memoria pinned; muda a entrada e relanca: o graph le o dado novo.

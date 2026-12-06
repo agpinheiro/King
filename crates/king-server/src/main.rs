@@ -305,8 +305,8 @@ fn handle(rq: Request, jobs: &Sender<Job>, info: &Info) {
     if let Err(e) = r { eprintln!("http {url}: {e}"); }
 }
 
-/// Le `KEY=VALUE` de um `.env` para o ambiente do processo (linhas vazias e `#` ignoradas, aspas em volta do valor
-/// tiradas). O que ja esta no ambiente vence o arquivo; as flags vencem os dois. `--env ARQ` escolhe o arquivo; sem
+/// Le `KEY=VALUE` de um `.env` para o ambiente do processo (linhas vazias e `#` ignoradas, ` # ...` no fim da linha e
+/// aspas em volta do valor tirados). O que ja esta no ambiente vence o arquivo; as flags vencem os dois. `--env ARQ` escolhe o arquivo; sem
 /// ele, `.env` na pasta atual, se existir.
 fn load_env() -> Res<()> {
     let args: Vec<String> = std::env::args().collect();
@@ -321,6 +321,8 @@ fn load_env() -> Res<()> {
         let l = l.trim();
         if l.is_empty() || l.starts_with('#') { continue; }
         let (k, v) = l.split_once('=').ok_or(format!("{path}:{}: esperava CHAVE=valor", n + 1))?;
+        // comentario no fim da linha: ` #` fora de aspas
+        let v = if v.trim_start().starts_with(['"', '\'']) { v } else { v.split(" #").next().unwrap_or(v) };
         let (k, v) = (k.trim().trim_start_matches("export ").trim(), v.trim());
         let v = v.strip_prefix('"').and_then(|x| x.strip_suffix('"')).or_else(|| v.strip_prefix('\'').and_then(|x| x.strip_suffix('\''))).unwrap_or(v);
         // SAFETY: chamada no comeco do main, single-thread.

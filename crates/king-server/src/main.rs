@@ -241,11 +241,6 @@ fn main() -> Res<()> {
             _ => return Err(format!("argumento desconhecido {k}")),
         }
     }
-    // King Engine por padrao (QR_MK=2, x int8 nas linhas Q8_0); o ambiente manda se ja estiver definido.
-    for (k, v) in [("QR_MK", "2"), ("QR_S6_X8R", "1")] {
-        // SAFETY: single-thread ate aqui.
-        if std::env::var(k).is_err() { unsafe { std::env::set_var(k, v) } }
-    }
     let g = Gguf::open(&model).map_err(|e| e.to_string())?;
     let tok = tokenizer(&g)?;
     let id = |s: &str| tok.token_id(s).ok_or(format!("token {s} ausente"));
@@ -256,7 +251,7 @@ fn main() -> Res<()> {
     // pre-voo, como o `king`: pesos + KV (10 camadas) + indexer QSA + 1,5 GiB de folga; mais as copias por colunas do King
     // Engine (~560 MiB), o retrato do estado (~64 MiB) e o workspace do prefill (~210 MiB a T = 512)
     let kvt = king_model::attn::KvType::from_env()?;
-    let qsa = std::env::var("QR_QSA").map_or(true, |v| v != "0") && ctx > 2048 && std::env::var("QR_MK").is_ok_and(|v| v == "2");
+    let qsa = std::env::var("QR_QSA").map_or(true, |v| v != "0") && ctx > 2048 && std::env::var("QR_MK").map_or(true, |v| v != "0");
     let need = resident_bytes(&g) + (ctx as u64) * (10 * kvt.token_bytes() as u64 + if qsa { 640 } else { 0 }) + (64 << 20) + (3 << 29) + ((560 + 64 + 210) << 20);
     let dev = king_cuda::Device::new().map_err(|e| e.to_string())?;
     let (free, total) = dev.mem_info().map_err(|e| e.to_string())?;
@@ -274,7 +269,7 @@ fn main() -> Res<()> {
     if let Some(s) = snap.as_mut() { s.tokens.clear(); }
     let free = m.free_vram()?;
     eprintln!("carga {:.1} s; caminho {}; VRAM livre {} MiB", t0.elapsed().as_secs_f64(),
-        match m.mk_level() { 2 => "King Engine", 1 => "S4", _ => "graph" }, free >> 20);
+        if m.mk_level() == 2 { "King Engine" } else { "graph" }, free >> 20);
     if free < (1536 + 210) << 20 { return Err(format!("sobram {} MiB de VRAM; o minimo e 1536 + o workspace do prefill (210)", free >> 20)); }
     let lg = PinnedBuf::new(VOCAB * 4).map_err(|e| e.to_string())?;
     let mut eng = Engine { m, tok, snap, lg, cand: Vec::new(), ctx, stops, sp };

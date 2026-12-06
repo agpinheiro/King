@@ -5,7 +5,7 @@
 //!   pares por expert); `QR_MMQ=0` volta ao `Fast::gemv_t` / `group4`. Roteador F32 em `pf_sgemm_nt`;
 //! - GDN: `gdn_decode_t` (a recorrencia de T tokens dentro do kernel, sem retratos);
 //! - atencao: `prep_t` grava K/V das T posicoes, depois `pf_attn` (prefill.cu): causal, um bloco por (cabeca kv, token);
-//! - QSA (`QR_MK=2` com o indexer ligado): k_raw, pools que fecham, anel e, acima de 2048, top-512 pools + cauda por token,
+//! - QSA (King Engine com o indexer ligado): k_raw, pools que fecham, anel e, acima de 2048, top-512 pools + cauda por token,
 //!   com a mesma conta do s6.cu. O estado do indexer fica como o decode token a token deixaria.
 //! Depois do prefill o decode continua por qualquer caminho: estados GDN, KV, historico da PLE e indexer sao os mesmos.
 use super::*;

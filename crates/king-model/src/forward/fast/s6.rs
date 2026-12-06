@@ -1,4 +1,4 @@
-//! Caminho `QR_MK=2`: o token do modelo real pelo motor S6 (`kernels/s6.cu`: intermediario local, um lancamento
+//! King Engine (padrao; `QR_MK=0` volta ao graph): o token do modelo real pelo motor S6 (`kernels/s6.cu`: intermediario local, um lancamento
 //! cooperativo de 82 blocos por token; linhas -> conta pequena -> colunas no mesmo SM, reducoes por `red` em ponto fixo).
 //! Pesos por LINHAS: os mesmos buffers repacked do caminho com graph (`FastW`), lidos por ponteiro, inclusive o down dos
 //! experts (Q4_K), que o kernel le por colunas NO LUGAR. Pesos por COLUNAS: so os tensores Q8_0 (hc_down, ssm_out,
@@ -7,13 +7,13 @@
 //! A atencao vai ate o `--ctx` do modelo; acima de `S6_MAX_POS` vai por flash-decoding por cabeca kv (s6.cu: `attn_gqa_part`)
 //! sobre as celulas que o indexer QSA escolhe (top 512 pools de 4 + cauda; abaixo de 2048 isso e a atencao densa). O
 //! indexer so existe aqui (o graph segue denso); `QR_QSA=0` desliga (densa em qualquer contexto). MTP/spec continuam no graph.
-//! Env: QR_S6_X8R=1 / QR_S6_X8C=1 (x em int8 nas linhas / colunas Q8_0), QR_S6_PERT=1 (atrasos aleatorios antes de cada
+//! Env: QR_S6_X8R=0 desliga o x em int8 nas linhas Q8_0 (ligado por padrao), QR_S6_X8C=1 (x em int8 nas colunas Q8_0), QR_S6_PERT=1 (atrasos aleatorios antes de cada
 //! arrive: teste de determinismo), QR_S6_PROF=1 (tempo por fase, impresso no fim;
 //! QR_S6_PROF_FROM=N: so as posicoes >= N).
 use super::*;
 use king_cuda::Module;
 
-const NSM: usize = 82;
+pub(super) const NSM: usize = 82;
 const NWK: usize = 64;
 const NLAY: usize = N_LAYER;
 const TC8: usize = 1088;
@@ -180,8 +180,9 @@ impl<'g> Model<'g> {
         let (fi, fpool) = (m.function("s6_idx").map_err(e)?, m.function("s6_idx_pool").map_err(e)?);
         s.sync().map_err(e)?;
         let free = self.free_vram()?;
-        let flags = ev("QR_S6_X8R") as i32 | (ev("QR_S6_X8C") as i32) << 1 | (ev("QR_S6_PERT") as i32) << 2 | ((q4 && kv0.rot) as i32) << 3 | (qsa as i32) << 4;
-        eprintln!("S6 (QR_MK=2): copias por colunas {} MiB; VRAM livre {} MiB; KV {:?}; flags {flags} (1 = linhas Q8_0 em int8, 2 = colunas, 4 = atrasos, 8 = rotacao, 16 = QSA)",
+        let x8r = std::env::var("QR_S6_X8R").map_or(true, |v| v != "0");
+        let flags = x8r as i32 | (ev("QR_S6_X8C") as i32) << 1 | (ev("QR_S6_PERT") as i32) << 2 | ((q4 && kv0.rot) as i32) << 3 | (qsa as i32) << 4;
+        eprintln!("King Engine (S6): copias por colunas {} MiB; VRAM livre {} MiB; KV {:?}; flags {flags} (1 = linhas Q8_0 em int8, 2 = colunas, 4 = atrasos, 8 = rotacao, 16 = QSA)",
                   cols.iter().map(|b| b.bytes).sum::<usize>() >> 20, free >> 20, kv0.ty);
         if free < MIN_FREE { return Err(format!("S6: sobram {} MiB de VRAM (tinha {} antes das copias por colunas); o minimo e 1536", free >> 20, free0 >> 20)); }
         Ok(S6 { _m: m, f, fl, fi, fpool, qsa, ix, lp: d_lp, acc, ctr0, err, scr, dbg, tl, _cols: cols, epoch: Cell::new(0), flags, eps,
@@ -197,7 +198,7 @@ impl<'g> Model<'g> {
         let cap = self.kv.iter().flatten().next().map_or(usize::MAX, |k| k.max_ctx);
         if pos >= cap { return Err(format!("posicao {pos}: o KV tem {cap} celulas (--ctx)")); }
         let fw = self.fast.as_ref().unwrap();
-        if fw.pending() { return Err("QR_MK=2 com um graph pendente do caminho rapido".into()); }
+        if fw.pending() { return Err("King Engine com um graph pendente do caminho rapido".into()); }
         if fw.s6.get().is_none() { let k = self.s6_build(fw)?; let _ = fw.s6.set(k); }
         let k = fw.s6.get().unwrap();
         let emb = self.ple_embd(tok)?;

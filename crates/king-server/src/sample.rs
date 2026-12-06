@@ -28,6 +28,7 @@ impl Default for Params {
 }
 
 /// splitmix64: semente -> sequencia reproduzivel.
+#[derive(Clone)]
 pub struct Rng(u64);
 impl Rng {
     pub fn new(seed: u64) -> Self { Self(seed) }
@@ -46,11 +47,7 @@ impl Rng {
 /// `cand` e um buffer reutilizado entre chamadas.
 pub fn sample(logits: &mut [f32], recent: &[u32], p: &Params, rng: &mut Rng, cand: &mut Vec<(u32, f32)>) -> u32 {
     if p.repeat_penalty != 1.0 && p.repeat_last_n > 0 {
-        let from = recent.len().saturating_sub(p.repeat_last_n);
-        let mut seen: Vec<u32> = recent[from..].to_vec();
-        seen.sort_unstable();
-        seen.dedup();
-        for &t in &seen {
+        for &t in &penalty_ids(recent, p) {
             if let Some(l) = logits.get_mut(t as usize) { *l = if *l > 0.0 { *l / p.repeat_penalty } else { *l * p.repeat_penalty }; }
         }
     }
@@ -98,6 +95,16 @@ pub fn sample(logits: &mut [f32], recent: &[u32], p: &Params, rng: &mut Rng, can
         if u < 0.0 { return c.0; }
     }
     cand[keep - 1].0
+}
+
+/// Os tokens que a penalidade de repeticao atinge: os ultimos `repeat_last_n` de `recent`, sem repeticao (vazio com a
+/// penalidade desligada).
+pub fn penalty_ids(recent: &[u32], p: &Params) -> Vec<u32> {
+    if p.repeat_penalty == 1.0 || p.repeat_last_n == 0 { return vec![]; }
+    let mut seen = recent[recent.len().saturating_sub(p.repeat_last_n)..].to_vec();
+    seen.sort_unstable();
+    seen.dedup();
+    seen
 }
 
 /// Maximo em 16 pistas (vetoriza; `f32::max` em `fold` nao).
@@ -228,6 +235,167 @@ mod tests {
         for _ in 0..200 { l.copy_from_slice(&base); }
         let t0 = t.elapsed().as_secs_f64() / 200.0 * 1e3;
         println!("sample: {:.3} ms (copia {t0:.3} ms)", t1 - t0);
+    }
+
+    /// Logits sinteticos com a forma dos de verdade: massa larga bem abaixo de um punhado de picos. `spread` abre a massa
+    /// (mais candidatos no corte de 25 T); `step` > 0 arredonda para multiplos dele (empates, para o desempate por indice).
+    fn synth(seed: u64, spread: f64, step: f32) -> Vec<f32> {
+        let mut r = Rng::new(seed);
+        let mut l: Vec<f32> = (0..248320).map(|_| {
+            // soma de 4 uniformes: quase normal
+            let g = (0..4).map(|_| r.f64()).sum::<f64>() - 2.0;
+            (g * spread) as f32
+        }).collect();
+        for k in 0..12 { let i = (r.next_u64() % 248320) as usize; l[i] = 18.0 - k as f32 * 0.7; }
+        if step > 0.0 { for v in l.iter_mut() { *v = (*v / step).round() * step; } }
+        l
+    }
+
+    /// Sampling na GPU sobre uma copia dos logits (sobe de novo a cada chamada: a penalidade muda no lugar).
+    struct Gpu { s: king_cuda::Stream, k: king_model::sampler::GpuSampler, lg: king_cuda::DevBuf, tok: king_cuda::DevBuf, _d: king_cuda::Device }
+    impl Gpu {
+        fn new() -> Option<Self> {
+            let d = king_cuda::Device::new().map_err(|e| eprintln!("SKIP: sem GPU ({e})")).ok()?;
+            let s = king_cuda::Stream::new().unwrap();
+            let k = king_model::sampler::GpuSampler::new(&s).unwrap();
+            Some(Self { lg: king_cuda::DevBuf::new(248320 * 4).unwrap(), tok: king_cuda::DevBuf::new(4).unwrap(), s, k, _d: d })
+        }
+        /// O id, ou `None` (candidatos demais para a GPU).
+        fn pick(&self, l: &[f32], recent: &[u32], p: &Params, u: f64) -> Option<u32> {
+            self.s.copy_htod(&self.lg, l).unwrap();
+            let ids = penalty_ids(recent, p);
+            let gs = king_model::sampler::GpuSample { temperature: p.temperature, top_k: p.top_k, top_p: p.top_p, min_p: p.min_p,
+                                                      penalty: p.repeat_penalty, pen_ids: &ids, u };
+            self.k.enqueue(&self.s, &self.lg, &self.tok, 0, &gs).unwrap();
+            let mut id = [0i32];
+            self.s.copy_dtoh(&mut id, &self.tok).unwrap();
+            self.s.sync().unwrap();
+            (id[0] >= 0).then_some(id[0] as u32)
+        }
+    }
+
+    /// O sampling da GPU (`king_model::sampler`) da o mesmo token que o do host com o mesmo uniforme, em todas as
+    /// combinacoes de parametros; `None` (o host sorteia) so sem top-k pequeno nem min-p e com mais de 8192 candidatos.
+    /// Pula sem GPU.
+    #[test]
+    fn gpu_matches_host() {
+        let Some(g) = Gpu::new() else { return };
+        let recent: Vec<u32> = (0..300u64).map(|i| (i * 7919 % 248320) as u32).chain([5, 5, 5]).collect();
+        let (mut cand, mut n, mut over) = (vec![], 0usize, 0usize);
+        for (li, (spread, step)) in [(2.0, 0.0), (5.0, 0.0), (3.0, 0.5), (8.0, 0.0)].into_iter().enumerate() {
+            let base = synth(100 + li as u64, spread, step);
+            // metade dos picos tambem na janela da penalidade
+            let peaks: Vec<u32> = base.iter().enumerate().filter(|x| *x.1 > 9.0).map(|x| x.0 as u32).step_by(2).collect();
+            let recent: Vec<u32> = recent.iter().copied().chain(peaks).collect();
+            for t in [0.0f32, 0.3, 0.7, 1.0, 1.6] {
+                for (k, tp, mp) in [(40, 0.95, 0.05), (0, 1.0, 0.0), (0, 0.9, 0.0), (1, 1.0, 0.0), (5000, 0.5, 0.0), (0, 1.0, 0.3), (40, 1.0, 0.0)] {
+                    for pen in [1.0f32, 1.3] {
+                        let p = Params { temperature: t, top_k: k, top_p: tp, min_p: mp, seed: None, repeat_penalty: pen, repeat_last_n: 64 };
+                        for seed in 0..6u64 {
+                            let u = Rng::new(seed).f64();
+                            let want = sample(&mut base.clone(), &recent, &p, &mut Rng::new(seed), &mut cand);
+                            n += 1;
+                            match g.pick(&base, &recent, &p, u) {
+                                Some(got) => assert_eq!(got, want, "spread {spread} step {step} {p:?} u {u}"),
+                                None => {
+                                    // so com candidatos demais (contados como o host corta)
+                                    let mut l = base.clone();
+                                    for &i in &penalty_ids(&recent, &p) { let v = &mut l[i as usize]; *v = if *v > 0.0 { *v / pen } else { *v * pen }; }
+                                    let mx = max_of(&l);
+                                    let nc = l.iter().filter(|&&v| v >= mx - CUT * t).count();
+                                    // e so quando o que sobra pode ser grande: sem top-k pequeno e sem min-p
+                                    assert!(t > 0.0 && nc > 8192 && (k == 0 || k > 8192 / 2) && mp == 0.0, "None com {nc} candidatos ({p:?})");
+                                    over += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!("gpu_matches_host: {n} sorteios, {over} acima da capacidade da GPU");
+    }
+
+    /// Frequencias da GPU batem com o softmax (como `frequencies_follow_softmax`, com os uniformes do splitmix64).
+    #[test]
+    fn gpu_frequencies_follow_softmax() {
+        let Some(g) = Gpu::new() else { return };
+        let mut l = vec![-30.0f32; 248320];
+        l[7] = 5.0; l[3] = 4.0; l[9] = 3.0; l[500] = 1.0;
+        let p = Params { temperature: 1.0, top_k: 0, top_p: 1.0, min_p: 0.0, ..Default::default() };
+        let (mut rng, mut n, iters) = (Rng::new(11), [0usize; 501], 4000);
+        for _ in 0..iters { n[g.pick(&l, &[], &p, rng.f64()).unwrap() as usize] += 1; }
+        let z: f64 = [5.0f64, 4.0, 3.0, 1.0].iter().map(|x| x.exp()).sum();
+        for (t, v) in [(7usize, 5.0f64), (3, 4.0), (9, 3.0), (500, 1.0)] {
+            let f = n[t] as f64 / iters as f64;
+            assert!((f - v.exp() / z).abs() < 0.025, "token {t}: {f} vs {}", v.exp() / z);
+        }
+        assert_eq!(n.iter().sum::<usize>(), iters);
+    }
+
+    /// Com logits de verdade (`KING_MODEL`): a cada passo de um decode greedy, o sorteio da GPU (`Model::sample_logits`)
+    /// da o mesmo token que o do host com o mesmo uniforme, e diz quantos candidatos o corte de 25 T deixa. Pula sem modelo.
+    #[test]
+    fn gpu_matches_host_real_logits() {
+        use king_model::forward::{GpuSample, Mode, Model};
+        let Some(path) = king_model::test_model() else { return };
+        let g = king_gguf::Gguf::open(&path).unwrap();
+        let tok = crate::tokenizer(&g).unwrap();
+        let w = tok.encode("<|im_start|>user\nEscreva um poema curto sobre o mar e explique a metrica.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n", true);
+        let mut m = Model::new(&g, Mode::Resident, 4096).unwrap();
+        let (mut next, _) = m.prefill(&w, None, &mut |_, _| Ok(())).unwrap();
+        // a penalidade por ultimo: ela muda os logits do dispositivo no lugar
+        let sets = [(0.8f32, 40usize, 0.95f32, 0.05f32, 1.0f32), (0.7, 40, 0.9, 0.0, 1.0), (0.7, 0, 0.9, 0.0, 1.0),
+                    (1.0, 0, 0.95, 0.0, 1.0), (1.0, 0, 1.0, 0.05, 1.0), (0.6, 20, 0.95, 0.0, 1.1)];
+        let (mut hist, mut cand) = (w.clone(), vec![]);
+        let (mut ncs, mut nls, mut fb) = (vec![vec![]; sets.len()], vec![vec![]; sets.len()], vec![0usize; sets.len()]);
+        for step in 0..48u64 {
+            let base = m.logits().unwrap();
+            for (si, &(t, k, tp, mp, pen)) in sets.iter().enumerate() {
+                let p = Params { temperature: t, top_k: k, top_p: tp, min_p: mp, seed: None, repeat_penalty: pen, repeat_last_n: 64 };
+                let seed = step * 31 + si as u64;
+                let want = sample(&mut base.clone(), &hist, &p, &mut Rng::new(seed), &mut cand);
+                let ids = penalty_ids(&hist, &p);
+                let gs = GpuSample { temperature: t, top_k: k, top_p: tp, min_p: mp, penalty: pen, pen_ids: &ids, u: Rng::new(seed).f64() };
+                match m.sample_logits(&gs).unwrap() {
+                    Some(got) => assert_eq!(got, want, "passo {step} {p:?}"),
+                    None => { assert!(k == 0 && mp == 0.0, "None com top-k/min-p ({p:?})"); fb[si] += 1; }
+                }
+                let (nc, nl) = m.sample_candidates().unwrap();
+                ncs[si].push(nc); nls[si].push(nl);
+            }
+            // avanca com o argmax (o `next` do greedy e o mesmo do host: `sample` a T = 0 com a penalidade desligada)
+            hist.push(next);
+            next = m.decode(next).unwrap();
+        }
+        for (si, s) in sets.iter().enumerate() {
+            let med = |v: &mut Vec<u32>| { v.sort_unstable(); (v[v.len() / 2], v[v.len() - 1]) };
+            let ((cm, cx), (lm, lx)) = (med(&mut ncs[si]), med(&mut nls[si]));
+            eprintln!("{s:?}: candidatos mediana {cm} max {cx}; ordenados mediana {lm} max {lx}; {} de 48 no host", fb[si]);
+        }
+    }
+
+    /// Custo do sampling na GPU sobre 248320 logits, por chamada (enfileirar + sync; `-- --ignored --nocapture`).
+    #[test]
+    #[ignore]
+    fn bench_gpu_sample() {
+        let Some(g) = Gpu::new() else { return };
+        for (name, spread) in [("picos", 2.0), ("massa larga", 5.0)] {
+            let base = synth(5, spread, 0.0);
+            g.s.copy_htod(&g.lg, &base).unwrap();
+            for (t, k, tp, mp) in [(0.0f32, 0, 1.0, 0.0), (0.7, 40, 0.9, 0.05), (1.0, 0, 0.95, 0.0)] {
+                let gs = king_model::sampler::GpuSample { temperature: t, top_k: k, top_p: tp, min_p: mp, penalty: 1.0, pen_ids: &[], u: 0.5 };
+                let mut id = [0i32];
+                for _ in 0..20 { g.k.enqueue(&g.s, &g.lg, &g.tok, 0, &gs).unwrap(); }
+                g.s.sync().unwrap();
+                let it = 500;
+                let t0 = std::time::Instant::now();
+                for _ in 0..it { g.k.enqueue(&g.s, &g.lg, &g.tok, 0, &gs).unwrap(); g.s.copy_dtoh(&mut id, &g.tok).unwrap(); g.s.sync().unwrap(); }
+                let ms = t0.elapsed().as_secs_f64() / it as f64 * 1e3;
+                let (nc, nl) = g.k.last_candidates(&g.s).unwrap();
+                eprintln!("{name}: T {t} top_k {k} top_p {tp} min_p {mp}: {ms:.4} ms por sorteio ({nc} candidatos, {nl} ordenados)");
+            }
+        }
     }
 
     #[test]

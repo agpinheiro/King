@@ -271,8 +271,9 @@ impl<'g> Model<'g> {
     }
 
     /// Um passo pelo motor S6: embedding (kernel existente), UM lancamento (40 camadas + PLE + cabeca), argmax.
-    /// Com `hook`, o mesmo lancamento grava R depois de cada camada numa area de depuracao.
-    pub(super) fn decode_s6(&mut self, tok: u32, mut hook: Option<Hook>) -> Res<u32> {
+    /// Com `hook`, o mesmo lancamento grava R depois de cada camada numa area de depuracao. Com `gs`, o argmax vira o
+    /// sampling na GPU (`samp.rs`), no mesmo stream e com o mesmo sync; `u32::MAX` = candidatos demais (o host sorteia).
+    pub(super) fn decode_s6(&mut self, tok: u32, mut hook: Option<Hook>, gs: Option<&crate::sampler::GpuSample>) -> Res<u32> {
         let t0 = Instant::now();
         let pos = self.tokens.len();
         let cap = self.kv.iter().flatten().next().map_or(usize::MAX, |k| k.max_ctx);
@@ -312,9 +313,11 @@ impl<'g> Model<'g> {
                 hk(il, s, &b.r)?;
             }
         }
-        let (mut x, mut n, mut pv, mut pi, mut cnt, mut o, mut pp) = (b.logits.ptr, (b.logits.bytes / 4) as i32, fw.pv.ptr, fw.pi.ptr, fw.cnt.ptr, b.tok.ptr, b.pos.ptr);
-        // SAFETY: argmax_mb(const float*, int, float*, int*, unsigned*, int*, unsigned*).
-        unsafe { s.launch(self.argmax_mb, Launch { grid: (ARGMAX_G, 1, 1), block: (1024, 1, 1), smem: 0 }, &mut [arg!(x), arg!(n), arg!(pv), arg!(pi), arg!(cnt), arg!(o), arg!(pp)]).map_err(e)?; }
+        if let Some(gs) = gs { self.enqueue_sample(gs, b.pos.ptr)?; } else {
+            let (mut x, mut n, mut pv, mut pi, mut cnt, mut o, mut pp) = (b.logits.ptr, (b.logits.bytes / 4) as i32, fw.pv.ptr, fw.pi.ptr, fw.cnt.ptr, b.tok.ptr, b.pos.ptr);
+            // SAFETY: argmax_mb(const float*, int, float*, int*, unsigned*, int*, unsigned*).
+            unsafe { s.launch(self.argmax_mb, Launch { grid: (ARGMAX_G, 1, 1), block: (1024, 1, 1), smem: 0 }, &mut [arg!(x), arg!(n), arg!(pv), arg!(pi), arg!(cnt), arg!(o), arg!(pp)]).map_err(e)?; }
+        }
         let (mut id, mut er) = ([0i32], [0i32]);
         let t2 = Instant::now();
         s.copy_dtoh(&mut id, &b.tok).map_err(e)?;

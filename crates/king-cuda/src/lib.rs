@@ -41,6 +41,7 @@ unsafe extern "system" {
     fn cuStreamCreate(s: *mut Ptr, flags: c_uint) -> Res;
     fn cuStreamDestroy_v2(s: Ptr) -> Res;
     fn cuStreamSynchronize(s: Ptr) -> Res;
+    fn cuStreamQuery(s: Ptr) -> Res;
     fn cuEventCreate(e: *mut Ptr, flags: c_uint) -> Res;
     fn cuEventDestroy_v2(e: Ptr) -> Res;
     fn cuEventRecord(e: Ptr, s: Ptr) -> Res;
@@ -162,6 +163,11 @@ impl Stream {
         Ok(Self(s))
     }
     pub fn sync(&self) -> Result<()> { unsafe { ck(cuStreamSynchronize(self.0)) } }
+    /// `true` se tudo o que foi enfileirado ja terminou. Tambem empurra para a GPU o que o driver ainda segura no lote do
+    /// WDDM: depois de um lancamento, faz o kernel comecar ja, e nao so no proximo `sync`.
+    pub fn query(&self) -> Result<bool> {
+        match unsafe { cuStreamQuery(self.0) } { 600 => Ok(false), r => ck(r).map(|_| true) } // 600 = CUDA_ERROR_NOT_READY
+    }
 
     /// Launch `f`. `args[i]` points to the value of kernel parameter i (e.g. `&mut dptr as *mut _ as *mut c_void`).
     /// # Safety

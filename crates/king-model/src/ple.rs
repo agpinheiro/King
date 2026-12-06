@@ -117,6 +117,15 @@ impl<'a> PleTable<'a> {
         }
         Ok(out)
     }
+    /// Confere as 16 linhas sem tocar o mmap (antes de lancar o kernel que vai esperar por elas).
+    pub fn check(&self, rows: &[u64; N_HEADS]) -> Res<()> { rows.iter().try_for_each(|&r| self.row_bytes(r).map(|_| ())) }
+    /// O `gather` sem o dequant: os bytes crus das 16 linhas, cabeca 0 primeiro, em `dst` (16 x 72 B; o King Engine
+    /// dequantiza na GPU). Linhas ja conferidas por `check`.
+    pub fn copy_raw(&self, rows: &[u64; N_HEADS], dst: &mut [u8]) {
+        assert_eq!(dst.len(), N_HEADS * self.row, "copy_raw: destino");
+        self.prefetch(rows);
+        for (o, &r) in dst.chunks_exact_mut(self.row).zip(rows) { o.copy_from_slice(&self.data[r as usize * self.row..(r as usize + 1) * self.row]); }
+    }
     /// As 16 linhas caem em paginas espalhadas pela tabela (~11 GB no disco): texto novo = paginas frias, e 16 faltas de
     /// pagina em serie custam ~3 ms por token num SSD SATA (o salto que parecia vir do contexto > 2048). Pedir as 16 de uma
     /// vez deixa o disco ler em paralelo: ~uma latencia de leitura. Pagina ja residente: a chamada e quase de graca.

@@ -59,9 +59,10 @@ struct Bufs {
     qkv: DevBuf, gu: DevBuf, sgu: DevBuf, pos: DevBuf,
 }
 
-/// Tempo de parede do host por fase, somado sobre `tokens` chamadas do caminho rapido (segundos).
+/// Tempo de parede do host por fase, somado sobre `tokens` chamadas do caminho rapido (segundos). `ple`: King Engine, as
+/// linhas PLE copiadas do mmap com o kernel ja lancado (fora do caminho critico enquanto couber na camada 0; parte do `launch`).
 #[derive(Clone, Copy, Default, Debug)]
-pub struct Timing { pub prep: f64, pub launch: f64, pub wait: f64, pub tokens: u64, pub crit: f64, pub crit_n: u64 }
+pub struct Timing { pub prep: f64, pub launch: f64, pub wait: f64, pub tokens: u64, pub crit: f64, pub crit_n: u64, pub ple: f64 }
 
 fn f32buf(n: usize) -> Res<DevBuf> { DevBuf::new(n * 4).map_err(e) }
 
@@ -278,10 +279,13 @@ impl<'g> Model<'g> {
         Ok(())
     }
 
-    fn ple_embd(&self, tok: u32) -> Res<Vec<f32>> {
+    fn ple_embd(&self, tok: u32) -> Res<Vec<f32>> { self.table.gather(&self.ple_rows(tok)) }
+
+    /// Linhas da tabela PLE de `tok` na posicao `tokens.len()` (so o hash: nao toca o mmap).
+    fn ple_rows(&self, tok: u32) -> [u64; 16] {
         let n = self.tokens.len();
         let prev: Vec<Option<u32>> = (1..3).map(|k| n.checked_sub(k).map(|i| self.tokens[i])).collect();
-        self.table.gather(&self.hash.rows(tok, &prev))
+        self.hash.rows(tok, &prev)
     }
 
     // ------------------------------------------------------------ forward

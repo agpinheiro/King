@@ -332,7 +332,7 @@ fn main() -> Result<(), String> {
         let mean = wall / nb as f64 * 1e6;
         println!("caminho: {}  tokens {nb}  prompt {}", if m.mk_level() == 2 { if std::env::var("QR_QSA").is_ok_and(|v| v == "0") { "King Engine (S6: intermediario local, um lancamento por token, atencao densa: QR_QSA=0)" } else { "King Engine (S6: intermediario local, um lancamento por token, QSA acima de 2048)" } } else if m.is_fast() { "rapido (gemv_fast, graph sem QR_NO_GRAPH=1)" } else { "F2 (QR_SLOW=1)" }, p.len());
         println!("{:.1} t/s  | {mean:.0} us/token (mediana {:.0}, p95 {:.0}, min {:.0})", nb as f64 / wall, per[nb / 2], per[nb * 95 / 100], per[0]);
-        println!("host por token: prep (PLE hash+gather+area) {:.1} us, lancamento {:.1} us, espera do id {:.1} us", us(tm.prep, tm0.prep), us(tm.launch, tm0.launch), us(tm.wait, tm0.wait));
+        println!("host por token: prep (antes do lancamento) {:.1} us, lancamento {:.1} us (linhas PLE com o kernel rodando {:.1}), espera do id {:.1} us", us(tm.prep, tm0.prep), us(tm.launch, tm0.launch), us(tm.ple, tm0.ple), us(tm.wait, tm0.wait));
         if tm.crit_n > tm0.crit_n { println!("caminho critico do host (id visto -> B lancado): {:.1} us/token em {} tokens", (tm.crit - tm0.crit) / (tm.crit_n - tm0.crit_n) as f64 * 1e6, tm.crit_n - tm0.crit_n); }
         let rows = token_bytes(&g, p.len() + nb / 2)?;
         let total: u64 = rows.iter().map(|r| r.1).sum();

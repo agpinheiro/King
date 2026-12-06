@@ -44,11 +44,13 @@ const IXH: usize = NLAY / 4 * 2048;
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct Lp { hd: [u64; 2], hu: [u64; 2], hg: [u64; 2], mw: u64, mb: u64, mo: u64, st: u64, cst: u64, cw: u64, dt: u64, sa: u64, sn: u64,
             rt: u64, sgu: u64, sdn: u64, egu: u64, edn: u64, pad: [u64; 4] }
-/// Espelha `struct Cfg` de s6.cu.
+/// Espelha `struct Cfg` de s6.cu (192 B dos dois lados).
 #[repr(C)]
 struct Cfg { lp: u64, acc: u64, ctr0: u64, err: u64, r: u64, logits: u64, scr: u64, dbg: u64, tl: u64,
              emb: u64, pk: u64, pv: u64, pnk: u64, pnq: u64, pnc: u64, pcw: u64, phist: u64,
-             pos: u32, max_ctx: u32, epoch: u32, nht: u32, flags: i32, ple_il: i32, eps: f32, peps: f32, nsm: i32 }
+             pos: u32, max_ctx: u32, epoch: u32, nht: u32, flags: i32, ple_il: i32, eps: f32, peps: f32, nsm: i32,
+             pseq: u32, prow: u64, pflag: u64 }
+const _: () = assert!(std::mem::size_of::<Cfg>() == 192);
 
 /// Reparticao do King Engine para `nsm` SMs (s6.cu, comentario do topo). Os donos (`NWK`) sao fixos; o que muda com `nsm`
 /// e o que os auxiliares fazem e as divisoes por todos os SMs (router e cabeca). As funcoes espelham as contas do kernel
@@ -285,24 +287,44 @@ impl<'g> Model<'g> {
         if fw.pending() { return Err("King Engine com um graph pendente do caminho rapido".into()); }
         if fw.s6.get().is_none() { let k = self.s6_build(fw)?; let _ = fw.s6.set(k); }
         let k = fw.s6.get().unwrap();
-        let emb = self.ple_embd(tok)?;
+        // PLE: o host so calcula o hash aqui; as 16 linhas saem do mmap depois do lancamento, enquanto a camada 0 roda, e o
+        // kernel as espera na camada da PLE (QR_PLE_PRE=1: o ple_embd inteiro antes do lancamento, como era)
+        let (pre, rows) = (fw.ple_pre.get(), self.ple_rows(tok));
+        let emb = if pre { self.table.gather(&rows)? } else { self.table.check(&rows)?; vec![] };
         self.tokens.push(tok);
         let (s, b, p) = (&self.s, &self.b, &self.ple);
-        s.copy_htod(&b.tok, &[tok as i32]).map_err(e)?;
-        s.copy_htod(&b.pos, &[pos as u32]).map_err(e)?;
-        s.copy_htod(&p.emb, &emb).map_err(e)?;
+        let st = fw.stage.as_ptr();
+        // SAFETY: area pinned com STAGE_BYTES, offsets alinhados a 4; o passo anterior sincronizou, nada pendente usa a area.
+        let (tin, pin, idp, erp) = unsafe { (std::slice::from_raw_parts_mut(st.add(OFF_TIN).cast::<i32>(), 1), std::slice::from_raw_parts_mut(st.add(OFF_POS).cast::<u32>(), 1),
+            std::slice::from_raw_parts_mut(st.add(OFF_TOK).cast::<i32>(), 1), std::slice::from_raw_parts_mut(st.add(OFF_ERR).cast::<i32>(), 1)) };
+        (tin[0], pin[0]) = (tok as i32, pos as u32);
+        // copias de/para a area pinned: assincronas de verdade (as de memoria paginavel custavam ~10-20 us cada no WDDM)
+        s.copy_htod(&b.tok, tin).map_err(e)?;
+        s.copy_htod(&b.pos, pin).map_err(e)?;
+        if pre { s.copy_htod(&p.emb, &emb).map_err(e)?; }
         let (mut t, mut tp, mut v, mut r) = (fw.tbl.ptr, b.tok.ptr, fw.vocab as i32, b.r.ptr);
         // SAFETY: embed_q5k(const uchar*, const int*, int, float*); grid 8 x 256 = 2048 elementos.
         unsafe { s.launch(self.embed, Launch { grid: (8, 1, 1), block: (256, 1, 1), smem: 0 }, &mut [arg!(t), arg!(tp), arg!(v), arg!(r)]).map_err(e)?; }
         let t1 = Instant::now();
         k.epoch.set(k.epoch.get() + 1);
+        let sq = fw.pseq.get().wrapping_add(1);
         let mut c = Cfg { lp: k.lp.ptr, acc: k.acc.ptr, ctr0: k.ctr0.ptr, err: k.err.ptr, r: b.r.ptr, logits: b.logits.ptr, scr: k.scr.ptr,
                           dbg: if hook.is_some() { k.dbg.ptr } else { 0 }, tl: k.tl.as_ref().map_or(0, |p| p.ptr),
                           emb: p.emb.ptr, pk: p.key_w.ptr, pv: p.val_w.ptr, pnk: p.nk.ptr, pnq: p.nq.ptr, pnc: p.nc.ptr, pcw: p.conv_w.ptr, phist: p.hist.ptr,
                           pos: pos as u32, max_ctx: k.max_ctx, epoch: k.epoch.get(), nht: k.nht, flags: k.flags, ple_il: self.ple_il as i32, eps: k.eps, peps: p.eps,
-                          nsm: k.ly.nsm as i32 };
+                          nsm: k.ly.nsm as i32, pseq: sq, prow: if pre { 0 } else { fw.stage.dev_ptr + OFF_PROWS as u64 }, pflag: fw.stage.dev_ptr + OFF_PSEQ as u64 };
         // SAFETY: s6_run(Cfg) recebe a struct por valor; `Cfg` e repr(C) e espelha a de s6.cu.
         unsafe { s.launch_cooperative(if pos >= S6_MAX_POS { k.fl } else { k.f }, Launch { grid: (k.ly.nsm as u32, 1, 1), block: (NT as u32, 1, 1), smem: SMEM as u32 }, &mut [arg!(c)]).map_err(e)?; }
+        if !pre {
+            s.query().map_err(e)?;   // o kernel comeca agora (WDDM), nao no sync
+            let tp = Instant::now();
+            // SAFETY: area pinned; o kernel so le as linhas depois de ver `sq` na flag, gravada por ultimo (release).
+            self.table.copy_raw(&rows, unsafe { std::slice::from_raw_parts_mut(st.add(OFF_PROWS), PROWS_BYTES) });
+            fw.pseq.set(sq);
+            // SAFETY: OFF_PSEQ alinhado a 4, dentro da area; do lado do host so este thread escreve nela.
+            unsafe { std::sync::atomic::AtomicU32::from_ptr(st.add(OFF_PSEQ).cast()) }.store(sq, std::sync::atomic::Ordering::Release);
+            let mut tm = self.timing.get(); tm.ple += tp.elapsed().as_secs_f64(); self.timing.set(tm);
+        }
         if k.qsa && pos < S6_MAX_POS {
             // QSA abaixo de S6_MAX_POS: o s6_run fica como era; o k_raw (e o pool que fecha) das 10 camadas vem depois dele.
             // SAFETY: s6_idx(Cfg) / s6_idx_pool(Cfg), a mesma struct por valor.
@@ -321,11 +343,11 @@ impl<'g> Model<'g> {
             // SAFETY: argmax_mb(const float*, int, float*, int*, unsigned*, int*, unsigned*).
             unsafe { s.launch(self.argmax_mb, Launch { grid: (ARGMAX_G, 1, 1), block: (1024, 1, 1), smem: 0 }, &mut [arg!(x), arg!(n), arg!(pv), arg!(pi), arg!(cnt), arg!(o), arg!(pp)]).map_err(e)?; }
         }
-        let (mut id, mut er) = ([0i32], [0i32]);
         let t2 = Instant::now();
-        s.copy_dtoh(&mut id, &b.tok).map_err(e)?;
-        s.copy_dtoh(&mut er, &k.err).map_err(e)?;
+        s.copy_dtoh(idp, &b.tok).map_err(e)?;
+        s.copy_dtoh(erp, &k.err).map_err(e)?;
         s.sync().map_err(e)?;
+        let (id, er) = ([idp[0]], [erp[0]]);
         if er[0] != 0 {
             // a grade pode ter parado no meio: contador de epoca e erro voltam a zero
             for bf in [&k.err, &k.ctr0] { s.memset(bf, 0).map_err(e)?; }

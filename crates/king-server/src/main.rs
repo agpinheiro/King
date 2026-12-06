@@ -298,7 +298,7 @@ fn handle(rq: Request, jobs: &Sender<Job>, info: &Info) {
         // do llama-server sem `--tools`, que a UI entende como desligado)
         (Method::Post, "/v1/streams/lookup") => reply(rq, 200, &json!([])),
         (_, "/tools") => reply(rq, 403, &json!({"error": {"message": "sem ferramentas no servidor", "type": "not_supported_error"}})),
-        (Method::Get, "/sw.js") => rq.respond(Response::from_string(ui::SW_JS).with_header(hdr("Content-Type", "application/javascript")).with_header(hdr("Cache-Control", "no-cache"))),
+        (Method::Get, "/service-worker.js" | "/sw.js") => rq.respond(Response::from_string(ui::SW_JS).with_header(hdr("Content-Type", "application/javascript")).with_header(hdr("Cache-Control", "no-cache"))),
         (Method::Get, u) if ui::find(u).is_some() => static_file(rq, ui::find(u).unwrap()),
         _ => reply(rq, 404, &json!({"error": {"message": format!("rota {url} nao existe"), "type": "not_found"}})),
     };

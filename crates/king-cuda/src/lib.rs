@@ -1,7 +1,8 @@
-//! Thin host layer over the CUDA driver API (`nvcuda.dll`) plus the nvcc-built kernels.
+//! Thin host layer over the CUDA driver API (`nvcuda.dll` / `libcuda.so`) plus the nvcc-built kernels.
 //!
 //! Hand-written FFI instead of `cudarc`: we need ~25 driver calls, `raw-dylib` removes the need
 //! for any CUDA import lib or crate download, and there is no CUDA-13 compatibility risk.
+//! On Linux it links `libcuda.so` (build.rs points the linker at the toolkit's `lib64/stubs`).
 //! Kernels (`kernels/*.cu`) are built by build.rs into fatbins (sm_86 + sm_120 by default, `QR_CUDA_ARCHS`)
 //! and embedded; the driver picks the SASS for the GPU at load time.
 
@@ -11,7 +12,8 @@ use std::{fmt, ptr};
 type Res = c_int;
 type Ptr = *mut c_void;
 
-#[link(name = "nvcuda", kind = "raw-dylib")]
+#[cfg_attr(windows, link(name = "nvcuda", kind = "raw-dylib"))]
+#[cfg_attr(not(windows), link(name = "cuda"))]
 unsafe extern "system" {
     fn cuInit(flags: c_uint) -> Res;
     fn cuDeviceGet(dev: *mut c_int, ordinal: c_int) -> Res;

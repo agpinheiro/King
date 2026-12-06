@@ -132,7 +132,19 @@ impl<'a> PleTable<'a> {
         // SAFETY: as faixas apontam para dentro do mmap da tabela, vivo enquanto `self`; a chamada so le o mapeamento.
         unsafe { PrefetchVirtualMemory(GetCurrentProcess(), r.len(), r.as_ptr(), 0); }
     }
-    #[cfg(not(windows))]
+    /// O mesmo no Linux: `madvise(MADV_WILLNEED)` por linha, alinhado a pagina, dispara a leitura sem esperar por ela.
+    #[cfg(target_os = "linux")]
+    fn prefetch(&self, rows: &[u64; N_HEADS]) {
+        unsafe extern "C" { fn madvise(addr: *mut u8, len: usize, advice: i32) -> i32; }
+        const MADV_WILLNEED: i32 = 3;
+        for b in rows.iter().filter_map(|&r| self.row_bytes(r).ok()) {
+            let a = b.as_ptr() as usize & !4095;
+            // SAFETY: a faixa, arredondada para a pagina de 4 KiB, esta dentro do mmap da tabela, vivo enquanto `self`;
+            // WILLNEED so pede leitura antecipada, nao muda o mapeamento.
+            unsafe { madvise(a as *mut u8, b.as_ptr() as usize + b.len() - a, MADV_WILLNEED); }
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     fn prefetch(&self, _: &[u64; N_HEADS]) {}
 }
 

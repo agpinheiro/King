@@ -8,4 +8,6 @@ license.workspace = true
 king-cuda = { path = "../king-cuda" }
 king-gguf = { path = "../king-gguf" }
 king-quant = { path = "../king-quant" }
+
+[dev-dependencies]
 king-tok = { path = "../king-tok" }

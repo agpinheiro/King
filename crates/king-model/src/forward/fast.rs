@@ -11,7 +11,6 @@ use std::time::Instant;
 
 pub(super) mod mtp;
 pub(super) mod spec;
-pub(super) mod s4;
 pub(super) mod s6;
 pub(super) mod prefill;
 
@@ -56,18 +55,17 @@ pub(super) struct FastW {
     pending: Cell<bool>, last_id: Cell<u32>, seen: Cell<Option<Instant>>,
     /// Ramo paralelo que puxa para a L2 os pesos pequenos que vem a seguir (ver `Model::pf`). `pf_mask` = QR_PF.
     fork: Stream, ev: Event, evj: Event, pf_mask: u32, pf_last: bool, pf_used: Cell<bool>,
-    /// `QR_MK=1`: o decode vai pelo motor S4 (`s4.rs`); `QR_MK=2`: pelo S6 (`s6.rs`). Sobre estes mesmos pesos; montados no
-    /// primeiro token. `mk` = nivel em uso (0 = graph), `mk_env` = o do ambiente.
-    mk: u8, mk_env: u8, s4: std::cell::OnceCell<s4::S4>, s6: std::cell::OnceCell<s6::S6>,
+    /// `mk` = 2: o decode vai pelo King Engine (S6, `s6.rs`; padrao), montado no primeiro token sobre estes mesmos pesos;
+    /// 0: pelo graph (`QR_MK=0`, ou GPU com menos de 82 SMs). `ke` = a GPU roda o King Engine.
+    mk: u8, ke: bool, s6: std::cell::OnceCell<s6::S6>,
     /// Kernels do prefill em lote (`prefill.rs`), carregados no primeiro uso.
     pf: std::cell::OnceCell<prefill::PfK>,
 }
 impl FastW {
     pub(super) fn pending(&self) -> bool { self.pending.get() }
-    pub(super) fn is_mk(&self) -> bool { self.mk != 0 }
     pub(super) fn mk_level(&self) -> u8 { self.mk }
-    /// Liga o motor do ambiente (QR_MK; sem ele, o S4) ou volta para o graph.
-    pub(super) fn set_mk(&mut self, on: bool) { self.mk = if on { self.mk_env.max(1) } else { 0 }; }
+    /// Liga o King Engine (se a GPU o roda) ou volta para o graph.
+    pub(super) fn set_mk(&mut self, on: bool) { self.mk = if on && self.ke { 2 } else { 0 }; }
     /// Libera o `wait_flag` do graph B: o `ple_embd` na area ja esta escrito.
     fn release(&self) {
         // SAFETY: area pinned com STAGE_BYTES; OFF_FLAG alinhado a 4.
@@ -168,7 +166,21 @@ impl<'g> Model<'g> {
         let (raw, vocab) = self.te.raw().ok_or("token_embd nao e Q5_K")?;
         let cnt = DevBuf::new(4).map_err(e)?;
         self.s.memset(&cnt, 0).map_err(e)?;
-        let mk = match std::env::var("QR_MK").as_deref() { Ok("1") => 1, Ok("2") => 2, _ => 0 };
+        // King Engine por padrao. Ele nao tem limite de contexto proprio (acima de 2048 vira flash-decoding, ate o KV);
+        // o que o impede e a GPU: o lancamento cooperativo precisa de 82 blocos residentes, um por SM.
+        let mk = match std::env::var("QR_MK").as_deref() {
+            Ok("0") => 0,
+            Ok("1") => { eprintln!("QR_MK=1: o motor S4 foi removido; usando o King Engine"); 2 }
+            Ok("2") | Err(_) => 2,
+            Ok(v) => return Err(format!("QR_MK={v}: use 0 (CUDA graph) ou 2 (King Engine, o padrao)")),
+        };
+        let nsm = self.dev.attr(16).map_err(e)?; // CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT
+        let ke = nsm >= s6::NSM as i32;
+        if mk == 2 && !ke {
+            eprintln!("King Engine indisponivel: a GPU tem {nsm} SMs e o lancamento cooperativo precisa de {}; decode pelo CUDA graph{}", s6::NSM,
+                      if self.max_ctx > crate::attn::MAX_CELLS { format!(" (que so cobre {} posicoes)", crate::attn::MAX_CELLS) } else { String::new() });
+        }
+        let mk = if ke { mk } else { 0 };
         Ok(FastW {
             fast: Fast::new().map_err(e)?, layers, mtp: None, spec: None, head_hc, head_out, stage: PinnedBuf::new(STAGE_BYTES).map_err(e)?,
             use_graph: !std::env::var("QR_NO_GRAPH").is_ok_and(|v| v == "1"),
@@ -178,7 +190,7 @@ impl<'g> Model<'g> {
             fork: Stream::new().map_err(e)?, ev: Event::new().map_err(e)?, evj: Event::new().map_err(e)?,
             pf_mask: std::env::var("QR_PF").ok().and_then(|v| v.parse().ok()).unwrap_or(0), pf_last: std::env::var("QR_PFLAST").is_ok_and(|v| v == "1"),
             pf_used: Cell::new(false),
-            mk, mk_env: mk, s4: std::cell::OnceCell::new(), s6: std::cell::OnceCell::new(), pf: std::cell::OnceCell::new(),
+            mk, ke, s6: std::cell::OnceCell::new(), pf: std::cell::OnceCell::new(),
         })
     }
 
@@ -316,7 +328,7 @@ impl<'g> Model<'g> {
     /// escreve o `ple_embd` na area e lanca B; com `more` ainda lanca o A do proximo token (so depende do id no
     /// dispositivo) antes de esperar o id, e o proximo `decode_fast` encontra A em andamento (`pending`).
     pub(super) fn decode_fast(&mut self, tok: u32, mut hook: Option<Hook>, more: bool) -> Res<u32> {
-        match self.fast.as_ref().unwrap().mk { 1 => return self.decode_s4(tok, hook), 2 => return self.decode_s6(tok, hook), _ => {} }
+        if self.fast.as_ref().unwrap().mk == 2 { return self.decode_s6(tok, hook); }
         let t0 = Instant::now();
         let pos = self.tokens.len();
         let cap = crate::attn::MAX_CELLS.min(self.kv.iter().flatten().next().map_or(usize::MAX, |k| k.max_ctx));

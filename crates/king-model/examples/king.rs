@@ -1,4 +1,6 @@
-//! Geracao greedy com o forward F2 (modo Resident, ~18 GiB de VRAM). NAO rodar com o llama-server no ar.
+//! Geracao greedy (modo Resident, ~18 GiB de VRAM). NAO rodar com o llama-server no ar.
+//! Decode pelo King Engine por padrao (x int8 nas linhas Q8_0; `QR_S6_X8R=0` desliga); `QR_MK=0` usa o CUDA graph.
+//! `--mtp`, `--mtp-acc` e `--vtest` rodam sobre o graph (o MTP e a verificacao em lote so existem nele).
 //!
 //! king --prompt FILE [-n 128] [--ctx 4096] [--kv f16|q4_0] [--check golden/greedy1000/greedy.json] [--model GGUF]
 //!   --kv: tipo do KV cache (= QR_KV; q4_0 com rotacao de Hadamard, QR_KV_ROT=0 desliga a rotacao).
@@ -74,7 +76,7 @@ fn main() -> Result<(), String> {
     let kvt = king_model::attn::KvType::from_env()?;
     let n_kv = 10 + (mtp_spec.is_some() || mtp_acc.is_some()) as u64;
     // indexer QSA do King Engine (acima de 2048): pooled f16 [128] a cada 4 posicoes, 10 camadas = 640 B/token
-    let qsa = std::env::var("QR_QSA").map_or(true, |v| v != "0") && ctx > 2048 && std::env::var("QR_MK").is_ok_and(|v| v == "2");
+    let qsa = std::env::var("QR_QSA").map_or(true, |v| v != "0") && ctx > 2048 && std::env::var("QR_MK").map_or(true, |v| v != "0");
     let need = resident_bytes(&g) + (ctx as u64) * (n_kv * kvt.token_bytes() as u64 + if qsa { 640 } else { 0 }) + (64 << 20) + (3 << 29);
     let dev = king_cuda::Device::new().map_err(|e| e.to_string())?;
     // 16 = CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT. O King Engine lanca 82 blocos cooperativos (layout da 3090):
@@ -207,7 +209,7 @@ fn main() -> Result<(), String> {
     }
 
     if let Some(path) = mkdiff {
-        // depuracao do QR_MK=1: os primeiros `-n` tokens do arquivo pelos dois caminhos (graph, depois S4, mesmo estado
+        // depuracao do King Engine: os primeiros `-n` tokens do arquivo pelos dois caminhos (graph, depois King Engine, mesmo estado
         // inicial), com o cosseno de R depois de cada camada e o argmax de cada posicao.
         let text = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
         let p: Vec<u32> = tok.encode(&text, true).into_iter().take(n).collect();
@@ -310,6 +312,7 @@ fn main() -> Result<(), String> {
         // `--prompt a.txt,b.txt --mtp 1,2,3`: por prompt, o greedy normal uma vez e cada profundidade; confere token a token.
         let depths: Vec<usize> = depths.split(',').map(|x| x.parse().map_err(|_| "--mtp".to_string())).collect::<Result<_, _>>()?;
         let paths = prompt.ok_or("--prompt FILE[,FILE] obrigatorio")?;
+        m.set_mk(false);
         m.enable_mtp()?;
         m.enable_spec()?;
         eprintln!("MTP + buffers de lote: livre {} MiB", m.free_vram()? >> 20);
@@ -355,6 +358,7 @@ fn main() -> Result<(), String> {
         // rascunhos errados + commit parcial e continuacao.
         let text = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
         let p = tok.encode(&text, true);
+        m.set_mk(false);
         m.enable_spec()?;
         m.reset()?;
         let mut next = 0;
@@ -457,6 +461,7 @@ fn main() -> Result<(), String> {
         let text = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
         let p = tok.encode(&text, true);
         if p.is_empty() || p.len() + n + depth + 1 > ctx { return Err(format!("prompt {} + n {n} nao cabe em ctx {ctx}", p.len())); }
+        m.set_mk(false);
         m.enable_mtp()?;
         let (mut seq, mut hns, mut next) = (p.clone(), Vec::new(), 0);
         for &t in &p { next = m.decode(t)?; hns.push(m.hn_host()?); }
@@ -505,7 +510,7 @@ fn main() -> Result<(), String> {
             ids.push(next);
         }
         std::fs::write("logs/bench-ids.txt", ids.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(" ")).ok();
-        // o mesmo no formato do --check: confere outro caminho (QR_MK=1) token a token contra este greedy
+        // o mesmo no formato do --check: confere outro caminho (p. ex. QR_MK=0) token a token contra este greedy
         let js = |v: &[u32]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(", ");
         std::fs::write(std::env::var("QR_BENCH_JSON").unwrap_or("logs/bench-greedy.json".into()), format!("{{\"prompt_ids\": [{}], \"generated_ids\": [{}]}}", js(&p), js(&[&[first][..], &ids[..nb - 1]].concat()))).ok();
         let wall = t0.elapsed().as_secs_f64();
@@ -513,7 +518,7 @@ fn main() -> Result<(), String> {
         let us = |a: f64, b: f64| (a - b) / nb as f64 * 1e6;
         per.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let mean = wall / nb as f64 * 1e6;
-        println!("caminho: {}  tokens {nb}  prompt {}", if m.mk_level() == 2 { if std::env::var("QR_QSA").is_ok_and(|v| v == "0") { "S6 (QR_MK=2: intermediario local, um lancamento por token, atencao densa: QR_QSA=0)" } else { "S6 (QR_MK=2: intermediario local, um lancamento por token, QSA acima de 2048)" } } else if m.is_mk() { "S4 (QR_MK=1: motor desacoplado, atencao densa)" } else if m.is_fast() { "rapido (gemv_fast, graph sem QR_NO_GRAPH=1)" } else { "F2 (QR_SLOW=1)" }, p.len());
+        println!("caminho: {}  tokens {nb}  prompt {}", if m.mk_level() == 2 { if std::env::var("QR_QSA").is_ok_and(|v| v == "0") { "King Engine (S6: intermediario local, um lancamento por token, atencao densa: QR_QSA=0)" } else { "King Engine (S6: intermediario local, um lancamento por token, QSA acima de 2048)" } } else if m.is_fast() { "rapido (gemv_fast, graph sem QR_NO_GRAPH=1)" } else { "F2 (QR_SLOW=1)" }, p.len());
         println!("{:.1} t/s  | {mean:.0} us/token (mediana {:.0}, p95 {:.0}, min {:.0})", nb as f64 / wall, per[nb / 2], per[nb * 95 / 100], per[0]);
         println!("host por token: prep (PLE hash+gather+area) {:.1} us, lancamento {:.1} us, espera do id {:.1} us", us(tm.prep, tm0.prep), us(tm.launch, tm0.launch), us(tm.wait, tm0.wait));
         if tm.crit_n > tm0.crit_n { println!("caminho critico do host (id visto -> B lancado): {:.1} us/token em {} tokens", (tm.crit - tm0.crit) / (tm.crit_n - tm0.crit_n) as f64 * 1e6, tm.crit_n - tm0.crit_n); }

@@ -8,7 +8,6 @@
 use super::*;
 use crate::gdn::gdn_decode_t;
 use king_cuda::{Graph, PinnedBuf};
-use std::mem::ManuallyDrop;
 use std::time::Instant;
 
 pub(super) const MAXT: usize = 4;
@@ -19,8 +18,8 @@ const STAGE: usize = OFF_OUT + 16;
 
 pub(super) struct Spec {
     r: DevBuf, xn: DevBuf, li: DevBuf, lo: DevBuf, gate: DevBuf, inj: DevBuf, a: DevBuf, y: DevBuf, qkvz: DevBuf, ba: DevBuf, gy: DevBuf, qkv: DevBuf,
-    pregate: DevBuf, gated: DevBuf, logits_r: DevBuf, ids: DevBuf, wts: DevBuf, gu: DevBuf, sw: DevBuf, ed: DevBuf, sgu: DevBuf,
-    ssw: DevBuf, sh: DevBuf, sgate: DevBuf, moe: DevBuf, ffn: DevBuf, c: DevBuf, logits: DevBuf,
+    pregate: DevBuf, gated: DevBuf, logits_r: DevBuf, ids: DevBuf, wts: DevBuf, gu: DevBuf, ed: DevBuf, sgu: DevBuf,
+    sh: DevBuf, moe: DevBuf, ffn: DevBuf, c: DevBuf, logits: DevBuf,
     toks: DevBuf, pos: DevBuf, out: DevBuf,
     gc: DevBuf, go: DevBuf, pemb: DevBuf, pkey: DevBuf, pval: DevBuf, qn: DevBuf, qr: DevBuf, kn: DevBuf, apv: DevBuf, api: DevBuf, acnt: DevBuf,
     /// R depois da camada 39 de cada token da verificacao (o `h_nextn` verdadeiro, para o MTP).
@@ -34,8 +33,6 @@ pub(super) struct Spec {
     /// Diagnostico: R de cada coluna depois de cada camada (so no caminho direto).
     pub(super) dbg: RefCell<Option<Vec<Vec<f32>>>>,
 }
-
-fn vw(b: &DevBuf, i: usize, n: usize) -> ManuallyDrop<DevBuf> { ManuallyDrop::new(DevBuf { ptr: b.ptr + (i * n * 4) as u64, bytes: n * 4 }) }
 
 /// Contadores do laco especulativo.
 #[derive(Default, Debug, Clone)]
@@ -55,8 +52,8 @@ impl<'g> Model<'g> {
             r: f32buf(m * R_LEN)?, xn: f32buf(m * R_LEN)?, li: f32buf(m * 260)?, lo: f32buf(m * 256)?, gate: f32buf(m * R_LEN)?, inj: f32buf(m * 4)?, a: f32buf(m * N_EMBD)?, y: f32buf(m * N_EMBD)?,
             qkvz: f32buf(m * 12288)?, ba: f32buf(m * 64)?, gy: f32buf(m * 4096)?, qkv: f32buf(m * 9216)?, pregate: f32buf(m * 4096)?, gated: f32buf(m * 4096)?,
             logits_r: f32buf(m * N_ROUTER)?, ids: f32buf(m * N_USED)?, wts: f32buf(m * N_USED)?, gu: f32buf(m * N_USED * 2 * N_FF)?,
-            sw: f32buf(m * N_USED * N_FF)?, ed: f32buf(m * N_USED * N_EMBD)?, sgu: f32buf(m * 2 * N_FF)?, ssw: f32buf(m * N_FF)?, sh: f32buf(m * N_EMBD)?,
-            sgate: f32buf(m)?, moe: f32buf(m * N_EMBD)?, ffn: f32buf(m * N_EMBD)?, c: f32buf(m * N_EMBD)?, logits: f32buf(m * 248320)?,
+            ed: f32buf(m * N_USED * N_EMBD)?, sgu: f32buf(m * 2 * N_FF)?, sh: f32buf(m * N_EMBD)?,
+            moe: f32buf(m * N_EMBD)?, ffn: f32buf(m * N_EMBD)?, c: f32buf(m * N_EMBD)?, logits: f32buf(m * 248320)?,
             toks: f32buf(m)?, pos: f32buf(m)?, out: f32buf(m)?, hnv: f32buf(m * R_LEN)?,
             gc: f32buf(m * 8192)?, go: f32buf(m * 4096)?, pemb: f32buf(m * 2048)?, pkey: f32buf(m * 8192)?, pval: f32buf(m * 2048)?,
             qn: f32buf(m * 4096)?, qr: f32buf(m * 4096)?, kn: f32buf(m * 512)?, apv: f32buf(m * ARGMAX_G as usize)?, api: f32buf(m * ARGMAX_G as usize)?, acnt: f32buf(m)?,
@@ -96,7 +93,7 @@ impl<'g> Model<'g> {
     }
 
     fn flayer_v(&self, fw: &FastW, sp: &Spec, il: usize, t: usize) -> Res<()> {
-        let (s, b, lw) = (&self.s, &self.b, &fw.layers[il]);
+        let (s, lw) = (&self.s, &fw.layers[il]);
         self.vmix(fw, sp, &lw.hc[0], t, il != 0 && il != self.ple_il, &sp.a)?;
         match &lw.mixer {
             FMixer::Gdn { qkvz, ba, out, w } => {

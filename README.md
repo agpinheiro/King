@@ -109,6 +109,31 @@ $K --ppl texto.txt --ctx 4096
 O modelo é o GGUF em dois shards: o segundo guarda a tabela PLE, lida do disco via mmap com prefetch.
 Antes de carregar, o `king` confere a VRAM livre e recusa subir sem 1,5 GiB de folga.
 
+## Servidor
+
+```sh
+cargo build --release -p king-server
+target/release/king-server --ctx 32768 --kv q4_0 --port 8090
+curl localhost:8090/v1/chat/completions -d '{"messages":[{"role":"user","content":"oi"}],"stream":true}'
+```
+
+`/v1/chat/completions` (OpenAI) e `/v1/messages` (Anthropic), stream e não-stream, mais `/health` e `/v1/models`.
+Um modelo, batch 1, pedidos em fila; o King Engine é o padrão (`QR_MK=2 QR_S6_X8R=1`; o ambiente manda se já estiver
+definido). Flags: `--model`, `--ctx` (32768), `--kv f16|q4_0`, `--host` (127.0.0.1), `--port` (8090), `--alias`
+(`king`, o nome em `/v1/models`).
+
+- Raciocínio sai em `reasoning_content` (OpenAI) ou num bloco `thinking` (Anthropic). Esforço por `reasoning_effort`
+  (`off`, `low`, `high`, `xhigh`; padrão `high`) ou `chat_template_kwargs.enable_thinking: false`; no Anthropic,
+  `thinking.type` `enabled`/`adaptive` liga e a ausência desliga.
+- Ferramentas: `tools`/`tool_calls` e `tool_use`/`tool_result`, no formato do template do GGUF; `role: "system"` no meio
+  das mensagens é aceito.
+- Sampling: `temperature` (0 = argmax da GPU, idêntico ao `king --prompt`), `top_k`, `top_p`, `min_p`, `seed`,
+  `repeat_penalty`, `stop`/`stop_sequences`, `max_tokens`. Padrões do llama-server (0,8 / 40 / 0,95 / 0,05).
+- Cache de um slot: se o prompt começa com o anterior inteiro (a conversa cresceu), só o sufixo passa pelo prefill;
+  `cached_tokens` (OpenAI) / `cache_read_input_tokens` (Anthropic) dizem quanto veio do cache. Um prefixo comum parcial
+  não aproveita nada: o estado recorrente só existe nos pontos salvos.
+- `"king_debug": true` devolve o prompt renderizado e os ids gerados. `python tools/server-check.py` confere tudo pela API.
+
 ## Estrutura
 
 | caminho | o que é |
@@ -118,6 +143,7 @@ Antes de carregar, o `king` confere a VRAM livre e recusa subir sem 1,5 GiB de f
 | `crates/king-tok` | tokenizer BPE a partir do GGUF e formato de chat |
 | `crates/king-cuda` | FFI própria para o driver API (`nvcuda.dll`) e `build.rs` que compila `kernels/*.cu` |
 | `crates/king-model` | forward: CUDA graph (`forward/fast.rs`) e King Engine (`forward/fast/s6.rs`) |
+| `crates/king-server` | servidor HTTP (OpenAI e Anthropic) |
 | `tools/bwtest` | mede a banda (884 GB/s) e o custo de sincronização |
 | `tools/golden` | dump de tensores intermediários do llama.cpp, usado como referência |
 
@@ -135,6 +161,7 @@ O plano e o histórico de medições estão em [`PLAN.md`](PLAN.md). O forward p
 - [x] Kernels também para RTX 5090 (sm_120); o King Engine lá ainda usa o layout de 82 SMs
 - [x] Indexer QSA no King Engine (atenção esparsa acima de 2048 tokens; `QR_QSA=0` desliga)
 - [x] Prefill em lote com MMQ (tensor cores int8): 2133 t/s em pp512, ~55 % do llama.cpp
+- [x] Servidor OpenAI/Anthropic com cache de prompt (`king-server`)
 - [ ] King Engine como padrão
 
 MTP foi testado e descartado: no verify com T=2 cada token traz 8 experts distintos, o passo custa

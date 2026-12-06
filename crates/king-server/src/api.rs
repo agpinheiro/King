@@ -134,7 +134,10 @@ fn strings(v: Option<&Value>) -> Vec<String> {
     }
 }
 
-fn effort_of(s: &str) -> Result<Effort, String> {
+/// Esforco de raciocinio quando o pedido nao diz nenhum (`--reasoning` do king-server; sem ele, `High`).
+pub static DEFAULT_EFFORT: std::sync::OnceLock<Effort> = std::sync::OnceLock::new();
+
+pub fn effort_of(s: &str) -> Result<Effort, String> {
     Ok(match s {
         "off" | "none" | "minimal" => Effort::Off,
         "low" => Effort::Low,
@@ -180,7 +183,7 @@ pub fn parse_openai(text: &str) -> Result<Parsed, String> {
             if t.get("function").is_some() { json!({"type": "function", "function": t["function"]}) } else { json!({"type": "function", "function": t}) }
         }).collect()
     };
-    let mut effort = match b.get("reasoning_effort").and_then(Value::as_str) { Some(s) => effort_of(s)?, None => Effort::High };
+    let mut effort = match b.get("reasoning_effort").and_then(Value::as_str) { Some(s) => effort_of(s)?, None => *DEFAULT_EFFORT.get().unwrap_or(&Effort::High) };
     if b.pointer("/chat_template_kwargs/enable_thinking") == Some(&Value::Bool(false)) { effort = Effort::Off; }
     if let Some(s) = b.pointer("/chat_template_kwargs/reasoning_effort").and_then(Value::as_str) { effort = effort_of(s)?; }
     let tj: Vec<String> = tools.iter().map(pyjson).collect();

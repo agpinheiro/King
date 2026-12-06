@@ -6,6 +6,7 @@
 //! `timings` por token e o fim do raciocinio por `/v1/chat/completions/control`.
 //!
 //! king-server [--model GGUF] [--ctx 32768] [--kv q4_0|f16] [--host 127.0.0.1] [--port 8090] [--alias king]
+//!             [--reasoning off|low|high|xhigh]  (esforco quando o pedido nao diz; o pedido ainda manda)
 mod api;
 mod sample;
 mod ui;
@@ -316,6 +317,7 @@ fn main() -> Res<()> {
             "--host" => host = v()?,
             "--port" => port = v()?.parse().map_err(|_| "--port")?,
             "--alias" => alias = v()?,
+            "--reasoning" => { let e = api::effort_of(&v()?).map_err(|_| "--reasoning off|low|high|xhigh")?; api::DEFAULT_EFFORT.set(e).ok(); }
             // SAFETY: ainda single-thread; o Model le QR_KV ao criar os caches.
             "--kv" => unsafe { std::env::set_var("QR_KV", v()?) },
             _ => return Err(format!("argumento desconhecido {k}")),

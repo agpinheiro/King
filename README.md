@@ -141,7 +141,8 @@ de imagem/áudio (o King é só texto), ferramentas e MCP do servidor, streams r
 resposta.
 Um modelo, batch 1, pedidos em fila; o decode vai pelo King Engine, como no `king` (`QR_MK=0` troca pelo graph).
 Flags: `--model`, `--ctx` (32768), `--kv q4_0|f16` (q4_0; f16 em ctx 32768 deixa só ~1,4 GiB de VRAM livre), `--host` (127.0.0.1), `--port` (8090), `--alias` (`king`, o nome
-em `/v1/models`).
+em `/v1/models`), `--reasoning off|low|high|xhigh` (esforço de raciocínio quando o pedido não diz nenhum; padrão
+`high`).
 
 - Raciocínio sai em `reasoning_content` (OpenAI) ou num bloco `thinking` (Anthropic). Esforço por `reasoning_effort`
   (`off`, `low`, `high`, `xhigh`; padrão `high`) ou `chat_template_kwargs.enable_thinking: false`; no Anthropic,

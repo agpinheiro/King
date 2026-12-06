@@ -43,15 +43,15 @@ Contexto longo (mediana ms/token, King Engine × graph):
 | King Engine | 5,56 | 6,23 | 6,01 | 6,22 | 7,3–7,5 |
 | graph | 10,57 | 14,65 | 17,72 | — | — |
 
-Prefill em lote (tensor cores int8, kernels MMQ portados do llama.cpp; t/s, mesma sessão):
+Prefill em lote (MMQ int8 e flash-attention em tensor core, portados do llama.cpp; t/s, mesma sessão):
 
 | prompt | King | llama.cpp (`llama-bench -lm none`) |
 |---|---|---|
-| 512 | 2133 | 3881 |
-| 4096 | 1826 | 3971 |
-| 32k | 1669 | 3093 |
+| 512 | 3045 | 3960 |
+| 4096 | 3073 | 3952 |
+| 32k | 2835 | 3402 |
 
-Um prompt de 96k tokens entra em 103 s, e o recall da primeira página continua correto.
+Um prompt de 96k tokens entra em 79 s, e o recall da primeira página continua correto.
 
 Qualidade: PPL (ctx 4096) de 4,4626 no King Engine int8 e 4,4818 no graph. Contra o llama.cpp, o
 KLD médio é 0,009, o mesmo piso que o llama.cpp tem entre o próprio batched e o batch 1.
@@ -170,7 +170,7 @@ O plano e o histórico de medições estão em [`PLAN.md`](PLAN.md). O forward p
   King Engine, PPL +0,16 % (ctx 1k) / +0,59 % (ctx 4k), 1–2 % mais lento
 - [x] Kernels também para RTX 5090 (sm_120); o King Engine lá ainda usa o layout de 82 SMs
 - [x] Indexer QSA no King Engine (atenção esparsa acima de 2048 tokens; `QR_QSA=0` desliga)
-- [x] Prefill em lote com MMQ (tensor cores int8): 2133 t/s em pp512, ~55 % do llama.cpp
+- [x] Prefill em lote com MMQ e flash-attention em tensor core: ~3.000 t/s, 77–83 % do llama.cpp
 - [x] Servidor OpenAI/Anthropic com cache de prompt (`king-server`)
 - [x] King Engine como padrão (o CUDA graph fica como alternativa, `QR_MK=0`)
 

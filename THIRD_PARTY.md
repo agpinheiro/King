@@ -12,11 +12,14 @@ tile layouts and the activation quantization are those of llama.cpp.
 softmax with P repacked from the S accumulators into A fragments). It was rewritten for King's case (D = 256, GQA 8,
 one warp per token pair, f16 or Hadamard-rotated q4_0 KV, QSA cell lists), under the same license.
 
-`crates/king-server/ui/` is the built web UI of llama.cpp (`tools/ui`, a SvelteKit app; upstream commit 8b8de44c2),
-gzip-compressed and embedded in `king-server`. It is unmodified except that `index.html` no longer links the Apple
-splash screens, the touch icon and the PWA manifest, which were left out together with the service worker
-(`king-server` serves its own no-op `sw.js`). To refresh it, gzip (`gzip -9 -n`) the same files from a new
-`build/tools/ui/dist/` and update the hashed bundle names in `crates/king-server/src/ui.rs`.
+`crates/king-server/ui/` is the built web UI of llama.cpp ("Llama Chat", `ui/apps/chat`, a SvelteKit app; build
+`b12994`, taken from `build/ui/apps/chat/dist/`), gzip-compressed and embedded in `king-server`. It is unmodified except
+that `index.html` no longer links the Apple splash screens, the touch icon and the PWA manifest, which were left out
+together with the PWA icons and the UI's service workers (`king-server` serves its own no-op worker at
+`service-worker.js` and at the older `sw.js`). To refresh it, build the UI in llama.cpp and run
+`tools/ui-refresh.sh <llama.cpp>/build/ui/apps/chat/dist`: it replaces `crates/king-server/ui/` (`gzip -9 -n`, the same
+files left out, the same lines stripped from `index.html`), and `crates/king-server/build.rs` generates the asset table
+from whatever is there.
 
 ```
 MIT License

@@ -135,10 +135,12 @@ curl localhost:8090/v1/chat/completions -d '{"messages":[{"role":"user","content
 ```
 
 `/v1/chat/completions` (OpenAI) e `/v1/messages` (Anthropic), stream e não-stream, mais `/health`, `/props` e `/v1/models`.
-Em `http://127.0.0.1:8090/` fica a web UI do llama.cpp, embutida no binário (2,9 MB em gzip): conversa, raciocínio,
-velocidade ao vivo, progresso do prompt e o botão de pular o raciocínio (`/v1/chat/completions/control`). Fora: anexos
-de imagem/áudio (o King é só texto), ferramentas e MCP do servidor, streams retomáveis, `/slots` e o "continuar" de uma
-resposta.
+Em `http://127.0.0.1:8090/` fica a web UI do llama.cpp (Llama Chat, build b12994), embutida no binário (2,7 MB em
+gzip): conversa, raciocínio com o menu de esforço (Off, Low, High, XHigh; o `/props` anuncia os níveis em
+`chat_template_caps` e a UI manda `reasoning_effort`), velocidade ao vivo, progresso do prompt e o botão de pular o
+raciocínio (`/v1/chat/completions/control`). Fora: anexos de imagem/áudio (o King é só texto), ferramentas do servidor e
+o proxy CORS do MCP, streams retomáveis, `/slots` e o "continuar" de uma resposta. Para trocar a UI por um build novo:
+`tools/ui-refresh.sh` (veja THIRD_PARTY.md).
 Um modelo, batch 1, pedidos em fila; o decode vai pelo King Engine, como no `king` (`QR_MK=0` troca pelo graph).
 Flags: `--model`, `--ctx` (32768), `--kv q4_0|f16` (q4_0; f16 em ctx 32768 deixa só ~1,4 GiB de VRAM livre), `--host` (127.0.0.1), `--port` (8090), `--alias` (`king`, o nome
 em `/v1/models`), `--reasoning off|low|high|xhigh` (esforço de raciocínio quando o pedido não diz nenhum; padrão

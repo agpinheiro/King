@@ -535,6 +535,14 @@ pub fn props(i: &Info) -> Value {
         "ui": true,
         "ui_settings": {},
         "chat_template": i.template,
+        // o que o llama-server diz deste template; a UI monta o menu de raciocinio com `reasoning_effort_levels` e manda
+        // `reasoning_effort` (sem eles, so `thinking_budget_tokens`). O King aceita os rejeitados como sinonimos (`effort_of`).
+        "chat_template_caps": {
+            "supports_object_arguments": true, "supports_parallel_tool_calls": true, "supports_preserve_reasoning": true,
+            "supports_reasoning_effort": true, "supports_string_content": true, "supports_system_role": true,
+            "supports_tool_calls": true, "supports_tools": true, "supports_typed_content": true,
+            "reasoning_effort_levels": ["low", "high", "xhigh"], "reasoning_effort_rejected": ["minimal", "medium", "max"],
+        },
         "bos_token": i.bos,
         "eos_token": i.eos,
         "build_info": concat!("king-server ", env!("CARGO_PKG_VERSION")),
@@ -657,6 +665,15 @@ If you choose to call a function, use exactly this format:\n<tool_call>\n<functi
             "timings_per_token": true, "model": "king"}"#).unwrap();
         assert_eq!((p.stream, p.per_token, p.req.progress, p.req.max_tokens, p.req.think_budget), (true, true, true, None, Some(512)));
         assert_eq!((p.req.params.top_k, p.req.params.repeat_last_n), (40, usize::MAX));
+        // a UI nova (b12994) manda so o que mudou dos padroes, e o esforco do menu em `reasoning_effort` (capturado no Edge)
+        for e in ["low", "high", "xhigh"] {
+            let p = parse_openai(&format!(r#"{{"messages":[{{"content":"oi","role":"user"}}],"return_progress":true,"sse_ping_interval":1,
+                "stream":true,"reasoning_format":"auto","chat_template_kwargs":{{"enable_thinking":true}},"reasoning_effort":"{e}",
+                "reasoning_control":true,"backend_sampling":false,"timings_per_token":true}}"#)).unwrap();
+            assert!(p.req.prompt.starts_with(&format!("<|im_start|>system
+Reasoning effort is set to {e}.<|im_end|>")), "{}", p.req.prompt);
+            assert_eq!((p.req.max_tokens, p.req.think_budget), (None, None));
+        }
         // pre-encode: so o prompt; sem stream nao ha progresso
         let p = parse_openai(r#"{"messages": [{"role": "user", "content": "oi"}], "n_predict": 0, "stream": false, "return_progress": true}"#).unwrap();
         assert_eq!((p.req.max_tokens, p.req.progress), (Some(0), false));
@@ -689,6 +706,12 @@ If you choose to call a function, use exactly this format:\n<tool_call>\n<functi
         assert_eq!(p["modalities"], json!({"vision": false, "video": false, "audio": false}));
         assert_eq!(p["default_generation_settings"]["params"]["top_k"], 40);
         assert!(p["chat_template"].as_str().unwrap().contains("<think>") && p.get("role").is_none());
+        assert_eq!(p["chat_template_caps"]["reasoning_effort_levels"], json!(["low", "high", "xhigh"]));
+        assert_eq!(p["chat_template_caps"]["supports_reasoning_effort"], json!(true));
+        // cada nivel anunciado (e cada rejeitado) e aceito por `reasoning_effort`
+        for l in p["chat_template_caps"]["reasoning_effort_levels"].as_array().unwrap().iter().chain(p["chat_template_caps"]["reasoning_effort_rejected"].as_array().unwrap()) {
+            assert!(effort_of(l.as_str().unwrap()).is_ok(), "{l}");
+        }
         let m = models(&i, 5);
         assert_eq!((m["data"][0]["id"].clone(), m["data"][0]["meta"]["n_ctx_train"].clone()), (json!("king"), json!(262144)));
         assert_eq!(m["data"][0]["architecture"]["input_modalities"], json!(["text"]));

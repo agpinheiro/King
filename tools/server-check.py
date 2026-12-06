@@ -238,18 +238,18 @@ def ui():
         st, ty, d = get("/" + r)
         assert st == 200, (r, st)
         print(f"  /{r}: {st} {ty} {len(d)} bytes")
-        if r.endswith(".js"):
-            # o que o bundle busca sozinho: favicons do tema, sw.js, build.json, _app/version.json (o pdf.worker.mjs so com
-            # anexo de PDF, e o dist do llama.cpp tambem nao o traz)
-            more = set(re.findall(r'(favicon(?:-dark)?\.(?:ico|svg)|\./sw\.js|/_app/version\.json|/build\.json)', d.decode()))
-            for m in sorted(more):
-                st2, ty2, d2 = get("/" + m.lstrip("./"))
-                assert st2 == 200, (m, st2)
-                print(f"  {m} (do bundle): {st2} {ty2} {len(d2)} bytes")
+    # o que a UI busca sozinha: favicons do tema, o service worker (o sw.js e o nome dos builds anteriores), config.json,
+    # build.json e _app/version.json (o pdf.worker.mjs so com anexo de PDF)
+    for m in ["favicon-dark.ico", "favicon-dark.svg", "service-worker.js", "sw.js", "config.json", "build.json", "_app/version.json"]:
+        st2, ty2, d2 = get("/" + m)
+        assert st2 == 200, (m, st2)
+        print(f"  /{m}: {st2} {ty2} {len(d2)} bytes")
+    assert get("/manifest.webmanifest")[0] == 404
     st, _, d = get("/props?autoload=false")
     p = json.loads(d)
     assert st == 200 and p["total_slots"] == 1 and p["default_generation_settings"]["n_ctx"] > 0 and p["modalities"]["vision"] is False
     assert "<think>" in p["chat_template"], "a UI detecta o raciocinio pelo template"
+    assert p["chat_template_caps"]["reasoning_effort_levels"] == ["low", "high", "xhigh"], "o menu de raciocinio da UI"
     print(f"  /props: n_ctx {p['default_generation_settings']['n_ctx']}, alias {p['model_alias']}, build {p['build_info']}, "
           f"template {len(p['chat_template'])} chars")
     st, _, d = get("/v1/models")

@@ -43,6 +43,16 @@ Contexto longo (mediana ms/token, King Engine × graph):
 | King Engine | 5,56 | 6,23 | 6,01 | 6,22 | 7,3–7,5 |
 | graph | 10,57 | 14,65 | 17,72 | — | — |
 
+Prefill em lote (tensor cores int8, kernels MMQ portados do llama.cpp; t/s, mesma sessão):
+
+| prompt | King | llama.cpp (`llama-bench -lm none`) |
+|---|---|---|
+| 512 | 2133 | 3881 |
+| 4096 | 1826 | 3971 |
+| 32k | 1669 | 3093 |
+
+Um prompt de 96k tokens entra em 103 s, e o recall da primeira página continua correto.
+
 Qualidade: PPL (ctx 4096) de 4,4626 no King Engine int8 e 4,4818 no graph. Contra o llama.cpp, o
 KLD médio é 0,009, o mesmo piso que o llama.cpp tem entre o próprio batched e o batch 1.
 
@@ -93,6 +103,7 @@ $K --ppl texto.txt --ctx 4096
 | `QR_MK=2` | liga o King Engine (sem ela roda o CUDA graph) |
 | `QR_S6_X8R=1` | vetor de entrada em int8 nas linhas Q8_0 (`dp4a`) |
 | `QR_KV=q4_0` | KV cache em q4_0 com rotação de Hadamard (o mesmo que `--kv q4_0`) |
+| `QR_PREFILL=0` / `QR_MMQ=0` | prefill token a token / prefill em lote sem MMQ |
 | `QR_CUDA_ARCHS` | arquiteturas compiladas, padrão `86,120` (3090 e 5090); `86` compila na metade do tempo |
 
 O modelo é o GGUF em dois shards: o segundo guarda a tabela PLE, lida do disco via mmap com prefetch.
@@ -122,7 +133,8 @@ O plano e o histórico de medições estão em [`PLAN.md`](PLAN.md). O forward p
 - [x] KV cache q4_0 com rotação de Hadamard (`--kv q4_0`): contexto de ~63k (f16) para ~216k no
   King Engine, PPL +0,16 % (ctx 1k) / +0,59 % (ctx 4k), 1–2 % mais lento
 - [x] Kernels também para RTX 5090 (sm_120); o King Engine lá ainda usa o layout de 82 SMs
-- [ ] Indexer QSA (a atenção é densa nos dois caminhos)
+- [x] Indexer QSA no King Engine (atenção esparsa acima de 2048 tokens; `QR_QSA=0` desliga)
+- [x] Prefill em lote com MMQ (tensor cores int8): 2133 t/s em pp512, ~55 % do llama.cpp
 - [ ] King Engine como padrão
 
 MTP foi testado e descartado: no verify com T=2 cada token traz 8 experts distintos, o passo custa
@@ -130,4 +142,5 @@ MTP foi testado e descartado: no verify com T=2 cada token traz 8 experts distin
 
 ## Licença
 
-MIT — veja [`LICENSE`](LICENSE).
+MIT — veja [`LICENSE`](LICENSE). `kernels/mmq.cu` é derivado do ggml/llama.cpp (MIT); o aviso está em
+[`THIRD_PARTY.md`](THIRD_PARTY.md).

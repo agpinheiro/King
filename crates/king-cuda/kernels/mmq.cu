@@ -261,7 +261,7 @@ static __device__ __forceinline__ void load_tiles_iq4_xs(const char* w, int* x_t
 template <int J> static constexpr __device__ int rows_per_warp() { return J >= 48 && J % 16 == 0 ? 32 : 16; }
 
 template <int J, bool DS4>
-static __device__ __forceinline__ void vec_dot_q8_0_q8_1_mma(const int* __restrict__ x, const int* __restrict__ y, float* __restrict__ sum, const int k00) {
+static __device__ __forceinline__ void vec_dot_q8_0_q8_1_mma(const int* __restrict__ x, const int* __restrict__ y, float* __restrict__ sum, const int k00, const int jmax) {
     typedef tile<16, 8> tile_A;
     typedef tile<8, 8> tile_B;
     typedef tile<16, 8> tile_C;
@@ -294,6 +294,7 @@ static __device__ __forceinline__ void vec_dot_q8_0_q8_1_mma(const int* __restri
     }
 #pragma unroll
     for (int j0 = 0; j0 < J; j0 += ntx * tile_C::J) {
+        if (j0 >= jmax) break;  // colunas alem das do tile: sem mma
 #pragma unroll
         for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QI8_0) {
             tile_B B;
@@ -316,7 +317,7 @@ static __device__ __forceinline__ void vec_dot_q8_0_q8_1_mma(const int* __restri
 }
 
 template <int J>
-static __device__ __forceinline__ void vec_dot_q8_1_q8_1_mma(const int* __restrict__ x, const int* __restrict__ y, float* __restrict__ sum, const int k00) {
+static __device__ __forceinline__ void vec_dot_q8_1_q8_1_mma(const int* __restrict__ x, const int* __restrict__ y, float* __restrict__ sum, const int k00, const int jmax) {
     typedef tile<16, 8> tile_A;
     typedef tile<8, 8> tile_B;
     typedef tile<16, 8> tile_C;
@@ -348,6 +349,7 @@ static __device__ __forceinline__ void vec_dot_q8_1_q8_1_mma(const int* __restri
     }
 #pragma unroll
     for (int j0 = 0; j0 < J; j0 += ntx * tile_C::J) {
+        if (j0 >= jmax) break;  // colunas alem das do tile: sem mma
 #pragma unroll
         for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QI8_1) {
             tile_B B;
@@ -373,7 +375,7 @@ static __device__ __forceinline__ void vec_dot_q8_1_q8_1_mma(const int* __restri
 }
 
 template <int J>
-static __device__ __forceinline__ void vec_dot_q6_K_q8_1_mma(const int* __restrict__ x, const int* __restrict__ y, float* __restrict__ sum, const int k00) {
+static __device__ __forceinline__ void vec_dot_q6_K_q8_1_mma(const int* __restrict__ x, const int* __restrict__ y, float* __restrict__ sum, const int k00, const int jmax) {
     typedef tile<16, 4> tile_A;
     typedef tile<8, 4> tile_B;
     typedef tile<16, 8> tile_C;
@@ -416,6 +418,7 @@ static __device__ __forceinline__ void vec_dot_q6_K_q8_1_mma(const int* __restri
     }
 #pragma unroll
     for (int j0 = 0; j0 < J; j0 += ntx * tile_C::J) {
+        if (j0 >= jmax) break;
         float tmp[ntx][tile_C::ne] = {{0.0f}};
 #pragma unroll
         for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += 8) {
@@ -449,15 +452,15 @@ static __device__ __forceinline__ void vec_dot_q6_K_q8_1_mma(const int* __restri
 // ------------------------------------------------------------------------------------------ kernel (mmq.cuh)
 template <int TY> struct T_;
 template <> struct T_<8>  { template <int J> static __device__ __forceinline__ void load(const char* w, int* t, int r, int im, int ur, int kb) { load_tiles_q8_0(w, t, r, im, ur, kb); }
-                            template <int J> static __device__ __forceinline__ void dot(const int* x, const int* y, float* s, int k) { vec_dot_q8_0_q8_1_mma<J, false>(x, y, s, k); } };
+                            template <int J> static __device__ __forceinline__ void dot(const int* x, const int* y, float* s, int k, int jm) { vec_dot_q8_0_q8_1_mma<J, false>(x, y, s, k, jm); } };
 template <> struct T_<23> { template <int J> static __device__ __forceinline__ void load(const char* w, int* t, int r, int im, int ur, int kb) { load_tiles_iq4_xs(w, t, r, im, ur, kb); }
-                            template <int J> static __device__ __forceinline__ void dot(const int* x, const int* y, float* s, int k) { vec_dot_q8_0_q8_1_mma<J, false>(x, y, s, k); } };
+                            template <int J> static __device__ __forceinline__ void dot(const int* x, const int* y, float* s, int k, int jm) { vec_dot_q8_0_q8_1_mma<J, false>(x, y, s, k, jm); } };
 template <> struct T_<12> { template <int J> static __device__ __forceinline__ void load(const char* w, int* t, int r, int im, int ur, int kb) { load_tiles_q4_K(w, t, r, im, ur, kb); }
-                            template <int J> static __device__ __forceinline__ void dot(const int* x, const int* y, float* s, int k) { vec_dot_q8_1_q8_1_mma<J>(x, y, s, k); } };
+                            template <int J> static __device__ __forceinline__ void dot(const int* x, const int* y, float* s, int k, int jm) { vec_dot_q8_1_q8_1_mma<J>(x, y, s, k, jm); } };
 template <> struct T_<13> { template <int J> static __device__ __forceinline__ void load(const char* w, int* t, int r, int im, int ur, int kb) { load_tiles_q5_K(w, t, r, im, ur, kb); }
-                            template <int J> static __device__ __forceinline__ void dot(const int* x, const int* y, float* s, int k) { vec_dot_q8_1_q8_1_mma<J>(x, y, s, k); } };
+                            template <int J> static __device__ __forceinline__ void dot(const int* x, const int* y, float* s, int k, int jm) { vec_dot_q8_1_q8_1_mma<J>(x, y, s, k, jm); } };
 template <> struct T_<14> { template <int J> static __device__ __forceinline__ void load(const char* w, int* t, int r, int im, int ur, int kb) { load_tiles_q6_K(w, t, r, im, ur, kb); }
-                            template <int J> static __device__ __forceinline__ void dot(const int* x, const int* y, float* s, int k) { vec_dot_q6_K_q8_1_mma<J>(x, y, s, k); } };
+                            template <int J> static __device__ __forceinline__ void dot(const int* x, const int* y, float* s, int k, int jm) { vec_dot_q6_K_q8_1_mma<J>(x, y, s, k, jm); } };
 
 // write_back_mma: a coluna j vai para dst[ids[j]*ldd + linha] (ids[j] < 0: pula); perm4 != 0 desfaz a permutacao do
 // hc_up fundido (linha e*4+s do peso = linha s*perm4+e da saida).
@@ -469,6 +472,7 @@ static __device__ __forceinline__ void write_back(const float* __restrict__ sum,
     const int i0 = (threadIdx.y / ntx) * (ntx * tile_C::I);
 #pragma unroll
     for (int j0 = 0; j0 < J; j0 += ntx * tile_C::J) {
+        if (j0 >= j_sup) break;
 #pragma unroll
         for (int n = 0; n < ntx; ++n) {
 #pragma unroll
@@ -522,6 +526,7 @@ static __device__ __forceinline__ void mmq_body(const char* __restrict__ w, long
     float sum[J * MMQ_I / (NWARPS * WARP)] = {0.0f};
     constexpr int sz = sizeof(block_q8_1_mmq) / sizeof(int);
     const int* yb = y + col_low * sz;
+    const int yl = min(J, (j_sup + 15) & ~15) * MMQ_TILE_Y_K;  // ints do y lidos: colunas do tile, de 16 em 16
     for (int kit = k0; kit < k1; ++kit) {
         const int kb0 = kit * blocks_per_iter;
         T_<TY>::template load<J>(w, tile_x, row0, i_max, u_row, kb0);
@@ -530,22 +535,22 @@ static __device__ __forceinline__ void mmq_body(const char* __restrict__ w, long
 #pragma unroll
             for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += NWARPS * WARP) {
                 const int l = l0 + tid;
-                if (l0 + NWARPS * WARP <= J * MMQ_TILE_Y_K || l < J * MMQ_TILE_Y_K) tile_y[l] = by0[l];
+                if (l < yl) tile_y[l] = by0[l];
             }
         }
         __syncthreads();
-        T_<TY>::template dot<J>(tile_x, tile_y, sum, 0);
+        T_<TY>::template dot<J>(tile_x, tile_y, sum, 0, j_sup);
         __syncthreads();
         {
             const int* by0 = yb + (long long)ycols * ((kb0 * QK / QK8_1_MMQ) * sz + sz);
 #pragma unroll
             for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += NWARPS * WARP) {
                 const int l = l0 + tid;
-                if (l0 + NWARPS * WARP <= J * MMQ_TILE_Y_K || l < J * MMQ_TILE_Y_K) tile_y[l] = by0[l];
+                if (l < yl) tile_y[l] = by0[l];
             }
         }
         __syncthreads();
-        T_<TY>::template dot<J>(tile_x, tile_y, sum, MMQ_TILE_NE_K);
+        T_<TY>::template dot<J>(tile_x, tile_y, sum, MMQ_TILE_NE_K, j_sup);
         __syncthreads();
     }
     if (S > 1) write_back<J>(sum, ids, tmp + (long long)z * ncols * rows, rows, row0, i_max, j_sup, 0);

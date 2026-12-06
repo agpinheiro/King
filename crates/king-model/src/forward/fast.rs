@@ -42,7 +42,10 @@ const OFF_ERR: usize = OFF_FLAG + 4;
 const OFF_PSEQ: usize = OFF_ERR + 4;
 const OFF_PROWS: usize = (OFF_PSEQ + 4).next_multiple_of(16);
 const PROWS_BYTES: usize = 16 * 72;
-const STAGE_BYTES: usize = OFF_PROWS + PROWS_BYTES;
+/// A linha do `token_embd` do token (King Engine sem a tabela residente, `embed_src`): sobe dali para `erow` numa copia
+/// assincrona de verdade (de memoria paginavel o WDDM cobrava ~15-20 us por copia).
+const OFF_EROW: usize = (OFF_PROWS + PROWS_BYTES).next_multiple_of(16);
+const STAGE_BYTES: usize = OFF_EROW + EROW;
 /// Blocos do argmax multi-bloco.
 const ARGMAX_G: u32 = 96;
 const QKV_ROWS: usize = 8192 + 512 + 512;
@@ -88,7 +91,10 @@ impl FastW {
         if let Some(t) = &self.tbl { return Ok((t.ptr, tokp, self.vocab as i32)); }
         // fora do vocabulario o kernel le a linha 0; aqui tambem
         let t = if (tok as usize) < self.vocab { tok as usize } else { 0 };
-        s.copy_htod(&self.erow, &raw[t * EROW..(t + 1) * EROW]).map_err(e)?;
+        // SAFETY: area pinned com STAGE_BYTES; o passo anterior sincronizou, nenhuma copia pendente le esta parte.
+        let dst = unsafe { std::slice::from_raw_parts_mut(self.stage.as_ptr().add(OFF_EROW), EROW) };
+        dst.copy_from_slice(&raw[t * EROW..(t + 1) * EROW]);
+        s.copy_htod(&self.erow, dst).map_err(e)?;
         Ok((self.erow.ptr, self.zi.ptr, 1))
     }
     /// Libera o `wait_flag` do graph B: o `ple_embd` na area ja esta escrito.

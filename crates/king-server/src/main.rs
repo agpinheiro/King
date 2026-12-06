@@ -250,10 +250,10 @@ fn main() -> Res<()> {
     let sp = [id("<think>")?, id("</think>")?, id("<tool_call>")?, id("</tool_call>")?];
 
     // pre-voo, como o `king`: pesos + KV (10 camadas) + indexer QSA + 1,5 GiB de folga; mais as copias por colunas do King
-    // Engine (~560 MiB), o retrato do estado (~64 MiB) e o workspace do prefill (~210 MiB a T = 512)
+    // Engine (~560 MiB), o retrato do estado (~64 MiB) e o workspace do prefill (~340 MiB a T = 1024)
     let kvt = king_model::attn::KvType::from_env()?;
     let qsa = std::env::var("QR_QSA").map_or(true, |v| v != "0") && ctx > 2048 && std::env::var("QR_MK").map_or(true, |v| v != "0");
-    let need = resident_bytes(&g) + (ctx as u64) * (10 * kvt.token_bytes() as u64 + if qsa { 640 } else { 0 }) + (64 << 20) + (3 << 29) + ((560 + 64 + 210) << 20);
+    let need = resident_bytes(&g) + (ctx as u64) * (10 * kvt.token_bytes() as u64 + if qsa { 640 } else { 0 }) + (64 << 20) + (3 << 29) + ((560 + 64 + 350) << 20);
     let dev = king_cuda::Device::new().map_err(|e| e.to_string())?;
     let (free, total) = dev.mem_info().map_err(|e| e.to_string())?;
     eprintln!("VRAM livre {} MiB de {} MiB; precisa de {} MiB (ctx {ctx}, KV {kvt:?})", free >> 20, total >> 20, need >> 20);
@@ -271,7 +271,7 @@ fn main() -> Res<()> {
     let free = m.free_vram()?;
     eprintln!("carga {:.1} s; caminho {}; VRAM livre {} MiB", t0.elapsed().as_secs_f64(),
         if m.mk_level() == 2 { "King Engine" } else { "graph" }, free >> 20);
-    if free < (1536 + 210) << 20 { return Err(format!("sobram {} MiB de VRAM; o minimo e 1536 + o workspace do prefill (210)", free >> 20)); }
+    if free < (1536 + 350) << 20 { return Err(format!("sobram {} MiB de VRAM; o minimo e 1536 + o workspace do prefill (350)", free >> 20)); }
     let lg = PinnedBuf::new(VOCAB * 4).map_err(|e| e.to_string())?;
     let mut eng = Engine { m, tok, snap, lg, cand: Vec::new(), ctx, stops, sp };
 

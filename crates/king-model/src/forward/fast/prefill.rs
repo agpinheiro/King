@@ -1,4 +1,4 @@
-//! Prefill em lote: o prompt entra em blocos de T tokens (QR_PREFILL_T, padrao 512) em vez de um `decode` por token.
+//! Prefill em lote: o prompt entra em blocos de T tokens (QR_PREFILL_T, padrao e teto 1024) em vez de um `decode` por token.
 //!
 //! Por bloco, camada a camada, o forward de um token (`flayer` do fast.rs) com T colunas:
 //! - densos, HC, shared e experts em MMQ (`crate::mmq`, tensor cores int8 portados do llama.cpp; experts em tiles de ate J
@@ -136,7 +136,7 @@ impl<'g> Model<'g> {
             if fw.s6.get().is_none() { let k = self.s6_build(fw)?; let _ = fw.s6.set(k); }
             fw.s6.get().unwrap().qsa
         } else { false };
-        let tmax = std::env::var("QR_PREFILL_T").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(512).clamp(1, 512);
+        let tmax = std::env::var("QR_PREFILL_T").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1024).clamp(1, 1024);
         let w = Ws::new(tmax.min(toks.len()), qsa.then_some(max_ctx))?;
         let mut last = 0u32;
         let mut p = 0;

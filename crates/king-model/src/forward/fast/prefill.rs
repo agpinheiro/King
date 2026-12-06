@@ -1,7 +1,7 @@
 //! Prefill em lote: o prompt entra em blocos de T tokens (QR_PREFILL_T, padrao 512) em vez de um `decode` por token.
 //!
 //! Por bloco, camada a camada, o forward de um token (`flayer` do fast.rs) com T colunas:
-//! - densos, HC, shared e experts em MMQ (`crate::mmq`, tensor cores int8 portados do llama.cpp; experts em grupos de 16
+//! - densos, HC, shared e experts em MMQ (`crate::mmq`, tensor cores int8 portados do llama.cpp; experts em tiles de ate J
 //!   pares por expert); `QR_MMQ=0` volta ao `Fast::gemv_t` / `group4`. Roteador F32 em `pf_sgemm_nt`;
 //! - GDN: `gdn_decode_t` (a recorrencia de T tokens dentro do kernel);
 //! - atencao: `prep_t` grava K/V das T posicoes, depois `pf_fa` (prefill.cu): flash-attention causal com mma f16, um warp por
@@ -47,8 +47,13 @@ fn mmq_on() -> bool { std::env::var("QR_MMQ").map_or(true, |v| v != "0") }
 /// Maior K dos matmuls densos do prefill (hc_down: 8192) e teto das parciais do split-K (floats).
 const MMQ_KMAX: usize = R_LEN;
 const MMQ_TMP: usize = 4 << 20;
-/// Colunas por grupo de expert no MMQ (largura J dos kernels IQ4_XS/Q4_K; `QR_MOE_G` = 16, 32 ou 64).
-fn moe_g() -> usize { std::env::var("QR_MOE_G").ok().and_then(|v| v.parse().ok()).filter(|g| matches!(g, 16 | 32 | 64)).unwrap_or(16) }
+/// Colunas por tile de expert no MMQ (largura J dos kernels IQ4_XS/Q4_K): ~2x a media de pares por expert, de 16 a 64.
+/// O custo de um tile e quase todo a conversao do peso para int8 na smem, entao colunas vazias saem baratas e o que
+/// conta e um tile por expert; J = 128 ja perde nos mma. `QR_MOE_G` = 16, 32, 64 ou 128 fixa.
+fn moe_g(npair: usize) -> usize {
+    let auto = match npair / N_EXPERT { 0..=8 => 16, 9..=16 => 32, _ => 64 };
+    std::env::var("QR_MOE_G").ok().and_then(|v| v.parse().ok()).filter(|g| matches!(g, 16 | 32 | 64 | 128)).unwrap_or(auto)
+}
 
 /// Buffers de um bloco de T tokens (f32 salvo indicado). `big` [T][20480] e `bb` [T][8192] sao reaproveitados por fase:
 /// big = qkvz | qkv ; (conv | q_normed+q_rope | gate do hc nao fundido), depois saida dos experts, e key/value da PLE;
@@ -60,9 +65,9 @@ struct Ws {
     lg: DevBuf, out: DevBuf,
     /// MMQ: ativacao quantizada (block_q8_1_mmq, K ate MMQ_KMAX) e parciais do split-K.
     mmq: Option<(DevBuf, DevBuf)>,
-    /// Experts em MMQ: gid [G], gcol [MOE_G*G], ng [1], y do gate-up [2048 x MOE_G*G], Y gate;up [MOE_G*G][1024], y do down
-    /// [512 x MOE_G*G], com G = 8T/MOE_G + 256 grupos no maximo.
-    mgrp: Option<(DevBuf, DevBuf, DevBuf, DevBuf, DevBuf, DevBuf, usize)>,
+    /// Experts em MMQ (`Mmq::group`): gid e gcl [G], gcol [8T], ng [1], y do gate-up [2048 x 8T], Y gate;up [8T][1024],
+    /// y do down [512 x 8T], com G = max_tiles(8T, 16) tiles no maximo.
+    mgrp: Option<[DevBuf; 7]>,
     /// QSA: IX [T][640], qi [T][512], kr [T][128], chaves u32 [TS][scs], celulas i32 [T][CLMAX], ncl i32 [T].
     ix: Option<(DevBuf, DevBuf, DevBuf, DevBuf, DevBuf, DevBuf, usize)>,
     /// Experts agrupados (QR_PF_GROUP != 0): gid [G], gcol [4G], ng [1], X [4G][2048] (entrada do gate-up e saida do down),
@@ -82,11 +87,10 @@ impl Ws {
             Some((f32buf(g)?, f32buf(4 * g)?, f32buf(1)?, f32buf(4 * g * N_EMBD)?, f32buf(4 * g * 2 * N_FF)?)) } else { None };
         let mmq = if mmq_on() { Some((DevBuf::new(crate::mmq::y_bytes(MMQ_KMAX, t)).map_err(e)?, f32buf(MMQ_TMP)?)) } else { None };
         let (mgrp, grp) = if mmq.is_some() && grp.is_some() && std::env::var("QR_MMQ_MOE").map_or(true, |v| v != "0") {
-            let gw = moe_g();
-            let mg = (t * N_USED).div_ceil(gw) + N_EXPERT;
-            let yc = mg * gw;
-            (Some((f32buf(mg)?, f32buf(yc)?, f32buf(1)?, DevBuf::new(crate::mmq::y_bytes(N_EMBD, yc)).map_err(e)?, f32buf(yc * 2 * N_FF)?,
-                   DevBuf::new(crate::mmq::y_bytes(N_FF, yc)).map_err(e)?, gw)), None)
+            let np = t * N_USED;
+            let mg = crate::mmq::max_tiles(np, 16);
+            (Some([f32buf(mg)?, f32buf(mg)?, f32buf(np)?, f32buf(1)?, DevBuf::new(crate::mmq::y_bytes(N_EMBD, np)).map_err(e)?, f32buf(np * 2 * N_FF)?,
+                   DevBuf::new(crate::mmq::y_bytes(N_FF, np)).map_err(e)?]), None)
         } else { (None, grp) };
         Ok(Self { mmq, mgrp, grp, t, r: f32buf(t * R_LEN)?, xn: f32buf(t * R_LEN)?, li: f32buf(t * 260)?, lo: f32buf(t * 256)?, inj: f32buf(t * 4)?,
             a: f32buf(t * N_EMBD)?, y: f32buf(t * N_EMBD)?, big: f32buf(t * 20480)?, bb: f32buf(t * 8192)?, ba: f32buf(t * 64)?, kn: f32buf(t * 512)?,
@@ -101,7 +105,7 @@ impl Ws {
         if let Some((a, b, c, d, f, g, _)) = &self.ix { n += a.bytes + b.bytes + c.bytes + d.bytes + f.bytes + g.bytes; }
         if let Some((a, b, c, d, f)) = &self.grp { n += a.bytes + b.bytes + c.bytes + d.bytes + f.bytes; }
         if let Some((a, b)) = &self.mmq { n += a.bytes + b.bytes; }
-        if let Some((a, b, c, d, f, g, _)) = &self.mgrp { n += a.bytes + b.bytes + c.bytes + d.bytes + f.bytes + g.bytes; }
+        if let Some(m) = &self.mgrp { n += m.iter().map(|b| b.bytes).sum::<usize>(); }
         n
     }
     fn at(b: &DevBuf, floats: usize) -> u64 { b.ptr + (floats * 4) as u64 }
@@ -335,18 +339,19 @@ impl<'g> Model<'g> {
         let (g, d) = (&lw.exp_gu, &lw.exp_down);
         let (gu, ed) = (w.bb.ptr, w.big.ptr);
         let mmq_moe = std::env::var("QR_MMQ_MOE").map_or(true, |v| v != "0");
-        if let (Some((gid, gcol, ngb, yq, yg, yq2, gw)), Some(mq), true) = (w.mgrp.as_ref(), fw.pf.get().unwrap().mq.as_ref(), mmq_moe) {
-            // MMQ por expert, sem sincronizar com o host: grupos de gw pares do mesmo expert; tiles alem de *ng saem logo
-            let gw = *gw;
-            let yc = gcol.bytes / 4;
-            let mg = yc / gw;
-            mq.group(s, w.ids.ptr, t * N_USED, gw, mg, gid.ptr, gcol.ptr, ngb.ptr).map_err(e)?;
-            mq.quant(s, g.ty, w.a.ptr, N_EMBD, g.cols, yc, yc, yq.ptr, Some((gcol.ptr, ngb.ptr, gw)), 0).map_err(e)?;
-            mq.launch(s, g.ty, gw, g.buf.ptr, crate::gemv_fast::packed_len(g.ty, g.rows, g.cols), g.rows, g.cols, yq.ptr, yc, yc, yg.ptr, g.rows,
-                      gid.ptr, ngb.ptr, 0, 0, 1, 0).map_err(e)?;
-            mq.quant(s, d.ty, yg.ptr, g.rows, d.cols, yc, yc, yq2.ptr, Some((0, ngb.ptr, gw)), d.cols).map_err(e)?;
-            mq.launch(s, d.ty, gw, d.buf.ptr, crate::gemv_fast::packed_len(d.ty, d.rows, d.cols), d.rows, d.cols, yq2.ptr, yc, yc, ed, d.rows,
-                      gid.ptr, ngb.ptr, gcol.ptr, 0, 1, 0).map_err(e)?;
+        if let (Some([gid, gcl, gcol, ngb, yq, yg, yq2]), Some(mq), true) = (w.mgrp.as_ref(), fw.pf.get().unwrap().mq.as_ref(), mmq_moe) {
+            // MMQ por expert, sem sincronizar com o host: pares ordenados por expert (colunas compactas) em tiles de ate gw
+            // colunas de um mesmo expert; tiles alem de *ng saem logo
+            let np = t * N_USED;
+            let gw = moe_g(np);
+            let moe = Some((gid.ptr, gcl.ptr, ngb.ptr, crate::mmq::max_tiles(np, gw)));
+            mq.group(s, w.ids.ptr, np, gw, gid.ptr, gcl.ptr, gcol.ptr, ngb.ptr).map_err(e)?;
+            mq.quant(s, g.ty, w.a.ptr, N_EMBD, g.cols, np, np, yq.ptr, Some((gcol.ptr, 0, 0)), 0).map_err(e)?;
+            mq.launch(s, g.ty, gw, g.buf.ptr, crate::gemv_fast::packed_len(g.ty, g.rows, g.cols), g.rows, g.cols, yq.ptr, np, np, yg.ptr, g.rows,
+                      moe, 0, 0, 1, 0).map_err(e)?;
+            mq.quant(s, d.ty, yg.ptr, g.rows, d.cols, np, np, yq2.ptr, None, d.cols).map_err(e)?;
+            mq.launch(s, d.ty, gw, d.buf.ptr, crate::gemv_fast::packed_len(d.ty, d.rows, d.cols), d.rows, d.cols, yq2.ptr, np, np, ed, d.rows,
+                      moe, gcol.ptr, 0, 1, 0).map_err(e)?;
         } else if let Some((gid, gcol, ngb, xg, yg)) = w.grp.as_ref() {
             // pares agrupados por expert: o peso de cada expert sai da DRAM uma vez a cada 4 tokens que o escolheram
             let k = fw.pf.get().unwrap();

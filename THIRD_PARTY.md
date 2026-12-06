@@ -7,6 +7,11 @@
 The tile loaders were changed to read King's repacked weight layout; the int8 tensor-core math, the shared-memory
 tile layouts and the activation quantization are those of llama.cpp.
 
+`pf_fa` in `crates/king-cuda/kernels/prefill.cu` (prefill flash-attention) follows the structure of llama.cpp's
+`fattn-mma-f16.cuh` (`mma.sync` m16n8k16 f16 with f32 accumulation, `ldmatrix` loads of K and transposed V, online
+softmax with P repacked from the S accumulators into A fragments). It was rewritten for King's case (D = 256, GQA 8,
+one warp per token pair, f16 or Hadamard-rotated q4_0 KV, QSA cell lists), under the same license.
+
 ```
 MIT License
 

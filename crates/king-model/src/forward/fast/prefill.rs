@@ -22,7 +22,7 @@ const NCAT: usize = 10;
 const CATS: [&str; NCAT] = ["hc (mix/norm/post)", "densos (gemv_t)", "GDN recorrencia", "atencao", "indexer QSA", "roteador", "experts", "shared", "PLE", "cabeca/logits"];
 
 pub(super) struct PfK { _m: Module, proj: Function, qk: Function, pool: Function, ring: Function, score: Function, select: Function, attn: Function,
-    group: Function, gather: Function, scatter: Function, mq: Option<Mmq> }
+    group: Function, gather: Function, scatter: Function, sgemm: Function, mq: Option<Mmq> }
 impl PfK {
     fn new() -> Res<Self> {
         let m = Module::load(king_cuda::cubin::PREFILL).map_err(e)?;
@@ -30,7 +30,7 @@ impl PfK {
         let attn = f("pf_attn")?;
         attn.set_max_dynamic_smem(ATTN_SMEM as u32).map_err(e)?;
         let mq = if mmq_on() { Some(Mmq::new().map_err(e)?) } else { None };
-        Ok(Self { mq, group: f("pf_moe_group")?, gather: f("pf_moe_gather")?, scatter: f("pf_moe_scatter")?, proj: f("pf_ix_proj")?, qk: f("pf_ix_qk")?, pool: f("pf_ix_pool")?, ring: f("pf_ix_ring")?, score: f("pf_ix_score")?, select: f("pf_ix_select")?, attn, _m: m })
+        Ok(Self { mq, sgemm: f("pf_sgemm_nt")?, group: f("pf_moe_group")?, gather: f("pf_moe_gather")?, scatter: f("pf_moe_scatter")?, proj: f("pf_ix_proj")?, qk: f("pf_ix_qk")?, pool: f("pf_ix_pool")?, ring: f("pf_ix_ring")?, score: f("pf_ix_score")?, select: f("pf_ix_select")?, attn, _m: m })
     }
 }
 
@@ -289,7 +289,16 @@ impl<'g> Model<'g> {
         }
         self.hcm.hc_post_norm_t(s, w.y.ptr, w.r.ptr, w.inj.ptr, lw.hc[1].norm.ptr, w.xn.ptr, t).map_err(e)?;
         self.pmix(fw, w, &lw.hc[1], t, true, w.a.ptr)?;
-        self.pgt(fw, &lw.router, w.a.ptr, N_EMBD, w.logits_r.ptr, t)?;
+        let rt = &lw.router;
+        if rt.ty == GgmlType::F32 && rt.cols % 16 == 0 && std::env::var("QR_PF_SGEMM").map_or(true, |v| v != "0") {
+            // roteador F32 (repacked = linha a linha) num GEMM f32 em tiles 64x64: o peso sai da DRAM uma vez por bloco
+            let k = fw.pf.get().unwrap();
+            let (mut wp, mut m, mut x, mut ldx, mut n, mut kk, mut y, mut ldy) =
+                (rt.buf.ptr, rt.rows as i32, w.a.ptr, N_EMBD as i32, t as i32, rt.cols as i32, w.logits_r.ptr, rt.rows as i32);
+            // SAFETY: pf_sgemm_nt(const float*, int, const float*, int, int, int, float*, int).
+            unsafe { s.launch(k.sgemm, Launch { grid: (rt.rows.div_ceil(64) as u32, t.div_ceil(64) as u32, 1), block: (256, 1, 1), smem: 0 },
+                &mut [arg!(wp), arg!(m), arg!(x), arg!(ldx), arg!(n), arg!(kk), arg!(y), arg!(ldy)]).map_err(e)?; }
+        } else { self.pgt(fw, rt, w.a.ptr, N_EMBD, w.logits_r.ptr, t)?; }
         self.hcm.moe_route_t(s, w.logits_r.ptr, w.ids.ptr, w.wts.ptr, t).map_err(e)?;
         self.tick(w, 5)?;
         let (g, d) = (&lw.exp_gu, &lw.exp_down);

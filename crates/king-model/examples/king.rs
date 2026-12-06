@@ -73,11 +73,9 @@ fn main() -> Result<(), String> {
     let qsa = std::env::var("QR_QSA").map_or(true, |v| v != "0") && ctx > 2048 && std::env::var("QR_MK").map_or(true, |v| v != "0");
     let need = resident_bytes(&g) + (ctx as u64) * (n_kv * kvt.token_bytes() as u64 + if qsa { 640 } else { 0 }) + (64 << 20) + (3 << 29);
     let dev = king_cuda::Device::new().map_err(|e| e.to_string())?;
-    // 16 = CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT. O King Engine lanca 82 blocos cooperativos (layout da 3090):
-    // numa placa maior roda igual, mas usa so 82 SMs.
-    let nsm = dev.attr(16).map_err(|e| e.to_string())?;
-    eprintln!("GPU {} ({nsm} SMs){}", dev.name().map_err(|e| e.to_string())?,
-              if nsm > 82 { "; o King Engine usa 82 deles (layout da 3090)" } else { "" });
+    // O King Engine lanca um bloco cooperativo por SM (QR_S6_NSM usa menos); o layout sai na carga ("King Engine (S6): ...").
+    let nsm = dev.attr(king_cuda::ATTR_SM_COUNT).map_err(|e| e.to_string())?;
+    eprintln!("GPU {} ({nsm} SMs)", dev.name().map_err(|e| e.to_string())?);
     let (free, total) = dev.mem_info().map_err(|e| e.to_string())?;
     eprintln!("VRAM livre {} MiB de {} MiB; precisa de {} MiB (pesos {} MiB + KV {kvt:?}/estado + 1,5 GiB)",
         free >> 20, total >> 20, need >> 20, resident_bytes(&g) >> 20);

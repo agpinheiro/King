@@ -70,7 +70,7 @@ impl<'g> Model<'g> {
         self.flayer(fw, N_LAYER)?;
         s.copy_dtod_raw(mt.h.ptr, b.r.ptr, R_LEN * 4).map_err(e)?;
         if !head { return Ok(0); }
-        self.fhc_mix(fw, &mt.head, true, false, &[])?;
+        self.fhc_mix(fw, &mt.head, true, false)?;
         self.fmm(fw, &fw.head_out, b.c.ptr, b.logits.ptr)?;
         let (mut x, mut n, mut o) = (b.logits.ptr, (b.logits.bytes / 4) as i32, mt.tok.ptr);
         // SAFETY: argmax_f32(const float*, int, int*).

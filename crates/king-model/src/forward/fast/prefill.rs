@@ -20,14 +20,15 @@ const ATTN_SMEM: usize = (2 * 32 * 257 + 8 * 256) * 4;
 const NCAT: usize = 10;
 const CATS: [&str; NCAT] = ["hc (mix/norm/post)", "densos (gemv_t)", "GDN recorrencia", "atencao", "indexer QSA", "roteador", "experts", "shared", "PLE", "cabeca/logits"];
 
-pub(super) struct PfK { _m: Module, proj: Function, qk: Function, pool: Function, ring: Function, score: Function, select: Function, attn: Function }
+pub(super) struct PfK { _m: Module, proj: Function, qk: Function, pool: Function, ring: Function, score: Function, select: Function, attn: Function,
+    group: Function, gather: Function, scatter: Function }
 impl PfK {
     fn new() -> Res<Self> {
         let m = Module::load(king_cuda::cubin::PREFILL).map_err(e)?;
         let f = |n: &str| m.function(n).map_err(e);
         let attn = f("pf_attn")?;
         attn.set_max_dynamic_smem(ATTN_SMEM as u32).map_err(e)?;
-        Ok(Self { proj: f("pf_ix_proj")?, qk: f("pf_ix_qk")?, pool: f("pf_ix_pool")?, ring: f("pf_ix_ring")?, score: f("pf_ix_score")?, select: f("pf_ix_select")?, attn, _m: m })
+        Ok(Self { group: f("pf_moe_group")?, gather: f("pf_moe_gather")?, scatter: f("pf_moe_scatter")?, proj: f("pf_ix_proj")?, qk: f("pf_ix_qk")?, pool: f("pf_ix_pool")?, ring: f("pf_ix_ring")?, score: f("pf_ix_score")?, select: f("pf_ix_select")?, attn, _m: m })
     }
 }
 
@@ -41,6 +42,9 @@ struct Ws {
     lg: DevBuf, out: DevBuf,
     /// QSA: IX [T][640], qi [T][512], kr [T][128], chaves u32 [TS][scs], celulas i32 [T][CLMAX], ncl i32 [T].
     ix: Option<(DevBuf, DevBuf, DevBuf, DevBuf, DevBuf, DevBuf, usize)>,
+    /// Experts agrupados (QR_PF_GROUP != 0): gid [G], gcol [4G], ng [1], X [4G][2048] (entrada do gate-up e saida do down),
+    /// Y [4G][1024] (gate;up), com G = 2T + 256 grupos no maximo.
+    grp: Option<(DevBuf, DevBuf, DevBuf, DevBuf, DevBuf)>,
     prof: Option<RefCell<([f64; NCAT], Instant)>>,
 }
 impl Ws {
@@ -50,7 +54,10 @@ impl Ws {
                 Some((f32buf(t * IXR)?, f32buf(t * 512)?, f32buf(t * 128)?, f32buf(TS * scs)?, f32buf(t * CLMAX)?, f32buf(t)?, scs)) }
             None => None,
         };
-        Ok(Self { t, r: f32buf(t * R_LEN)?, xn: f32buf(t * R_LEN)?, li: f32buf(t * 260)?, lo: f32buf(t * 256)?, inj: f32buf(t * 4)?,
+        let g = 2 * t + N_EXPERT;
+        let grp = if std::env::var("QR_PF_GROUP").map_or(true, |v| v != "0") {
+            Some((f32buf(g)?, f32buf(4 * g)?, f32buf(1)?, f32buf(4 * g * N_EMBD)?, f32buf(4 * g * 2 * N_FF)?)) } else { None };
+        Ok(Self { grp, t, r: f32buf(t * R_LEN)?, xn: f32buf(t * R_LEN)?, li: f32buf(t * 260)?, lo: f32buf(t * 256)?, inj: f32buf(t * 4)?,
             a: f32buf(t * N_EMBD)?, y: f32buf(t * N_EMBD)?, big: f32buf(t * 20480)?, bb: f32buf(t * 8192)?, ba: f32buf(t * 64)?, kn: f32buf(t * 512)?,
             logits_r: f32buf(t * N_ROUTER)?, ids: f32buf(t * N_USED)?, wts: f32buf(t * N_USED)?, sgu: f32buf(t * 2 * N_FF)?, sh: f32buf(t * N_EMBD)?,
             moe: f32buf(t * N_EMBD)?, ffn: f32buf(t * N_EMBD)?, c: f32buf(t * N_EMBD)?, toks: f32buf(t)?, pos: f32buf(t)?,
@@ -61,6 +68,7 @@ impl Ws {
         let mut n = [&self.r, &self.xn, &self.li, &self.lo, &self.inj, &self.a, &self.y, &self.big, &self.bb, &self.ba, &self.kn, &self.logits_r, &self.ids,
             &self.wts, &self.sgu, &self.sh, &self.moe, &self.ffn, &self.c, &self.toks, &self.pos, &self.lg, &self.out].iter().map(|b| b.bytes).sum::<usize>();
         if let Some((a, b, c, d, f, g, _)) = &self.ix { n += a.bytes + b.bytes + c.bytes + d.bytes + f.bytes + g.bytes; }
+        if let Some((a, b, c, d, f)) = &self.grp { n += a.bytes + b.bytes + c.bytes + d.bytes + f.bytes; }
         n
     }
     fn at(b: &DevBuf, floats: usize) -> u64 { b.ptr + (floats * 4) as u64 }
@@ -178,7 +186,7 @@ impl<'g> Model<'g> {
             if hc.down.rows != 260 { return Err("hc fundido espera down com 260 linhas".into()); }
             let mut c0 = 0;
             while c0 < t {
-                let n = 4.min(t - c0);
+                let n = if t - c0 >= 8 && crate::gemv_fast::nt_max() >= 8 { 8 } else { (t - c0).min(4).min(crate::gemv_fast::nt_max()) };
                 fw.fast.hc_up_t(s, hc.up.buf.ptr, Ws::at(&w.li, c0 * 260), Ws::at(&w.xn, c0 * R_LEN), out + (c0 * N_EMBD * 4) as u64, Ws::at(&w.inj, c0 * 4), n).map_err(e)?;
                 c0 += n;
             }
@@ -241,8 +249,25 @@ impl<'g> Model<'g> {
         self.tick(w, 5)?;
         let (g, d) = (&lw.exp_gu, &lw.exp_down);
         let (gu, ed) = (w.bb.ptr, w.big.ptr);
-        fw.fast.batch_y(s, g.ty, g.buf.ptr, w.ids.ptr, t * N_USED, w.a.ptr, N_EMBD, N_USED, gu, g.rows, g.cols).map_err(e)?;
-        fw.fast.batch_y_sw(s, d.ty, d.buf.ptr, w.ids.ptr, t * N_USED, gu, 2 * N_FF, 1, ed, d.rows, d.cols, true).map_err(e)?;
+        if let Some((gid, gcol, ngb, xg, yg)) = w.grp.as_ref() {
+            // pares agrupados por expert: o peso de cada expert sai da DRAM uma vez a cada 4 tokens que o escolheram
+            let k = fw.pf.get().unwrap();
+            let (mut ids, mut np, mut gi, mut gc, mut nb) = (w.ids.ptr, (t * N_USED) as i32, gid.ptr, gcol.ptr, ngb.ptr);
+            // SAFETY: pf_moe_group(const int*, int, int*, int*, int*), 1 bloco de 1024.
+            unsafe { s.launch(k.group, Launch { grid: (1, 1, 1), block: (1024, 1, 1), smem: 0 }, &mut [arg!(ids), arg!(np), arg!(gi), arg!(gc), arg!(nb)]).map_err(e)?; }
+            let ng = crate::download(s, ngb, 1).map_err(e)?[0].to_bits() as usize;
+            let (mut a, mut x) = (w.a.ptr, xg.ptr);
+            // SAFETY: pf_moe_gather(const float*, const int*, float*), grid 4 ng.
+            unsafe { s.launch(k.gather, Launch { grid: (4 * ng as u32, 1, 1), block: (256, 1, 1), smem: 0 }, &mut [arg!(a), arg!(gc), arg!(x)]).map_err(e)?; }
+            fw.fast.group4(s, g.ty, g.buf.ptr, gid.ptr, ng, xg.ptr, N_EMBD, yg.ptr, g.rows, g.cols, false).map_err(e)?;
+            fw.fast.group4(s, d.ty, d.buf.ptr, gid.ptr, ng, yg.ptr, 2 * N_FF, xg.ptr, d.rows, d.cols, true).map_err(e)?;
+            let mut ed_ = ed;
+            // SAFETY: pf_moe_scatter(const float*, const int*, float*), grid 4 ng.
+            unsafe { s.launch(k.scatter, Launch { grid: (4 * ng as u32, 1, 1), block: (256, 1, 1), smem: 0 }, &mut [arg!(x), arg!(gc), arg!(ed_)]).map_err(e)?; }
+        } else {
+            fw.fast.batch_y(s, g.ty, g.buf.ptr, w.ids.ptr, t * N_USED, w.a.ptr, N_EMBD, N_USED, gu, g.rows, g.cols).map_err(e)?;
+            fw.fast.batch_y_sw(s, d.ty, d.buf.ptr, w.ids.ptr, t * N_USED, gu, 2 * N_FF, 1, ed, d.rows, d.cols, true).map_err(e)?;
+        }
         self.tick(w, 6)?;
         self.pgt(fw, &lw.sh_gu, w.a.ptr, N_EMBD, w.sgu.ptr, t)?;
         let m = &lw.sh_down;

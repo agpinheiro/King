@@ -269,3 +269,38 @@ extern "C" __global__ void __launch_bounds__(256) pf_attn(const float* q, const 
         gated[(size_t)t * 4096 + h * HD + d] = acc[i] / (1.f + __expf(-g[d]));
     }
 }
+
+// ---------------------------------------------------------------- experts agrupados por expert
+// Os npair = 8 T pares (token, expert) em grupos de ate 4 do mesmo expert (Fast::group4 le o peso uma vez por grupo):
+// gid[g] = expert do grupo, gcol[4 g + c] = par da coluna c (-1 = coluna vazia), *ngp = numero de grupos. 1 bloco.
+extern "C" __global__ void __launch_bounds__(1024) pf_moe_group(const int* ids, int npair, int* gid, int* gcol, int* ngp) {
+    __shared__ int cnt[256], off[256], fill[256];
+    const int tid = threadIdx.x;
+    if (tid < 256) { cnt[tid] = 0; fill[tid] = 0; }
+    __syncthreads();
+    for (int p = tid; p < npair; p += 1024) atomicAdd(cnt + ids[p], 1);
+    __syncthreads();
+    if (tid == 0) { int g = 0; for (int e = 0; e < 256; e++) { off[e] = g; g += (cnt[e] + 3) >> 2; } *ngp = g; }
+    __syncthreads();
+    if (tid < 256) {
+        const int n = cnt[tid], g0 = off[tid];
+        for (int k = 0; k < (n + 3) >> 2; k++) gid[g0 + k] = tid;
+        for (int c = n; c < ((n + 3) & ~3); c++) gcol[4 * g0 + c] = -1;
+    }
+    for (int p = tid; p < npair; p += 1024) { const int ex = ids[p]; gcol[4 * off[ex] + atomicAdd(fill + ex, 1)] = p; }
+}
+// X[c] = a[token do par gcol[c]] (2048 f32; 0 na coluna vazia). grid 4 ng, 256 threads.
+extern "C" __global__ void pf_moe_gather(const float* a, const int* gcol, float* X) {
+    const int c = blockIdx.x, p = gcol[c];
+    float4* xo = (float4*)(X + (size_t)c * 2048);
+    const float4* xi = (const float4*)(a + (size_t)(p < 0 ? 0 : p >> 3) * 2048);
+    for (int i = threadIdx.x; i < 512; i += 256) xo[i] = p < 0 ? make_float4(0.f, 0.f, 0.f, 0.f) : xi[i];
+}
+// ed[par] = Y[c] (2048 f32) para as colunas cheias. grid 4 ng, 256 threads.
+extern "C" __global__ void pf_moe_scatter(const float* Y, const int* gcol, float* ed) {
+    const int c = blockIdx.x, p = gcol[c];
+    if (p < 0) return;
+    const float4* yi = (const float4*)(Y + (size_t)c * 2048);
+    float4* eo = (float4*)(ed + (size_t)p * 2048);
+    for (int i = threadIdx.x; i < 512; i += 256) eo[i] = yi[i];
+}

@@ -434,6 +434,149 @@ ainda acima de 6,0.
 compartilhado (KV, QSA, `s6_run_long`) dilui ainda mais. Volta a valer a pena se aparecer um jeito de baratear os
 experts da coluna extra, ou se o MTP passar a aceitar mais (cabeça melhor, n adaptativo com aceitação > 85 %).
 
+### Fase 0b: resultado (2026-12-06, branch `ke-mtp0b`): **V(3) = 8,48 ms, para**
+
+O portão novo do `qengine-estudo.md` §2.6: as linhas em tensor core (IMMA int8) e o MoE por jobs da união. O
+protótipo é `s6_run2/3/4/6` e `s6_run_long2/3/4/6` (`QR_S6_NC=2|3|4|6`), feito sobre o `main` `33a67cc`.
+
+**O que tem T colunas:**
+- **Linhas densas em `mma.sync m16n8k32` s8/u8** (`rowsm`): GDN q/k/v/z e beta/alpha, atenção q, kv e gate, e o
+  shared gate/up. As T colunas vão no operando B (n = 8), e o peso é lido 1×. A soma int32 de cada sub-bloco de 32 é
+  a do `dp4a`. A redução entre warps é uma árvore `bfly` na ordem do `xor`-shuffle, então a coluna 0 sai bit a bit
+  igual ao `rows` do `s6_run`.
+- **Colunas Q8_0** do ssm_out e do attn_output (`c8pn`): o peso é lido 1×, com T produtos e T `red`.
+- **Router:** T linhas; as colunas j ≥ 1 só pagam o custo.
+- **Experts pela união real**, com o mesmo anel da fase 0 (a coluna j usa o top-8 do token `pos - j`).
+  - **Jobs** = (expert da união, fatia de 64 dims), com q = eb + 64 k. O job q < 64 é o do `s6_run`.
+  - **Gate/up IQ4_XS** em `rowsm<23>`.
+  - **Down Q4_K em IMMA** (`downm`): u8 × s8, com o tile de 16 linhas como M e as 2 metades do byte como os 2
+    sub-blocos do par. Um acumulador s64 por (linha, coluna) cobre todos os jobs do SM, e há um `red` por (linha,
+    coluna roteada). Peso 0 para as colunas que não escolheram o expert.
+- **Shared down:** o peso é lido 1×, com T produtos.
+
+Usei fatias de 64 dims em vez dos grupos de 128 do portão. É a unidade do `s6_run`, o que dá a coluna 0 bit a bit por
+job e um balanço mais fino.
+
+**Fica com uma coluna, então o resultado é um piso:**
+- as janelas do HC (hc_down, hc_up);
+- o núcleo do GDN (conv e regra delta) e o da atenção (scores, softmax, V);
+- a PLE;
+- a cabeça.
+
+A fase 0 tinha hc_up e cabeça com T colunas; esta não tem. As colunas extras repetem o x da coluna 0 (`zs = 0`), o
+que não muda bytes nem conta.
+
+**Variáveis.**
+- `QR_S6_NC=2|3|4|6`: escolhe o kernel; exige KV f16, 16 aux no shared, `QR_S6_X8R` ligado e `QR_S6_X8C` desligado.
+- `QR_S6_CHK=1`: a conferência da coluna 0; `QR_S6_CHKM=<hex>` liga só alguns trechos.
+- `QR_S6_PROF=1`: o perfil.
+- No fim, sai o histograma da união.
+
+**T=1 intacto.**
+- O SASS de `s6_run`, `s6_run_q4`, `s6_run_long` e `s6_run_long_q4` é idêntico ao do `main` (cuobjdump; só o
+  cabeçalho do fatbin difere).
+- Os ids greedy são iguais aos do `main` nos 300 tokens, no prompt curto e no fundo.
+- O tempo é igual: 4,879 / 4,883 ms contra 4,869–4,890 do `main` na mesma sessão.
+
+`king --bench 300 --ctx 4096` (curto, prompt de 17), e `QR_BENCH_PF=1 --ctx 12288` com o prompt de 7809 tokens (fundo,
+`s6_run_long*`). GPU limpa (base 1554–1601 MiB). Medianas em ms, p95 entre parênteses; duas subidas por T no curto,
+na ordem `main`, 1, 2, 3, 4, 6, `main`, 6, 4, 3, 2, 1, `main`:
+
+| T | curto (a) | curto (b) | fundo | união curto / fundo |
+|---|---|---|---|---|
+| `main` | 4,886 (7,667) / 4,890 (5,166) / 4,869 (5,084) | | 6,222 (6,595) / 5,746 (5,888) | — |
+| 1 | 4,879 (7,192) | 4,883 (5,207) | 5,657 (5,894) | — |
+| 2 | 7,766 (9,619) | 7,740 (8,859) | 8,646 (8,937) | 12,23 / 11,31 |
+| **3** | **8,471** (9,377) | **8,488** (9,152) | 8,662 (9,013) | 15,81 / 14,05 |
+| 4 | 9,092 (10,271) | 9,061 (10,020) | 9,088 (9,473) | 18,95 / 16,45 |
+| **6** | **10,479** (12,047) | **10,463** (11,360) | 10,266 (10,745) | 24,36 / 20,56 |
+
+**V(3) = 8,48 ms > 6,8 → para.** V(6) = 10,47 ms contra o alvo de 7,6. O formato:
+- o salto de T=1 para T=2 é grande e fixo, +2,87 ms;
+- depois disso, cada coluna custa só +0,6–0,7 ms.
+
+Esta é pior que a fase 0 (6,51 / 7,62), que tinha mais coisas com T colunas.
+
+**Para onde vai o tempo** (`QR_S6_PROF`, µs por token, soma das 30 GDN, 10 de atenção e da cabeça, média dos 64 donos;
+total 4826 → 8462 → 10496):
+
+| trecho | T=1 | T=3 | T=6 | Δ T=3 | Δ T=6 |
+|---|---|---|---|---|---|
+| experts: gate/up IQ4_XS (`rowsm<23>`) + h | 670 | 2178 | 3045 | **+1508** | +2375 |
+| experts: down (`downm`) | 321 | 1080 | 1558 | **+759** | +1237 |
+| espera do MoE anterior (E6: o SM com mais jobs) | 150 | 580 | 714 | +430 | +564 |
+| linhas q/k (GDN), q + kv (atenção), cabeça | 878 | 1313 | 1345 | +434 | +467 |
+| ssm_out + attn_output (Q8_0, com a espera do rms) | 584 | 649 | 871 | +65 | +287 |
+| espera E5 + top-k + união | 132 | 258 | 355 | +126 | +223 |
+| router | 56 | 145 | 252 | +89 | +196 |
+| linhas v/z (GDN), gate (atenção) | 666 | 774 | 787 | +108 | +121 |
+| resto (HC, esperas, difusão, conv/scores) | — | — | — | +117 | +200 |
+
+**As linhas densas em IMMA escalam bem.** v/z/gate sobe 16 % com 3 colunas e 18 % com 6. q/k paga +434 µs, mas é um
+degrau fixo (+467 com 6): para usar a hcb como troca do `rowsm`, o `s6_runN` não faz a pré-carga das linhas de q em smem.
+
+**Os experts pagam tudo.**
+- **A conta.** gate/up + down + E6 vão de 1141 a 3838 µs em T=3, ×3,4, para uma união 1,98× maior.
+- **O degrau.** Os jobs são ⌈8U / 64⌉ por SM nos 64 donos:
+  - T=1 tem exatamente 1 job por SM;
+  - T=2 (U ≈ 12) já põe 2 jobs no SM mais carregado;
+  - T=6 (U ≈ 24) põe 3.
+
+  O custo do passo segue o pior SM, e os 18 aux ficam parados no MoE: o E6 deles é 3,3 ms em T=3. É daí que vem o
+  salto fixo de T=1 para T=2.
+- **O IQ4_XS em IMMA.** Por job, o `rowsm<23>` não é mais barato que o `gu23` por `dp4a`: a LUT do IQ4_XS para int8 e a
+  troca entre warps pesam o mesmo que a conta.
+- **O down em IMMA** fica no nível do `c4dot32` da fase 0, ~×3,4 para ~2× os bytes.
+
+**Teto otimista do desenho.**
+- Os experts limitados só pela banda da união: 520 MiB/token em T=1 → ~0,65 ms a 840 GB/s; ×1,98 em T=3 → +0,64 ms.
+- Somando o denso medido (+0,3) e o que falta (+0,5–0,8 ms em T=3), V(3) fica em ~6,3–6,6 ms.
+
+Mesmo um MoE perfeito por banda fica no limiar do portão (6,2) e não abaixo dele.
+
+**Coluna 0: igual ao `s6_run` até o arredondamento, não bit a bit.**
+- **Por trecho.** Com `QR_S6_CHK=1` (só NC > 1), o `s6_runN` refaz cada trecho com o código do `s6_run` e conta os
+  bits diferentes da coluna 0. Deu 0 em todos, em 150 tokens com T=2:
+  - GDN q/k e v/z, atenção q + kv e gate, shared gate/up, experts gate/up;
+  - ssm_out e attn_output (`c8pn` contra `C8P`);
+  - down (soma int32 do IMMA contra o `dp4a` e valor contra o `c4dot_r`);
+  - shared down.
+- **O R inteiro, com teacher forcing.** No R depois de cada camada, as posições 0–2 são bit a bit iguais ao T=1. A
+  posição 3 difere já na camada 0 (GDN), em 1 ulp (máx. 6e-8, relativo 9e-8). A posição 3 é a primeira com a janela de
+  4 da conv do GDN cheia. A explicação provável é a contração em FMA das contas escalares inline (conv, normas), que o
+  nvcc faz diferente em cada instância do `s6_body`.
+  - O indício: incluir só código de conferência, sem escrever nada na smem, já muda o token em que o greedy livre
+    diverge (121 → 45), de forma determinística.
+  - T=2 e T=6 dão logits bit a bit iguais entre si.
+- **O efeito.** O desvio de 1 ulp cresce pela recorrência do GDN. No golden `greedy1000` com teacher forcing, a coluna
+  0 acerta 911/1000 contra 905/1000 do T=1, então a qualidade é a mesma; o argmax troca em 90 de 1061 posições. Os
+  logits diferem 0,86 na mediana.
+- **O greedy livre** diverge do `main` no token 121 (curto) e no 3 (fundo).
+
+Para a fase 1 o verificador precisa de uma coluna 0 bit a bit igual ao T=1 (aceite greedy contra o T=1). Isso pede
+essas contas escalares com `__fmaf_rn` / `__fmul_rn` explícitos nos dois kernels, o que muda o SASS do T=1, ou o
+`s6_run` passar a ser `s6_runN<1>`.
+
+**Speedup projetado** (base V(1) = 4,88 ms; aceitação do `qengine-estudo.md` §2.5; rascunho D por passada: 0,72 ms
+com a cabeça MTP inteira, 0,28 com a reduzida, ~0 por lookup de contexto). Cada célula dá "só o piso medido / piso +
+0,4 ms por coluna extra" para o que falta:
+
+| cenário | tokens/passo | cabeça inteira | cabeça reduzida | lookup |
+|---|---|---|---|---|
+| prosa, k=1 (V(2) + D) | 1,70 (F6) | 0,98× / 0,94× | 1,03× / 0,98× | 1,07× / 1,02× |
+| prosa, k=2 (V(3) + 2D) | 1,97 | 0,97× / 0,90× | 1,06× / 0,98× | 1,13× / 1,04× |
+| código, T=6 (V(6) + 5D) | 3,57 | 1,24× / 1,08× | 1,47× / 1,26× | 1,66× / 1,40× |
+
+Com o DFlash2 (0,8 ms por passo), o código fica em 1,55× / 1,31×.
+
+**Veredito: V(3) = 8,48 ms > 6,8 → para.**
+- **Prosa** fica entre 0,90× e 1,13×. Não vale as fases 1–4.
+- **Código, T=6**, mostra 1,3–1,7× no papel. Mas os 3,57 tokens por passo são do DFlash2 do QEngine, e o King não
+  tem esse drafter nem mediu a aceitação de um lookup.
+
+O gargalo não são as linhas densas (o IMMA resolve) nem a soma das colunas. É o MoE: a união cresce 1,5–3× os
+experts lidos, e os jobs de 64 dims em 64 SMs viram degraus.
+
 ### Fase 1 — King Engine com T colunas, só verificação (4–6 dias)
 
 `s6_run<NC>` com NC ∈ {1, 2, 3}, todos os componentes do §2. Replay do GDN, anéis por posição na conv e na PLE, KV e QSA

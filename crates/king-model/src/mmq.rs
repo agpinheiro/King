@@ -60,10 +60,14 @@ impl Mmq {
         let mut f = HashMap::new();
         for ty in [GgmlType::Q8_0, GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K, GgmlType::IQ4XS] {
             for &j in widths(ty) {
-                let n = format!("mmq_{}_j{j}", kname(ty).unwrap());
-                let func = m.function(&n)?;
-                func.set_max_dynamic_smem(smem(j) as u32)?;
-                f.insert(n, func);
+                // Q4_K e IQ4_XS (experts) tem tambem a variante MoE `_m`
+                let vs: &[&str] = if matches!(ty, GgmlType::Q4K | GgmlType::IQ4XS) { &["j", "m"] } else { &["j"] };
+                for v in vs {
+                    let n = format!("mmq_{}_{v}{j}", kname(ty).unwrap());
+                    let func = m.function(&n)?;
+                    func.set_max_dynamic_smem(smem(j) as u32)?;
+                    f.insert(n, func);
+                }
             }
         }
         Ok(Self { quant: [m.function("mmq_quant_d4")?, m.function("mmq_quant_ds4")?], reduce: m.function("mmq_reduce")?, group: m.function("mmq_moe_group")?, f, _m: m })
@@ -89,7 +93,7 @@ impl Mmq {
     pub fn launch(&self, s: &Stream, ty: GgmlType, j: usize, w: u64, mat_bytes: usize, rows: usize, cols: usize, y: u64, ncols: usize, ycols: usize,
                   dst: u64, ldd: usize, moe: Option<(u64, u64, u64, usize)>, cmap: u64, tmp: u64, split: usize, perm4: usize) -> king_cuda::Result<()> {
         let (qkb, uel) = qk(ty);
-        let name = format!("mmq_{}_j{j}", kname(ty).ok_or_else(|| king_cuda::Error { code: -1, msg: format!("mmq: {ty:?}") })?);
+        let name = format!("mmq_{1}_{0}{j}", if moe.is_some() { "m" } else { "j" }, kname(ty).ok_or_else(|| king_cuda::Error { code: -1, msg: format!("mmq: {ty:?}") })?);
         let func = *self.f.get(&name).ok_or_else(|| king_cuda::Error { code: -1, msg: format!("mmq: sem {name}") })?;
         assert!(cols % 256 == 0, "mmq: K {cols} nao e multiplo de 256");
         let ni = rows.div_ceil(MMQ_I) as u32;

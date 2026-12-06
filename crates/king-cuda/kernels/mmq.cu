@@ -497,7 +497,7 @@ static __device__ __forceinline__ void write_back(const float* __restrict__ sum,
 // tiles >= *ngp saem logo.
 // cmap != 0: coluna compacta c -> coluna de saida cmap[c] (< 0 pula). Com gridDim.z > 1 cada fatia de K escreve
 // tmp[z][col][rows] (sem cmap/perm4) e `mmq_reduce` soma.
-template <int TY, int J>
+template <int TY, int J, bool MOE>
 static __device__ __forceinline__ void mmq_body(const char* __restrict__ w, long long mat_bytes, const int* __restrict__ y, float* __restrict__ dst,
         int ldd, int rows, int u_row, int nkb, int ncols, int ycols, const int* __restrict__ gid, const int* __restrict__ gcl, const int* __restrict__ ngp,
         const int* __restrict__ cmap, float* __restrict__ tmp, int perm4) {
@@ -508,9 +508,9 @@ static __device__ __forceinline__ void mmq_body(const char* __restrict__ w, long
     constexpr int YPAD = (J * MMQ_TILE_Y_K + NWARPS * WARP - 1) / (NWARPS * WARP) * (NWARPS * WARP);
     int* tile_x = tile_y + YPAD;
     // MoE: tiles de linha mais internos (blocos vizinhos dividem o y do grupo na L2)
-    const int jt = gid ? blockIdx.y : blockIdx.x, it = gid ? blockIdx.x : blockIdx.y, z = blockIdx.z, S = gridDim.z;
+    const int jt = MOE ? blockIdx.y : blockIdx.x, it = MOE ? blockIdx.x : blockIdx.y, z = blockIdx.z, S = gridDim.z;
     int col_low = jt * J, j_sup = min(J, ncols - col_low);
-    if (gid) {
+    if (MOE) {
         if (jt >= *ngp) return;
         w += (long long)gid[jt] * mat_bytes;
         col_low = gcl[jt] >> 8;
@@ -535,22 +535,22 @@ static __device__ __forceinline__ void mmq_body(const char* __restrict__ w, long
 #pragma unroll
             for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += NWARPS * WARP) {
                 const int l = l0 + tid;
-                if (l < yl) tile_y[l] = by0[l];
+                if (MOE ? l < yl : l0 + NWARPS * WARP <= J * MMQ_TILE_Y_K || l < J * MMQ_TILE_Y_K) tile_y[l] = by0[l];
             }
         }
         __syncthreads();
-        T_<TY>::template dot<J>(tile_x, tile_y, sum, 0, j_sup);
+        T_<TY>::template dot<J>(tile_x, tile_y, sum, 0, MOE ? j_sup : J);  // denso: J constante, sem o teste no laco
         __syncthreads();
         {
             const int* by0 = yb + (long long)ycols * ((kb0 * QK / QK8_1_MMQ) * sz + sz);
 #pragma unroll
             for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += NWARPS * WARP) {
                 const int l = l0 + tid;
-                if (l < yl) tile_y[l] = by0[l];
+                if (MOE ? l < yl : l0 + NWARPS * WARP <= J * MMQ_TILE_Y_K || l < J * MMQ_TILE_Y_K) tile_y[l] = by0[l];
             }
         }
         __syncthreads();
-        T_<TY>::template dot<J>(tile_x, tile_y, sum, MMQ_TILE_NE_K, j_sup);
+        T_<TY>::template dot<J>(tile_x, tile_y, sum, MMQ_TILE_NE_K, MOE ? j_sup : J);
         __syncthreads();
     }
     if (S > 1) write_back<J>(sum, ids, tmp + (long long)z * ncols * rows, rows, row0, i_max, j_sup, 0);
@@ -561,12 +561,15 @@ static __device__ __forceinline__ void mmq_body(const char* __restrict__ w, long
     int ycols, const int* gid, const int* gcl, const int* ngp, const int* cmap, float* tmp, int perm4
 #define MMQ_PASS w, mat_bytes, y, dst, ldd, rows, u_row, nkb, ncols, ycols, gid, gcl, ngp, cmap, tmp, perm4
 #define MMQ_K(NAME, TY, J) \
-    extern "C" __global__ void __launch_bounds__(NWARPS * WARP, 1) mmq_##NAME##_j##J(MMQ_ARGS) { mmq_body<TY, J>(MMQ_PASS); }
+    extern "C" __global__ void __launch_bounds__(NWARPS * WARP, 1) mmq_##NAME##_j##J(MMQ_ARGS) { mmq_body<TY, J, false>(MMQ_PASS); }
+// _m: variante MoE (tiles por expert do mmq_moe_group; mma e y so nas colunas do tile)
+#define MMQ_KM(NAME, TY, J) MMQ_K(NAME, TY, J) \
+    extern "C" __global__ void __launch_bounds__(NWARPS * WARP, 1) mmq_##NAME##_m##J(MMQ_ARGS) { mmq_body<TY, J, true>(MMQ_PASS); }
 MMQ_K(q8_0, 8, 32) MMQ_K(q8_0, 8, 64) MMQ_K(q8_0, 8, 128)
 MMQ_K(q5_k, 13, 32) MMQ_K(q5_k, 13, 64) MMQ_K(q5_k, 13, 128)
 MMQ_K(q6_k, 14, 32) MMQ_K(q6_k, 14, 64) MMQ_K(q6_k, 14, 128)
-MMQ_K(iq4_xs, 23, 16) MMQ_K(iq4_xs, 23, 32) MMQ_K(iq4_xs, 23, 64) MMQ_K(iq4_xs, 23, 128)
-MMQ_K(q4_k, 12, 16) MMQ_K(q4_k, 12, 32) MMQ_K(q4_k, 12, 64) MMQ_K(q4_k, 12, 128)
+MMQ_KM(iq4_xs, 23, 16) MMQ_KM(iq4_xs, 23, 32) MMQ_KM(iq4_xs, 23, 64) MMQ_KM(iq4_xs, 23, 128)
+MMQ_KM(q4_k, 12, 16) MMQ_KM(q4_k, 12, 32) MMQ_KM(q4_k, 12, 64) MMQ_KM(q4_k, 12, 128)
 
 // dst[col*ldd + perm(r)] = soma das S fatias tmp[z][col][r]. grid (ceil(rows/256), ncols).
 extern "C" __global__ void mmq_reduce(const float* __restrict__ tmp, int S, int ncols, int rows, float* __restrict__ dst, int ldd, int perm4) {

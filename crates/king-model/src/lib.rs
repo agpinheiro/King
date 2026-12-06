@@ -8,6 +8,7 @@ pub mod ple;
 pub mod forward;
 pub mod gemv_fast;
 pub mod mk;
+pub mod mmq;
 
 use king_cuda::{DevBuf, Stream};
 

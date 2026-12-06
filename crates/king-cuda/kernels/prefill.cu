@@ -304,3 +304,39 @@ extern "C" __global__ void pf_moe_scatter(const float* Y, const int* gcol, float
     float4* eo = (float4*)(ed + (size_t)p * 2048);
     for (int i = threadIdx.x; i < 512; i += 256) eo[i] = yi[i];
 }
+
+// Roteador do prefill: Y[n*ldy + m] = sum_k W[m][k] X[n*ldx + k] em f32 (W F32 repacked = linha a linha). Tiles 64x64,
+// BK = 16, 256 threads com 4x4 saidas (linhas ty + 16i, colunas tx + 16j). Soma em k na ordem, por thread.
+// Exige K % 16 == 0 e ldx % 4 == 0. grid (ceil(M/64), ceil(N/64)).
+extern "C" __global__ void __launch_bounds__(256) pf_sgemm_nt(const float* __restrict__ W, int M, const float* __restrict__ X, int ldx, int N, int K,
+                                                              float* __restrict__ Y, int ldy) {
+    __shared__ float As[16][64 + 4], Bs[16][64 + 4];
+    const int m0 = blockIdx.x * 64, n0 = blockIdx.y * 64, tx = threadIdx.x % 16, ty = threadIdx.x / 16;
+    const int lr = threadIdx.x / 4, lc = (threadIdx.x % 4) * 4;
+    float acc[4][4] = {};
+    for (int k0 = 0; k0 < K; k0 += 16) {
+        const float4 a = m0 + lr < M ? *(const float4*)(W + (long long)(m0 + lr) * K + k0 + lc) : make_float4(0.f, 0.f, 0.f, 0.f);
+        const float4 b = n0 + lr < N ? *(const float4*)(X + (long long)(n0 + lr) * ldx + k0 + lc) : make_float4(0.f, 0.f, 0.f, 0.f);
+        As[lc][lr] = a.x; As[lc + 1][lr] = a.y; As[lc + 2][lr] = a.z; As[lc + 3][lr] = a.w;
+        Bs[lc][lr] = b.x; Bs[lc + 1][lr] = b.y; Bs[lc + 2][lr] = b.z; Bs[lc + 3][lr] = b.w;
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < 16; kk++) {
+            float av[4], bv[4];
+#pragma unroll
+            for (int i = 0; i < 4; i++) { av[i] = As[kk][ty + 16 * i]; bv[i] = Bs[kk][tx + 16 * i]; }
+#pragma unroll
+            for (int i = 0; i < 4; i++)
+#pragma unroll
+                for (int j = 0; j < 4; j++) acc[i][j] = fmaf(av[i], bv[j], acc[i][j]);
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < 4; i++)
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            const int m = m0 + ty + 16 * i, n = n0 + tx + 16 * j;
+            if (m < M && n < N) Y[(long long)n * ldy + m] = acc[i][j];
+        }
+}

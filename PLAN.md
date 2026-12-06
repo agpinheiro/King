@@ -244,6 +244,19 @@ no graph. Velocidade King Engine f16 (llama-bench `-lm none` na mesma sessão): 
 GEMV ainda são por coluna, sem tensor cores). Recall a 95.951 tokens (q4_0, QR_MK=2): prefill 301 s (318 t/s), resposta
 "St. Petersburg ... reception hosted by Anna Pávlovna Schérer" — correta. Workspace 58,9 MiB por chamada (liberado no fim).
 
+*MMQ no prefill (branch `ke-mmq`, 2026-12-06):* o MMQ do llama.cpp (mma int8 Turing/Ampere, MIT, `kernels/mmq.cu`) com os
+loaders lendo o layout repacked do decode (sem segunda cópia dos pesos), split-K nos densos com poucos tiles; densos, HC
+(hc_down, hc_up com a permutação desfeita na escrita), shared e experts (grupos de 16 pares por expert, sem sync com o
+host) em MMQ; roteador F32 num GEMM f32 64x64; T = 512. King Engine q4_0/f16, mesma sessão que o llama-bench `-lm none`:
+pp512 **2133 t/s** (llama 3881), pp4096 1826 (3971), pp32k 1669 (3093 ± 417): ~5,6x o prefill anterior e 46-55% do llama.
+Perfil a 4096: atenção 22%, GDN 21%, experts 20%, hc 12%, PLE 9%, densos 7%, roteador 3%. Graph f16 pfcheck: top-1 igual a
+1k/3k/8k, cos 0,9945 / 0,9995 / 0,967 (greedy 16/16, 16/16, 3/16). PPL prefill / token a token: graph q4_0 4096 2,3614 /
+2,3853 (−1,0%); King Engine q4_0 4096 2,3323 / 2,3703 (−1,6%), 8192 3,2907 / 3,2982 (−0,23%); f16 4096 2,3604 / 2,3590
+(+0,06%), 8192 3,2775 / 3,2863 (−0,27%) — a ativação em int8 (como no llama.cpp) tira o prefill do bit a bit; dois pontos
+q4_0/4096 fora da faixa de 0,5%, ambos para baixo. Recall 95.951 tokens: 103 s (930 t/s, antes 301 s), resposta correta (St.
+Petersburg, soirée de Anna Pávlovna Schérer). Decode intocado (mediana ctx 4096 5,32 ms contra 5,29 do main na mesma sessão).
+Workspace 203 MiB a T = 512 (por chamada, liberado).
+
 **F6 — MTP e servidor.** Cabeça `blk.40` com verificação de 2–3 tokens no mesmo passo (pesos densos
 lidos uma vez); endpoint OpenAI `/v1/chat/completions` com streaming, depois `/v1/messages`.
 Só aqui avaliar requantizar a parte densa (2,0 GiB em Q5/Q6/Q8): cada GiB a menos é +40% de teto,

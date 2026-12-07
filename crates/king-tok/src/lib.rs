@@ -3,14 +3,16 @@
 //! Pre-tokenizer: regex `LLAMA_VOCAB_PRE_TYPE_QWEN35` de `src/llama-vocab.cpp`; BPE byte-level
 //! GPT-2; `qwen4` liga `ignore_merges` (palavra inteira que ja e token nao passa pelos merges).
 //! Tokens especiais: particao do texto por tokens CONTROL/USER_DEFINED/UNKNOWN, do texto mais
-//! longo para o mais curto; com `parse_special = false` so os USER_DEFINED continuam valendo.
+//! longo para o mais curto; com `parse_special = false` so os USER_DEFINED continuam valendo. No prompt de chat
+//! (`encode_prompt`) so a estrutura do template gera especiais: o texto das mensagens e sempre texto.
 
 use fancy_regex::Regex;
 use std::collections::{BinaryHeap, HashMap};
 use std::cmp::Reverse;
+use std::ops::Range;
 
 mod chat;
-pub use chat::{Effort, Message, Role, ToolCall, format_chat};
+pub use chat::{Effort, Message, Prompt, Role, ToolCall, format_chat};
 
 // token_type do GGUF (enum llama_token_type)
 const TYPE_UNKNOWN: i32 = 2;
@@ -107,6 +109,23 @@ impl Tokenizer {
     }
 
     pub fn encode(&self, text: &str, parse_special: bool) -> Vec<u32> {
+        self.encode_with(text, parse_special, &[])
+    }
+
+    /// Ids de um prompt de chat: tokens especiais so na estrutura do template. Um `<|im_start|>`, `<think>` ou
+    /// `<tool_call>` dentro de `p.plain` (o texto das mensagens) e texto comum, tokenizado junto com o que esta em volta.
+    /// Se nenhum especial cai no texto das mensagens, o resultado e exatamente `encode(&p.text, true)`: os fragmentos de
+    /// texto cru que vao para o pre-tokenizador e o BPE sao os mesmos (nao ha corte novo nas bordas das mensagens).
+    pub fn encode_prompt(&self, p: &Prompt) -> Vec<u32> {
+        self.encode_with(&p.text, true, &p.plain)
+    }
+
+    /// `plain`: faixas ordenadas e disjuntas de `text` onde nenhum especial vale (nem um que so encoste nelas).
+    fn encode_with(&self, text: &str, parse_special: bool, plain: &[Range<usize>]) -> Vec<u32> {
+        let in_plain = |s: usize, e: usize| {
+            let i = plain.partition_point(|r| r.end <= s);
+            i < plain.len() && plain[i].start < e
+        };
         let mut out = Vec::with_capacity(text.len() / 3 + 1);
         // fragmentos: Ok(range de texto cru) ou Err(id especial)
         let mut frags: Vec<Result<(usize, usize), u32>> = vec![Ok((0, text.len()))];
@@ -117,19 +136,26 @@ impl Tokenizer {
             let pat = self.tokens[sid as usize].as_str();
             let mut next = Vec::with_capacity(frags.len());
             for f in frags {
-                let Ok((mut a, b)) = f else {
+                let Ok((a, b)) = f else {
                     next.push(f);
                     continue;
                 };
-                while let Some(p) = text[a..b].find(pat) {
-                    if p > 0 {
-                        next.push(Ok((a, a + p)));
+                // `from`: inicio do texto cru pendente; `at`: onde a busca continua
+                let (mut from, mut at) = (a, a);
+                while let Some(p) = text[at..b].find(pat) {
+                    let (s, e) = (at + p, at + p + pat.len());
+                    if in_plain(s, e) {
+                        at = s + text[s..].chars().next().map_or(1, char::len_utf8);
+                        continue;
+                    }
+                    if s > from {
+                        next.push(Ok((from, s)));
                     }
                     next.push(Err(sid));
-                    a += p + pat.len();
+                    (from, at) = (e, e);
                 }
-                if a < b {
-                    next.push(Ok((a, b)));
+                if from < b {
+                    next.push(Ok((from, b)));
                 }
             }
             frags = next;

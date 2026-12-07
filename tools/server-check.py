@@ -3,7 +3,8 @@
 Testes: basic (OpenAI e Anthropic, stream e nao-stream, temp 0: o texto do stream == o do nao-stream), seed, cache,
 tools, disconnect, ui (a web UI: arquivos, /props, /v1/models e o pedido de chat como a UI manda, com progresso, timings
 por token e o botao de pular o raciocinio), greedy (grava logs/srv-prompt.txt e logs/srv-greedy.json para comparar com `king --prompt`),
-speed (300 tokens, passo mediano e custo do sampling). Sem teste: todos menos speed e greedy.
+speed (300 tokens, passo mediano e custo do sampling), special (`<|im_start|>` literal num arquivo: texto, e o modelo o
+cita num Edit). Sem teste: todos menos speed e greedy.
 """
 import gzip
 import http.client
@@ -317,8 +318,37 @@ def disconnect_prefill():
     print(f"disconnect_prefill: proximo pedido respondeu em {s:.2f} s")
 
 
+def special():
+    """Tokens especiais literais no conteudo sao texto: os ids especiais do prompt sao os do template (os mesmos de um
+    pedido igual sem eles) e o modelo cita o `<|im_start|>` de volta num Edit."""
+    f = ('def render(msgs):\n    out = ""\n    for m in msgs:\n        out += "<|im_start|>" + m.role + "\\n" + m.text + "<|im_end|>\\n"\n'
+         '    out += "<|im_start|>assistant\\n<think>"\n    return out\n')
+    num = lambda t: "".join(f"{i:6}\t{l}\n" for i, l in enumerate(t.splitlines(), 1))
+    S = {"type": "string"}
+    tl = [{"type": "function", "function": {"name": "Edit", "description": "Performs exact string replacement in a file. old_string must match the file exactly.",
+           "parameters": {"type": "object", "properties": {"file_path": S, "old_string": S, "new_string": S}, "required": ["file_path", "old_string", "new_string"]}}}]
+
+    def msgs(text):
+        return [{"role": "system", "content": "You are a coding agent. Use the tools. old_string must be copied exactly from the file."},
+                {"role": "user", "content": "In tpl.py, change the generation prompt line so that it no longer opens the think tag. Use one Edit call."},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "c0", "type": "function", "function": {"name": "Read", "arguments": "{\"file_path\": \"tpl.py\"}"}}]},
+                {"role": "tool", "tool_call_id": "c0", "content": num(text)}]
+    body = {"temperature": 0, "max_tokens": 300, "reasoning_effort": "off", "tools": tl, "king_debug": True}
+    r, _ = post("/v1/chat/completions", dict(body, messages=msgs(f)))
+    clean = f.replace("<|im_start|>", "[S]").replace("<|im_end|>", "[E]").replace("<think>", "[T]")
+    rc, _ = post("/v1/chat/completions", dict(body, messages=msgs(clean), max_tokens=1))
+    sp = lambda ids: [i for i in ids if i >= 248044]  # os especiais do vocab do Qwen4 comecam em <|endoftext|> = 248044
+    assert sp(r["king"]["prompt_ids"]) == sp(rc["king"]["prompt_ids"]), "especial do conteudo virou token de controle"
+    calls = r["choices"][0]["message"].get("tool_calls") or []
+    assert calls, r["choices"][0]["message"]
+    a = json.loads(calls[0]["function"]["arguments"])
+    print(f"  Edit old_string {a.get('old_string')!r}")
+    assert "<|im_start|>" in a.get("old_string", ""), a
+    print("special: ok")
+
+
 TESTS = {"basic": basic, "seed": seed, "cache": cache, "tools": tools, "disconnect": disconnect, "ui": ui, "disconnect_prefill": disconnect_prefill,
-         "greedy": greedy, "speed": speed}
-for t in [a for a in ARGS if a in TESTS] or ["basic", "seed", "cache", "tools", "disconnect", "ui", "disconnect_prefill"]:
+         "greedy": greedy, "speed": speed, "special": special}
+for t in [a for a in ARGS if a in TESTS] or ["basic", "seed", "cache", "tools", "disconnect", "ui", "disconnect_prefill", "special"]:
     print(f"== {t}")
     TESTS[t]()

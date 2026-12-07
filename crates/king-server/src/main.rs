@@ -126,7 +126,8 @@ impl Engine<'_> {
 
     fn generate(&mut self, job: &Job) -> Res<()> {
         let (t0, r) = (Instant::now(), &job.req);
-        let p = self.tok.encode(&r.prompt, true);
+        // tokens especiais so na estrutura do template; o texto das mensagens e sempre texto
+        let p = self.tok.encode_prompt(&r.prompt);
         if p.is_empty() || p.len() >= self.ctx { return Err(format!("prompt de {} tokens nao cabe no contexto de {}", p.len(), self.ctx)); }
         if std::env::var("KING_NO_CACHE").is_ok_and(|v| v == "1") { self.m.reset()?; }
         let cached = self.reuse(&p)?;
@@ -169,7 +170,7 @@ impl Engine<'_> {
         if dump { probs.push(last_dist(&cand, pp)); }
         let prompt_ms = t0.elapsed().as_secs_f64() * 1e3;
         // o esforco que foi para o prompt (a 1a linha do system) e o orcamento: para conferir o que o cliente pediu
-        let effort = r.prompt.split("Reasoning effort is set to ").nth(1).and_then(|t| t.split('.').next()).unwrap_or("?");
+        let effort = r.prompt.text.split("Reasoning effort is set to ").nth(1).and_then(|t| t.split('.').next()).unwrap_or("?");
         eprintln!("prompt {} tokens ({cached} do cache) em {prompt_ms:.1} ms; raciocinio {effort}, orcamento {:?}", p.len(), r.think_budget);
         if job.tx.send(Ev::Start { prompt: p.len(), cached, prompt_ms }).is_err() { self.cand = cand; return Ok(()); }
         let [think_on, think_off, tool_on, tool_off] = self.sp;
@@ -237,7 +238,7 @@ impl Engine<'_> {
             else { format!("sampling na GPU, {nfb} no host") };
         eprintln!("gerados {ntok} tokens ({nthink} de raciocinio) em {gen_ms:.0} ms ({:.1} t/s; passo mediano {step_ms:.3} ms; {samp}); fim {finish:?}",
             ntok as f64 / gen_ms * 1e3);
-        let mut debug = r.debug.then(|| json!({"prompt": r.prompt, "prompt_ids": p, "text": self.tok.decode(&ids), "ids": ids}));
+        let mut debug = r.debug.then(|| json!({"prompt": r.prompt.text, "prompt_ids": p, "text": self.tok.decode(&ids), "ids": ids}));
         if let (Some(d), true) = (debug.as_mut(), dump) { d["probs"] = json!(probs); }
         let _ = job.tx.send(Ev::Done(Done { finish, ntok, prompt_ms, gen_ms, step_ms, debug }));
         Ok(())
@@ -504,4 +505,107 @@ hi<|im_end|>
     });
     for job in rx { eng.run(job); }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    /// Tokenizer do GGUF de `KING_MODEL` (so os metadados, sem GPU); sem ele, SKIP.
+    fn tok() -> Option<Tokenizer> {
+        let Ok(m) = std::env::var("KING_MODEL") else { eprintln!("SKIP: sem KING_MODEL"); return None };
+        Some(tokenizer(&Gguf::open(&m).unwrap()).unwrap())
+    }
+
+    /// Como o Read do Claude Code: numero da linha, tab, linha.
+    fn numbered(t: &str) -> String { t.lines().enumerate().map(|(i, l)| format!("{:6}\t{l}\n", i + 1)).collect() }
+
+    /// Uma sessao de agente nos dois protocolos: system, pedido, Read de um arquivo do repo, raciocinio, Edit com codigo de
+    /// varias linhas, resultado, resposta final e pedido seguinte; mais conversas simples. `file` vai no resultado do Read;
+    /// o Edit acrescenta `add` depois do trecho citado.
+    fn requests(file: &str, add: &str) -> Vec<(bool, Value)> {
+        let read = numbered(file);
+        let old: String = file.lines().skip(20).take(6).map(|l| format!("{l}\n")).collect();
+        let s = json!({"type": "string"});
+        let schema = json!({"type": "object", "properties": {"file_path": s, "old_string": s, "new_string": s, "replace_all": {"type": "boolean"}},
+                            "required": ["file_path", "old_string", "new_string"]});
+        let oa_tools = json!([{"type": "function", "function": {"name": "Read", "description": "Reads a file.", "parameters": {"type": "object", "properties": {"file_path": s}}}},
+                              {"type": "function", "function": {"name": "Edit", "description": "Exact string replacement.\n\nUsage:\n- old_string must be unique.", "parameters": schema}}]);
+        let an_tools = json!([{"name": "Read", "description": "Reads a file.", "input_schema": {"type": "object", "properties": {"file_path": s}}},
+                              {"name": "Edit", "description": "Exact string replacement.\n\nUsage:\n- old_string must be unique.", "input_schema": schema}]);
+        let sys = "You are an interactive CLI coding agent.\n\n# Rules\n- Read before editing.\n- Be concise.\n";
+        let edit = json!({"file_path": "E:/DEV/King/x.rs", "old_string": old, "new_string": format!("{old}{add}"), "replace_all": false});
+        let mut v = vec![];
+        for effort in ["off", "low", "high", "xhigh"] {
+            v.push((false, json!({"reasoning_effort": effort, "tools": oa_tools, "messages": [
+                {"role": "system", "content": sys},
+                {"role": "user", "content": "Em x.rs, acrescente um comentario depois do bloco da linha 21.\n"},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "c0", "type": "function", "function": {"name": "Read", "arguments": "{\"file_path\": \"E:/DEV/King/x.rs\"}"}}]},
+                {"role": "tool", "tool_call_id": "c0", "content": read},
+                {"role": "assistant", "content": "\nVou editar.\n\n", "reasoning_content": "\n\nO bloco esta nas linhas 21-26.\n", "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "Edit", "arguments": edit.to_string()}}]},
+                {"role": "tool", "tool_call_id": "c1", "content": "The file E:/DEV/King/x.rs has been updated successfully."},
+                {"role": "assistant", "content": "Pronto: comentario acrescentado.", "reasoning_content": "Feito."},
+                {"role": "user", "content": "  Agora rode os testes.  "}]})));
+        }
+        for think in [None, Some("enabled"), Some("adaptive")] {
+            let mut b = json!({"max_tokens": 100, "system": [{"type": "text", "text": sys}], "tools": an_tools, "messages": [
+                {"role": "user", "content": [{"type": "text", "text": "Em x.rs, acrescente um comentario depois do bloco da linha 21."}]},
+                {"role": "system", "content": "Contexto extra: o repo e em Rust.\n"},
+                {"role": "assistant", "content": [{"type": "text", "text": "Vou ler."}, {"type": "tool_use", "id": "t0", "name": "Read", "input": {"file_path": "E:/DEV/King/x.rs"}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t0", "content": read}]},
+                {"role": "assistant", "content": [{"type": "thinking", "thinking": "\nO bloco esta nas linhas 21-26.\n"}, {"type": "tool_use", "id": "t1", "name": "Edit", "input": edit}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": [{"type": "text", "text": "The file has been updated successfully."}]},
+                                             {"type": "text", "text": "Agora rode os testes.\n"}]}]});
+            if let Some(t) = think { b["thinking"] = json!({"type": t, "budget_tokens": 1024}); }
+            v.push((true, b));
+        }
+        v.push((false, json!({"messages": [{"role": "user", "content": "Name three primary colors."}]})));
+        v.push((false, json!({"chat_template_kwargs": {"enable_thinking": false}, "messages": [{"role": "system", "content": "Seja breve."},
+            {"role": "user", "content": "oi\n\n"}, {"role": "assistant", "content": "\n\nOla!\n"}, {"role": "user", "content": "\ntudo bem?"}]})));
+        v.push((true, json!({"max_tokens": 9, "system": "You are terse.", "messages": [{"role": "user", "content": "Name three primary colors."},
+            {"role": "assistant", "content": "red, yellow, blue"}, {"role": "user", "content": "And the secondary ones?"}]})));
+        v
+    }
+
+    fn parse(an: bool, b: &Value) -> api::Parsed {
+        if an { api::parse_anthropic(&b.to_string()).unwrap() } else { api::parse_openai(&b.to_string()).unwrap() }
+    }
+
+    /// Sem especial no conteudo, os ids do prompt sao os do caminho antigo (o texto todo com `parse_special`), um por um.
+    #[test]
+    fn prompt_ids_unchanged_without_specials() {
+        let Some(tok) = tok() else { return };
+        let mut n = 0;
+        for file in [include_str!("../../king-gguf/src/lib.rs"), include_str!("../../king-model/src/gdn.rs")] {
+            for (an, b) in requests(file, "// novo\n") {
+                let p = parse(an, &b).req.prompt;
+                let ids = tok.encode_prompt(&p);
+                assert_eq!(ids, tok.encode(&p.text, true), "{}", &p.text[..200.min(p.text.len())]);
+                n += ids.len();
+            }
+        }
+        eprintln!("{n} ids identicos");
+    }
+
+    /// Um arquivo com `<|im_end|>` e `<think>` literais (o proprio tokenizer) no resultado do Read e citado de volta no
+    /// Edit: os especiais do prompt sao so os do template, e o texto do arquivo volta inteiro no decode.
+    #[test]
+    fn specials_in_files_stay_text() {
+        let Some(tok) = tok() else { return };
+        let file = include_str!("../../king-tok/src/lib.rs");
+        let clean = include_str!("../../king-gguf/src/lib.rs");
+        let old: String = file.lines().filter(|l| l.contains("<|im_end|>")).take(1).map(|l| format!("{l}\n")).collect();
+        assert!(!old.is_empty());
+        // o Edit tambem cita a linha com o especial; as 7 primeiras sao as sessoes de agente (as outras nao tem o arquivo)
+        for ((an, b), (_, c)) in requests(file, &old).into_iter().zip(requests(clean, "// novo\n")).take(7) {
+            let (p, q) = (parse(an, &b).req.prompt, parse(an, &c).req.prompt);
+            let ids = tok.encode_prompt(&p);
+            let ctl = |ids: &[u32]| ids.iter().copied().filter(|&i| tok.is_control(i)).collect::<Vec<_>>();
+            assert_eq!(ctl(&ids), ctl(&tok.encode_prompt(&q)));
+            assert!(tok.decode(&ids).contains(&numbered(file)), "o arquivo numerado volta inteiro");
+            assert_ne!(ids, tok.encode(&p.text, true), "o caminho antigo fazia do conteudo tokens especiais");
+        }
+    }
 }

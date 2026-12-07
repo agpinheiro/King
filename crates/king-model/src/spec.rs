@@ -1,7 +1,8 @@
 //! Decodificacao especulativa (docs/mtp-plan.md, Fase 1: resultado): rascunhadores e a politica que escolhe k.
 //!
 //! O laco (no `king --spec` e no king-server) e sempre o mesmo:
-//! 1. a politica olha o historico e escolhe a fonte e k (0 = passo T = 1);
+//! 1. a politica olha o historico e escolhe a fonte e k (0 = passo T = 1); antes, resolve contra os tokens emitidos as
+//!    continuacoes que propos (ou teria proposto) nos passos anteriores e aprende delas;
 //! 2. `Model::verify([ultimo, d1 .. dk])` da os ids das k + 1 colunas e quantos rascunhos o `s6_accept` aceitou (a);
 //! 3. o chamador emite os ids 0 ..= a (ou para antes, num stop), faz `spec_commit(c)` e informa a politica (`learn`).
 //!
@@ -115,9 +116,10 @@ fn bucket(n: usize) -> usize { BUCKETS.iter().rposition(|&b| n >= b).unwrap_or(0
 #[derive(Clone, Debug)]
 pub struct Cost(pub [f64; KMAX + 2]);
 impl Cost {
-    /// Medido no King (docs/mtp-plan.md, Fase 1: resultado; contexto curto, 2026-12-07). T = 5 e 7 interpolados.
+    /// Medido no King (docs/mtp-plan.md, Fase 1c; contexto curto, f16, 2026-12-07). T = 5 e 7 interpolados. O laco
+    /// corrige online (`observe_v`) so os T que usa: uma tabela velha e cara para T grande tambem prende o k embaixo.
     pub fn measured() -> Self {
-        let (v1, v2, v3, v4, v6, v8) = (4.78, 9.20, 10.91, 12.96, 17.06, 19.2);
+        let (v1, v2, v3, v4, v6, v8) = (4.75, 8.23, 9.65, 11.19, 14.27, 16.98);
         Cost([0.0, v1, v2, v3, v4, (v4 + v6) / 2.0, v6, (v6 + v8) / 2.0, v8])
     }
     /// `KING_SPEC_V="v1,v2,v3,v4,v6,v8"` substitui a tabela medida.
@@ -134,39 +136,62 @@ impl Cost {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Src { None, Lookup, Dflash }
 
-/// O que a politica decidiu para um passo: fonte, rascunho (k = len) e o balde (para o `learn`).
-pub struct Plan { pub src: Src, pub draft: Vec<u32>, bucket: usize }
+/// O que a politica decidiu para um passo: fonte e rascunho (k = len).
+pub struct Plan { pub src: Src, pub draft: Vec<u32> }
 impl Plan {
     /// Passo T = 1 (sem rascunho), para o `learn` quando o chamador desiste do rascunho.
-    pub fn none() -> Self { Plan { src: Src::None, draft: vec![], bucket: 0 } }
+    pub fn none() -> Self { Plan { src: Src::None, draft: vec![] } }
 }
 
+/// Esquecimento das contagens do lookup por observacao resolvida no balde, e das do DFlash2 por observacao dele (o 0,9 e
+/// o da media movel de antes: ~10 rascunhos).
+const DECAY: f64 = 0.97;
+const D_DECAY: f64 = 0.9;
+/// Observacoes esperando tokens; acima disso a mais velha cai (so acontece se o chamador parar de chamar `plan`).
+const PEND_MAX: usize = 32;
+/// Prior do lookup: aceitacao 0,5 com peso 2 (`accd`/`tried` = 1/2), pessimista de proposito: com qualquer V(T) real
+/// (V(2) > 1,5 V(1)) ele nao rascunha sem evidencia, e a evidencia vem de graca pelo contrafactual (antes era 0,7, que
+/// com a tabela da Fase 1c ja pagava k = 2 sem nada observado: o `new` rascunhava a toa em cada balde novo). O DFlash2
+/// fica com 0,7 (1,4/2): la a evidencia custa um rascunho.
+const L_PRIOR: f64 = 1.0;
+
+/// Uma continuacao proposta em `hist.len() == at` (o lookup inteiro, ate KMAX, ou o rascunho inteiro do DFlash2), esperando
+/// os tokens emitidos para ser resolvida: quantas posicoes teriam sido aceitas se ela inteira tivesse sido verificada.
+struct Pend { at: usize, last: u32, src: Src, b: usize, cont: Vec<u32> }
+
 /// Politica adaptX do estudo do lookup (docs/lookup-aceitacao.md; tools/lookup/sim.py) e o DFlash2 por cima:
-/// - lookup: por balde de casamento e posicao j, P(aceita j | aceitou j - 1) aprendida online (prior 0,7 peso 2,
-///   esquecimento 0,97 por passo com rascunho, sonda k = 1 depois de 32 casamentos sem rascunho); k maximiza
-///   (1 + sum_j prod p) / V(k + 1) contra 1 / V(1), so com k em `KS`;
-/// - sem lookup que pague (ou casamento < `dflash_min`): o DFlash2 com k fixo, se a media movel do que ele aceita pagar
-///   V(k + 1) + o custo dele; senao, T = 1 (com uma sonda a cada 32 passos para reavaliar).
+/// - lookup: por balde de casamento e posicao j, P(aceita j | aceitou j - 1) aprendida online (prior 0,5 peso 2,
+///   esquecimento 0,97 por observacao); k maximiza (1 + sum_j prod p) / V(k + 1) contra 1 / V(1), so com k em `KS`;
+/// - **contrafactual** (docs/mtp-plan.md, "Politica: exploracao de k"): todo passo em que o lookup casa guarda a
+///   continuacao inteira (ate KMAX), rascunhe ele k = 0, 2 ou 7, e a resolve contra os tokens que de fato sairam quando eles
+///   chegam (nos `plan` seguintes). Como os tokens emitidos nao dependem de k (greedy, e o sampling do King anda o RNG por
+///   token emitido), isso e exatamente o que o verify teria aceitado com o rascunho inteiro. Antes, so as posicoes
+///   verificadas (j <= min(a + 1, k)) aprendiam: as alem de k ficavam no prior e o k longo nunca era testado; e com
+///   k = 0 nada aprendia, dai a sonda, que agora nao e necessaria;
+/// - DFlash2: o rascunho e sempre de `dk` tokens (o custo dele quase nao depende de k: as 5 camadas leem os pesos uma vez
+///   para o bloco), a verificacao so dos k que pagam mais, k em {1, 2, 3} pela aceitacao por posicao, e as posicoes alem
+///   de k resolvidas como as do lookup. Entra se pagar V(k + 1) + o custo dele e se render mais que o rascunho do lookup
+///   (o lookup com casamento >= `dflash_min` tem preferencia); senao, T = 1, com uma sonda (verificando k = 1) depois de
+///   32 passos sem pagar, dobrando ate 512 enquanto ele nao voltar a pagar.
 pub struct Policy {
     pub cost: Cost,
     tried: [[f64; KMAX + 1]; BUCKETS.len()],
     accd: [[f64; KMAX + 1]; BUCKETS.len()],
-    skip: [u32; BUCKETS.len()],
-    /// casamentos sem rascunho ate a proxima sonda, por balde (32 ..= 512)
-    probe: [u32; BUCKETS.len()],
+    pend: Vec<Pend>,
     lk: Lookup,
-    /// DFlash2: k, media movel dos aceitos por passo, custo medio (ms), passos desde a ultima tentativa
+    /// DFlash2: tamanho do rascunho (o maior k que ele verifica)
     pub dk: usize,
     pub dflash: bool,
     pub dflash_min: usize,
     /// O lookup entra (KING_SPEC_SRC != dflash).
     pub lookup: bool,
-    /// O DFlash2 sem o teste de custo: todo passo sem lookup longo vira rascunho dele (KING_SPEC_DFORCE, medicao).
+    /// O DFlash2 sem o teste de custo: todo passo sem lookup longo vira rascunho dele com k = dk (KING_SPEC_DFORCE, medicao).
     pub d_force: bool,
-    d_acc: f64,
+    d_tried: [f64; KMAX + 1],
+    d_accd: [f64; KMAX + 1],
     pub d_cost: f64,
     d_skip: u32,
-    /// passos sem pagar ate a proxima sonda do DFlash2 (32 ..= 512, dobra a cada sonda que nao pagou)
+    /// passos sem pagar ate a proxima sonda do DFlash2 (32 ..= 512, dobra a cada sonda; volta a 32 quando ele paga)
     d_probe: u32,
     /// Contadores (passos, rascunhados, aceitos, tokens) por fonte: [lookup, dflash]
     pub stats: [[u64; 4]; 2],
@@ -175,70 +200,100 @@ pub struct Policy {
 
 impl Policy {
     pub fn new(cost: Cost, dflash: bool, dk: usize) -> Self {
-        Policy { cost, tried: [[2.0; KMAX + 1]; BUCKETS.len()], accd: [[1.4; KMAX + 1]; BUCKETS.len()], skip: [0; BUCKETS.len()], probe: [32; BUCKETS.len()], lk: Lookup::new(),
+        Policy { cost, tried: [[2.0; KMAX + 1]; BUCKETS.len()], accd: [[L_PRIOR; KMAX + 1]; BUCKETS.len()], pend: vec![], lk: Lookup::new(),
                  dk: k_fit(dk.clamp(1, KMAX)), dflash, dflash_min: std::env::var("KING_SPEC_DMIN").ok().and_then(|v| v.parse().ok()).unwrap_or(6),
-                 lookup: true, d_force: false,
-                 d_acc: 1.5, d_cost: 1.4, d_skip: 0, d_probe: 32, stats: [[0; 4]; 2], t1_steps: 0 }
+                 lookup: true, d_force: false, d_tried: [2.0; KMAX + 1], d_accd: [1.4; KMAX + 1],
+                 d_cost: 1.4, d_skip: 0, d_probe: 32, stats: [[0; 4]; 2], t1_steps: 0 }
     }
 
-    /// O lookup sozinho (o adaptX): o rascunho e o balde, ou vazio.
-    fn lookup(&mut self, hist: &[u32]) -> (Vec<u32>, usize, usize) {
-        let (n, cont) = self.lk.find(hist);
-        if n == 0 || cont.is_empty() { return (vec![], 0, 0); }
-        let b = bucket(n);
-        let c1 = self.cost.v(1);
-        let (mut best, mut k, mut prod, mut e) = (1.0 / c1, 0usize, 1.0, 1.0);
-        for j in 1..=cont.len().min(KMAX) {
-            prod *= self.accd[b][j] / self.tried[b][j];
+    /// O melhor k em `KS` (ate `kmax`) para a aceitacao por posicao `acc/tried` e o custo extra `extra` (ms): (k, tokens/ms).
+    /// k = 0 e o T = 1.
+    fn best_k(&self, accd: &[f64; KMAX + 1], tried: &[f64; KMAX + 1], kmax: usize, extra: f64) -> (usize, f64) {
+        let (mut best, mut k, mut prod, mut e) = (1.0 / self.cost.v(1), 0usize, 1.0, 1.0);
+        for j in 1..=kmax.min(KMAX) {
+            prod *= accd[j] / tried[j];
             e += prod;
-            if KS.contains(&j) && e / self.cost.v(j + 1) > best { best = e / self.cost.v(j + 1); k = j; }
+            let r = e / (self.cost.v(j + 1) + extra);
+            if KS.contains(&j) && r > best { best = r; k = j; }
         }
-        self.skip[b] = if k == 0 { self.skip[b] + 1 } else { 0 };
-        // sonda: o V(T) medido e mais caro que o projetado no sim.py (k = 2 depois de 16): k = 1 depois de `probe[b]`
-        // casamentos sem rascunho; sonda errada dobra o intervalo (ate 512), certa volta a 32 (`learn`)
-        if self.skip[b] >= self.probe[b] { k = 1; self.skip[b] = 0; }
-        (cont[..k].to_vec(), n, b)
+        (k, best)
     }
 
-    /// Decide o passo. `dflash` = o rascunho do DFlash2 sob demanda (so chamado se a politica quiser ele).
+    /// Resolve as continuacoes pendentes contra os tokens emitidos (o fim de `hist`). Uma continuacao fecha no primeiro
+    /// token que nao bate (tentada ate ali) ou quando todos os dela chegaram; um `hist` que nao continua o da proposta
+    /// (outro pedido, cache de prompt) descarta tudo.
+    fn resolve(&mut self, hist: &[u32]) {
+        let mut i = 0;
+        while i < self.pend.len() {
+            let p = &self.pend[i];
+            if hist.len() < p.at || hist[p.at - 1] != p.last { self.pend.clear(); return; }
+            let got = &hist[p.at..];
+            let n = p.cont.len().min(got.len());
+            let r = p.cont[..n].iter().zip(got).take_while(|(x, y)| x == y).count();
+            if r == n && n < p.cont.len() { i += 1; continue; }
+            let p = self.pend.remove(i);
+            let tr = (r + 1).min(p.cont.len());
+            let (t, a, dc) = match p.src {
+                Src::Dflash => (&mut self.d_tried, &mut self.d_accd, D_DECAY),
+                _ => (&mut self.tried[p.b], &mut self.accd[p.b], DECAY),
+            };
+            for x in t.iter_mut().chain(a.iter_mut()) { *x *= dc; }
+            for j in 1..=tr { t[j] += 1.0; a[j] += (j <= r) as u8 as f64; }
+        }
+    }
+
+    fn push(&mut self, hist: &[u32], src: Src, b: usize, cont: &[u32]) {
+        if self.pend.len() >= PEND_MAX { self.pend.remove(0); }
+        self.pend.push(Pend { at: hist.len(), last: hist[hist.len() - 1], src, b, cont: cont.to_vec() });
+    }
+
+    /// O lookup sozinho (o adaptX): o rascunho, o tamanho do casamento e os tokens/ms esperados dele.
+    fn lookup(&mut self, hist: &[u32]) -> (Vec<u32>, usize, f64) {
+        let (n, cont) = self.lk.find(hist);
+        if n == 0 || cont.is_empty() { return (vec![], 0, 0.0); }
+        let b = bucket(n);
+        self.push(hist, Src::Lookup, b, &cont);
+        let (k, r) = self.best_k(&self.accd[b], &self.tried[b], cont.len(), 0.0);
+        (cont[..k].to_vec(), n, r)
+    }
+
+    /// Decide o passo. `dflash(k)` = o rascunho de k tokens do DFlash2 sob demanda (so chamado se a politica quiser ele).
     pub fn plan(&mut self, hist: &[u32], dflash: &mut dyn FnMut(usize) -> Vec<u32>) -> Plan {
-        let (d, n, b) = if self.lookup { self.lookup(hist) } else { (vec![], 0, 0) };
-        if !d.is_empty() && (n >= self.dflash_min || !self.dflash) { return Plan { src: Src::Lookup, draft: d, bucket: b }; }
+        if hist.is_empty() { return Plan::none(); }
+        self.resolve(hist);
+        let (d, n, lr) = if self.lookup { self.lookup(hist) } else { (vec![], 0, 0.0) };
+        if !d.is_empty() && (n >= self.dflash_min || !self.dflash) { return Plan { src: Src::Lookup, draft: d }; }
         if self.dflash {
-            let k = self.dk;
-            let pays = self.d_force || (1.0 + self.d_acc) / (self.cost.v(k + 1) + self.d_cost) > 1.0 / self.cost.v(1);
-            self.d_skip = if pays { 0 } else { self.d_skip + 1 };
-            if pays || self.d_skip >= self.d_probe {
-                self.d_skip = 0;
-                let dd = dflash(k);
-                if !dd.is_empty() { return Plan { src: Src::Dflash, draft: dd, bucket: 0 }; }
+            let (k, dr) = self.best_k(&self.d_accd, &self.d_tried, self.dk, self.d_cost);
+            let pays = self.d_force || (k > 0 && (d.is_empty() || dr > lr));
+            if pays { self.d_skip = 0; self.d_probe = 32; } else { self.d_skip += 1; }
+            let probe = !pays && self.d_skip >= self.d_probe;
+            if probe { self.d_skip = 0; self.d_probe = (self.d_probe * 2).min(512); }
+            if pays || probe {
+                let kv = if self.d_force { self.dk } else if probe { 1 } else { k };
+                let mut dd = dflash(self.dk);
+                if !dd.is_empty() {
+                    self.push(hist, Src::Dflash, 0, &dd);
+                    dd.truncate(kv);
+                    return Plan { src: Src::Dflash, draft: dd };
+                }
             }
         }
-        if !d.is_empty() { return Plan { src: Src::Lookup, draft: d, bucket: b }; }
-        Plan { src: Src::None, draft: vec![], bucket: 0 }
+        if !d.is_empty() { return Plan { src: Src::Lookup, draft: d }; }
+        Plan::none()
     }
 
-    /// O resultado do passo: `a` rascunhos aceitos de `p.draft.len()`, `ms` do rascunho (DFlash2: o custo medido).
+    /// O resultado do passo: `a` rascunhos aceitos de `p.draft.len()`, `ms` do rascunho (DFlash2: o custo medido). So
+    /// contadores e o custo do DFlash2: a aceitacao por posicao vem do `resolve`, no `plan` seguinte.
     pub fn learn(&mut self, p: &Plan, a: usize, ms: f64) {
         let k = p.draft.len();
-        match p.src {
-            Src::None => self.t1_steps += 1,
-            Src::Lookup => {
-                let b = p.bucket;
-                for x in self.tried[b].iter_mut().chain(self.accd[b].iter_mut()) { *x *= 0.97; }
-                for j in 1..=(a + 1).min(k) { self.tried[b][j] += 1.0; self.accd[b][j] += (j <= a) as u8 as f64; }
-                self.probe[b] = if a > 0 { 32 } else { (self.probe[b] * 2).min(512) };
-                let s = &mut self.stats[0]; s[0] += 1; s[1] += k as u64; s[2] += a as u64; s[3] += a as u64 + 1;
-            }
-            Src::Dflash => {
-                self.d_acc = 0.9 * self.d_acc + 0.1 * a as f64;
-                if ms > 0.0 { self.d_cost = 0.9 * self.d_cost + 0.1 * ms; }
-                // a sonda pagou (tokens por ms acima do T = 1)? senao a proxima fica para o dobro de passos
-                let paid = (1.0 + a as f64) / (self.cost.v(k + 1) + self.d_cost) > 1.0 / self.cost.v(1);
-                self.d_probe = if paid { 32 } else { (self.d_probe * 2).min(512) };
-                let s = &mut self.stats[1]; s[0] += 1; s[1] += k as u64; s[2] += a as u64; s[3] += a as u64 + 1;
-            }
-        }
+        let i = match p.src {
+            Src::None => { self.t1_steps += 1; return; }
+            Src::Lookup => 0,
+            Src::Dflash => { if ms > 0.0 { self.d_cost = 0.9 * self.d_cost + 0.1 * ms; } 1 }
+        };
+        let s = &mut self.stats[i];
+        s[0] += 1; s[1] += k as u64; s[2] += a as u64; s[3] += a as u64 + 1;
     }
 
     /// Custo medido de uma verificacao de `t` colunas (ms de parede, com a sincronizacao): media movel sobre a tabela.
@@ -303,5 +358,125 @@ mod tests {
         assert_eq!(pl.src, Src::None);
         assert_eq!(k_fit(4), 3);
         assert_eq!(k_fit(6), 5);
+    }
+
+    /// Sequencia pseudoaleatoria de `n` tokens.
+    fn seq(n: usize, mut x: u64) -> Vec<u32> {
+        (0..n).map(|_| { x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (x >> 40) as u32 % 5000 }).collect()
+    }
+
+    /// O laco do `king --spec` contra uma "verdade" fixa: o verify aceita o prefixo do rascunho igual a ela e emite o
+    /// token seguinte dela. Devolve (passos, tokens) da segunda metade e os k de cada passo.
+    fn drive(p: &mut Policy, prompt: &[u32], truth: &[u32], df: &mut dyn FnMut(&[u32], usize) -> Vec<u32>) -> (usize, usize, Vec<usize>) {
+        let mut hist = prompt.to_vec();
+        let (mut i, mut steps2, mut toks2, mut ks) = (0, 0, 0, vec![]);
+        while i < truth.len() {
+            hist.push(truth[i]);
+            i += 1;
+            let h = hist.clone();
+            let pl = p.plan(&hist, &mut |k| df(&h, k));
+            let k = pl.draft.len().min(truth.len() - i);
+            let a = pl.draft[..k].iter().zip(&truth[i..]).take_while(|(x, y)| x == y).count();
+            p.learn(&pl, a, 1.5);
+            hist.extend_from_slice(&truth[i..i + a]);
+            i += a;
+            ks.push(k);
+            if i > truth.len() / 2 { steps2 += 1; toks2 += a + 1; }
+        }
+        (steps2, toks2, ks)
+    }
+
+    #[test]
+    fn counterfactual_reaches_long_k() {
+        // edicao: a resposta copia um trecho do prompt; o lookup acerta tudo. O prior nao rascunha (k = 0 no 1o passo);
+        // antes, as posicoes alem de k nunca saiam do prior (k ficava em 2-3). Com o contrafactual o k chega a 7.
+        let s = seq(600, 7);
+        let (prompt, truth) = (s.clone(), s[40..400].to_vec());
+        let mut p = Policy::new(Cost::measured(), false, 3);
+        let (st, tk, ks) = drive(&mut p, &prompt[..400], &truth, &mut |_, _| vec![]);
+        assert!(tk as f64 / st as f64 > 7.5, "tokens/passo {} ({ks:?})", tk as f64 / st as f64);
+        assert_eq!(ks[0], 0);
+        // o ultimo passo pode ser cortado pelo fim da verdade
+        assert!(ks[ks.len() - 21..ks.len() - 1].iter().all(|&k| k == 7), "{ks:?}");
+    }
+
+    #[test]
+    fn counterfactual_credits_beyond_k() {
+        let s = seq(100, 3);
+        let mut p = Policy::new(Cost::measured(), false, 3);
+        let hist = [&s[..], &s[..20]].concat();
+        let pl = p.plan(&hist, &mut |_| vec![]);
+        assert!(pl.draft.is_empty());
+        let b = bucket(16);
+        assert_eq!(p.pend.len(), 1);
+        assert_eq!(p.pend[0].cont, s[20..27].to_vec());
+        // sairam s[20..23]: as posicoes 1..=3 batem, 4..7 esperam
+        let h2 = [&hist[..], &s[20..23]].concat();
+        p.plan(&h2, &mut |_| vec![]);
+        assert!(p.pend.iter().any(|q| q.at == hist.len()));
+        assert!((p.tried[b][3] - 2.0).abs() < 1e-9 && (p.tried[b][4] - 2.0).abs() < 1e-9);
+        // chegam s[23..26] e um token errado no lugar de s[26]: 4..6 aceitos, 7 tentado e recusado
+        let h3 = [&h2[..], &s[23..26], &[9999]].concat();
+        p.plan(&h3, &mut |_| vec![]);
+        assert!(!p.pend.iter().any(|q| q.at == hist.len()));
+        // duas observacoes no balde: a do primeiro plan (6 aceitos, 7 tentados) e a do plan de h2 (continuacao s[23..30]:
+        // 3 aceitos, a 4a recusada pelo 9999)
+        let (t, a) = (p.tried[b], p.accd[b]);
+        for j in 1..=7 {
+            let t1 = 2.0 * DECAY + 1.0;
+            let a1 = L_PRIOR * DECAY + (j <= 6) as u8 as f64;
+            let (t2, a2) = (t1 * DECAY + (j <= 4) as u8 as f64, a1 * DECAY + (j <= 3) as u8 as f64);
+            assert!((t[j] - t2).abs() < 1e-9 && (a[j] - a2).abs() < 1e-9, "j {j}: {} {} contra {t2} {a2}", t[j], a[j]);
+        }
+    }
+
+    #[test]
+    fn pending_dropped_on_new_history() {
+        let s = seq(100, 5);
+        let mut p = Policy::new(Cost::measured(), false, 3);
+        p.plan(&[&s[..], &s[..20]].concat(), &mut |_| vec![]);
+        assert_eq!(p.pend.len(), 1);
+        // outro pedido: historico que nao continua o anterior
+        let t = seq(50, 9);
+        p.plan(&t, &mut |_| vec![]);
+        assert!(p.pend.iter().all(|q| q.at == t.len()));
+        assert!((p.tried[bucket(16)][1] - 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn dflash_k_adaptive() {
+        let mut p = Policy::new(Cost::measured(), true, 3);
+        p.lookup = false;
+        let set = |p: &mut Policy, q: [f64; 3]| { for j in 1..=3 { p.d_tried[j] = 100.0; p.d_accd[j] = 100.0 * q[j - 1]; } };
+        let mut asked = vec![];
+        // p3 baixo: k = 2 paga mais que 3; o rascunho pedido continua sendo de 3 (as posicoes alem de k se resolvem depois)
+        set(&mut p, [0.95, 0.95, 0.1]);
+        let pl = p.plan(&[1, 2, 3], &mut |k| { asked.push(k); vec![7, 8, 9] });
+        assert_eq!((pl.src, pl.draft.clone()), (Src::Dflash, vec![7, 8]));
+        assert_eq!(p.pend.last().unwrap().cont, vec![7, 8, 9]);
+        set(&mut p, [0.95, 0.95, 0.95]);
+        let pl = p.plan(&[1, 2, 3], &mut |k| { asked.push(k); vec![7, 8, 9] });
+        assert_eq!(pl.draft, vec![7, 8, 9]);
+        assert!(asked.iter().all(|&k| k == 3));
+        // aceitacao baixa: T = 1, e a sonda (k = 1) depois de 32 passos
+        set(&mut p, [0.3, 0.3, 0.3]);
+        let mut n_probe = 0;
+        for i in 0..64u32 {
+            let pl = p.plan(&[1, 2, 3 + i], &mut |_| vec![7, 8, 9]);
+            if pl.src == Src::Dflash { assert_eq!(pl.draft.len(), 1); n_probe += 1; }
+            p.learn(&pl, 0, 1.5);
+        }
+        assert_eq!(n_probe, 1);
+    }
+
+    #[test]
+    fn dflash_counterfactual_learns() {
+        // o DFlash2 acerta tudo: depois de umas sondas (k = 1) o contrafactual leva o k a 3 sem precisar verificar 3
+        let s = seq(400, 11);
+        let mut p = Policy::new(Cost::measured(), true, 3);
+        p.lookup = false;
+        let truth = s[1..].to_vec();
+        let (st, tk, ks) = drive(&mut p, &s[..1], &truth, &mut |h, k| { let i = s.len().min(h.len()); s[i..(i + k).min(s.len())].to_vec() });
+        assert!(tk as f64 / st as f64 > 3.5, "tokens/passo {} ({ks:?})", tk as f64 / st as f64);
     }
 }

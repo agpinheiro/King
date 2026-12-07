@@ -396,9 +396,60 @@ Arquivos:
 - `tools/lookup/gen.py`: cargas, loop de agente e VFS.
 - `tools/lookup/run.sh`: sobe o servidor e gera os fluxos.
 - `tools/lookup/sim.py`: simulacao.
+- `tools/lookup/opp.py` e `tools/lookup/catn.py`: oportunidade de copia com transformacao (secao 11).
 - `crates/king-server`: `KING_DUMP_PROBS=1` e `sample::last_dist`.
 - Dados brutos em `logs/lookup/`, ignorado pelo git:
   - `<tarefa>-<modo>.json`;
   - `sim.md` e `sim.json`;
   - `server.log` e `lookup-run*.log`;
   - em `antigos/`, rodadas anteriores com limites menores, descartadas.
+
+## 11. Copy-JSON: sem oportunidade no formato do Qwen4 (2026-12-07, branch `ke-cjson`)
+
+A ideia veio do llamAmpere (`docs/llamampere-estudo.md`, §4.2). Quando a geracao esta dentro de uma string JSON de
+tool call, o lookup desfaria o escape do sufixo, procuraria o texto cru no contexto e refaria o escape da continuacao.
+**Nao implementado: no King nao ha o que copiar.**
+
+**Por que nao ha.** O formato de tool call do Qwen4 e XML com valor cru, nos dois sentidos:
+- **na geracao:** `<parameter=new_string>\n<codigo cru>\n</parameter>`;
+- **no historico:** `render_args` (`king-server/src/api.rs`) e `format_chat` (`king-tok/src/chat.rs`) poem argumento
+  string cru. Vale para OpenAI (`arguments` como string JSON) e para Anthropic (`input`).
+
+So argumento nao-string (array, objeto) vira `tojson`: o `todos` de um TodoWrite, por exemplo. Ele sai no mesmo formato
+no historico e na geracao, entao o lookup atual ja casa. E o que o template oficial do GGUF faz
+(`golden/tok/chat_template.jinja`: `arg_value if arg_value is string else arg_value | tojson`). O `old_string`/`new_string`/`content` de Edit e Write, que e onde
+estaria o ganho, nunca passa por escape.
+
+**Medido** (`tools/lookup/opp.py`): os 36 fluxos da secao 2, incluindo os 12 de agente (`b_edit`, `e_agente`, 10-48
+turnos, Read/Edit/Write/Grep/Bash). O texto gerado foi dividido em janelas de 24 caracteres, e cada janela classificada
+contra o contexto (prompt decodificado + o que o turno ja gerou):
+
+| regiao | chars | cru | so com JSON desescapado (inverso) | so com JSON escapado (direto) | so sem o `cat -n` | novo |
+|---|---|---|---|---|---|---|
+| valores de `<parameter=...>` | 46.344 | 59,5 % | **0,0 %** | **0,0 %** | 4,6 % | 35,9 % |
+| resto da resposta | 561.312 | 17,6 % | 0,0 % | 0,0 % | 0,2 % | 82,2 % |
+
+- Nenhum valor de parametro gerado e JSON, e nenhum tem sequencia de escape.
+- O caso inverso (arquivo escapado no contexto, copiado cru) so aparece se um resultado de ferramenta ou o usuario
+  trouxer codigo dentro de JSON. Exemplos: resposta de MCP em JSON, `.ipynb` cru, um corpo de requisicao colado. Nos
+  fluxos ele e zero.
+- O llamAmpere liga o copy-JSON no `qwen4exp` por padrao, mas pelo template ele so dispararia nesses casos.
+
+**A transformacao que existe de fato e o `cat -n` do Read.** O Read entrega `     N\t<linha>`, e o `old_string` sai sem
+o prefixo. Por isso o lookup quebra em toda fronteira de linha. O teto do ganho foi medido com `tools/lookup/catn.py`:
+uma copia retokenizada dos blocos `cat -n` sem prefixo, posta antes do prompt, com o adaptX do `sim.py` (custo piso,
+greedy e sampling sem raciocinio).
+
+| fluxo | tok/passo | x |
+|---|---|---|
+| b_edit greedy_off | 2,16 -> 2,29 | 1,38 -> 1,43 |
+| b_edit samp_off | 2,44 -> 2,55 | 1,49 -> 1,53 |
+| b_edit samp2_off | 3,09 -> 3,09 | 1,67 -> 1,67 |
+| e_agente greedy_off | 1,62 -> 1,65 | 1,18 -> 1,21 |
+| e_agente samp_off | 3,20 -> 3,32 | 1,74 -> 1,80 |
+| e_agente samp2_off | 2,53 -> 2,55 | 1,58 -> 1,59 |
+
+- O ganho fica em +0 a +4 %, e e um teto: ignora o custo de retokenizar no laco.
+- Motivo: o lookup ja recasa 1-2 tokens depois de cada quebra de linha. O que se perde e so o passo da fronteira.
+- Nao paga a complexidade agora. Se um dia pagar (sessoes longas, Edits grandes), o lugar e o mesmo: uma fonte a mais no
+  `Lookup`, com o indice de uma copia transformada do contexto.

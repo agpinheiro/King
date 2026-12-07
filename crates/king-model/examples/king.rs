@@ -9,8 +9,9 @@
 //!                prefill em lote (bench numa posicao funda; sem ele o prompt vai token a token).
 //!   --vcheck 2,4,8 [-n N]: a verificacao de T colunas (`Model::verify`) contra o greedy T = 1 de N tokens depois do prompt
 //!                do --bench: mesmos ids e mesmos bits na entrada da cabeca de cada coluna; V(T) em ms (mediana).
-//!   --spec --prompt FILE [-n N]: decodificacao especulativa (lookup adaptX, `king_model::spec`) contra o greedy T = 1 do
-//!                mesmo prompt: tokens identicos, t/s dos dois, aceitacao por fonte. O prompt vai pelo prefill em lote.
+//!   --spec --prompt FILE [-n N]: decodificacao especulativa (`king_model::spec_df`: lookup adaptX e o DFlash2 com
+//!                KING_DFLASH2; KING_SPEC_SRC=lookup|dflash|both) contra o greedy T = 1 do mesmo prompt: tokens identicos,
+//!                t/s dos dois, aceitacao por fonte. O prompt vai pelo prefill em lote.
 //!   com --check: teacher-forcing do prompt + tokens do golden; imprime a concordancia top-1 por posicao e a
 //!                primeira divergencia (= onde o greedy livre divergiria, pois antes dela as entradas sao iguais).
 use king_gguf::{Gguf, Value};
@@ -375,41 +376,47 @@ fn main() -> Result<(), String> {
     }
 
     if spec {
-        // greedy T = 1 e depois o mesmo prompt com a politica (lookup adaptX): os mesmos n tokens, t/s de cada um
+        // greedy T = 1 e depois o mesmo prompt com a politica (lookup adaptX e/ou DFlash2, KING_SPEC_SRC): os mesmos n
+        // tokens, t/s de cada um. O DFlash2 (KING_DFLASH2) carrega antes do T = 1: o gancho fica ligado nos dois.
         let path = prompt.as_ref().ok_or("--spec precisa de --prompt FILE")?;
         let p = tok.encode(&std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?, true);
         if p.is_empty() || p.len() + n + 8 > ctx { return Err(format!("prompt {} + n {n} nao cabe em ctx {ctx}", p.len())); }
-        let pre = |m: &mut Model| -> Result<u32, String> { m.reset()?; if m.prefill_on() { Ok(m.prefill(&p, None, &mut |_, _| Ok(()))?.0) } else { let mut x = 0; for &t in &p { x = m.decode(t)?; } Ok(x) } };
-        let mut next = pre(&mut m)?;
+        let dfl = king_model::spec_df::Dfl::load(&mut m, &model)?;
+        let mut sp = king_model::spec_df::Spec::new(dfl)?;
+        eprintln!("fontes: {:?}{}", sp.mode, if sp.pol.d_force { " (DFlash2 forcado)" } else { "" });
+        let pre = |m: &mut Model, sp: &mut king_model::spec_df::Spec| -> Result<u32, String> {
+            m.reset()?;
+            sp.rewind(m, 0)?;
+            if m.prefill_on() { Ok(m.prefill(&p, None, &mut |_, _| Ok(()))?.0) } else { let mut x = 0; for &t in &p { x = m.decode(t)?; } Ok(x) }
+        };
+        let mut next = pre(&mut m, &mut sp)?;
         let t0 = Instant::now();
         let mut base = Vec::with_capacity(n);
         for i in 0..n { base.push(next); if i + 1 < n { next = m.decode_chain(next, i + 2 < n)?; } }
         let t1 = t0.elapsed().as_secs_f64();
-        let mut pol = king_model::spec::Policy::new(king_model::spec::Cost::from_env(), false, 3);
-        next = pre(&mut m)?;
+        next = pre(&mut m, &mut sp)?;
         let (t0, mut hist, mut out) = (Instant::now(), p.clone(), Vec::with_capacity(n + 8));
         let mut vs = 0usize;
         while out.len() < n {
             out.push(next); hist.push(next);
             if out.len() >= n { break; }
-            let mut plan = pol.plan(&hist, &mut |_| vec![]);
-            plan.draft.truncate(n - out.len());
-            plan.draft.truncate(king_model::spec::k_fit(plan.draft.len()));
-            if plan.draft.is_empty() || !m.spec_fits(plan.draft.len() + 1) { next = m.decode(next)?; pol.learn(&king_model::spec::Plan::none(), 0, 0.0); continue; }
+            let plan = sp.plan(&m, &hist, n - out.len())?;
+            if plan.draft.is_empty() { next = m.decode(next)?; sp.learn(&plan, 0); continue; }
             let blk: Vec<u32> = [&[next][..], &plan.draft[..]].concat();
-            let (ids, a) = m.verify(&blk, None)?;
+            let (ids, a) = sp.verify(&mut m, &blk, None)?;
             m.spec_commit(a)?;
             vs += 1;
             for &x in &ids[..a] { out.push(x as u32); hist.push(x as u32); }
             next = ids[a] as u32;
-            pol.learn(&plan, a, 0.0);
+            sp.learn(&plan, a);
         }
         let t2 = t0.elapsed().as_secs_f64();
         out.truncate(n);
         let d = base.iter().zip(&out).position(|(a, b)| a != b);
         println!("prompt {} tokens; T=1: {n} tokens em {t1:.3} s ({:.1} t/s); especulativo: {:.3} s ({:.1} t/s, {:.2}x), {vs} verificacoes",
                  p.len(), n as f64 / t1, t2, n as f64 / t2, t1 / t2);
-        println!("{}", pol.summary());
+        println!("{}", sp.pol.summary());
+        if let Some(d) = &sp.dfl { println!("DFlash2: {} MiB de VRAM, {} MiB livres; custo medio {:.2} ms/rascunho", d.vram >> 20, d.free >> 20, sp.pol.d_cost); }
         match d { None => println!("tokens identicos ao T = 1 ({n})"), Some(i) => return Err(format!("especulativo diferente do T = 1 no token {i}: {} contra {}", out[i], base[i])) }
         return Ok(());
     }

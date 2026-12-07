@@ -131,6 +131,10 @@ pub struct Policy {
     pub dk: usize,
     pub dflash: bool,
     pub dflash_min: usize,
+    /// O lookup entra (KING_SPEC_SRC != dflash).
+    pub lookup: bool,
+    /// O DFlash2 sem o teste de custo: todo passo sem lookup longo vira rascunho dele (KING_SPEC_DFORCE, medicao).
+    pub d_force: bool,
     d_acc: f64,
     pub d_cost: f64,
     d_skip: u32,
@@ -143,6 +147,7 @@ impl Policy {
     pub fn new(cost: Cost, dflash: bool, dk: usize) -> Self {
         Policy { cost, tried: [[2.0; KMAX + 1]; BUCKETS.len()], accd: [[1.4; KMAX + 1]; BUCKETS.len()], skip: [0; BUCKETS.len()], lk: Lookup::new(),
                  dk: k_fit(dk.clamp(1, KMAX)), dflash, dflash_min: std::env::var("KING_SPEC_DMIN").ok().and_then(|v| v.parse().ok()).unwrap_or(6),
+                 lookup: true, d_force: false,
                  d_acc: 1.5, d_cost: 1.4, d_skip: 0, stats: [[0; 4]; 2], t1_steps: 0 }
     }
 
@@ -166,11 +171,11 @@ impl Policy {
 
     /// Decide o passo. `dflash` = o rascunho do DFlash2 sob demanda (so chamado se a politica quiser ele).
     pub fn plan(&mut self, hist: &[u32], dflash: &mut dyn FnMut(usize) -> Vec<u32>) -> Plan {
-        let (d, n, b) = self.lookup(hist);
+        let (d, n, b) = if self.lookup { self.lookup(hist) } else { (vec![], 0, 0) };
         if !d.is_empty() && (n >= self.dflash_min || !self.dflash) { return Plan { src: Src::Lookup, draft: d, bucket: b }; }
         if self.dflash {
             let k = self.dk;
-            let pays = (1.0 + self.d_acc) / (self.cost.v(k + 1) + self.d_cost) > 1.0 / self.cost.v(1);
+            let pays = self.d_force || (1.0 + self.d_acc) / (self.cost.v(k + 1) + self.d_cost) > 1.0 / self.cost.v(1);
             self.d_skip = if pays { 0 } else { self.d_skip + 1 };
             if pays || self.d_skip >= 32 {
                 self.d_skip = 0;
@@ -202,9 +207,17 @@ impl Policy {
     }
 
     /// Resumo para o log: "lookup p passos k/a; dflash ...; T=1 n".
-    pub fn summary(&self) -> String {
+    pub fn summary(&self) -> String { self.summary_since(&([[0; 4]; 2], 0)) }
+
+    /// Os contadores agora (para `summary_since`).
+    pub fn mark(&self) -> ([[u64; 4]; 2], u64) { (self.stats, self.t1_steps) }
+
+    /// O resumo do que aconteceu desde `mark` (por pedido, no king-server).
+    pub fn summary_since(&self, m0: &([[u64; 4]; 2], u64)) -> String {
+        let d = |i: usize| -> [u64; 4] { std::array::from_fn(|j| self.stats[i][j] - m0.0[i][j]) };
+        let (st, t1) = ([d(0), d(1)], self.t1_steps - m0.1);
         let f = |s: &[u64; 4]| if s[0] == 0 { "0".to_string() } else { format!("{} passos, {} rascunhados, {} aceitos ({:.0} %), {:.2} tokens/passo", s[0], s[1], s[2], 100.0 * s[2] as f64 / s[1].max(1) as f64, s[3] as f64 / s[0] as f64) };
-        format!("lookup {}; dflash2 {}; T=1 {} passos", f(&self.stats[0]), f(&self.stats[1]), self.t1_steps)
+        format!("lookup {}; dflash2 {}; T=1 {} passos", f(&st[0]), f(&st[1]), t1)
     }
 }
 

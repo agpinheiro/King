@@ -46,7 +46,7 @@ const IXH: usize = NLAY / 4 * 2048;
 pub(in crate::forward) const NCS: [usize; 5] = [2, 3, 4, 6, 8];
 pub(in crate::forward) const NCMAX: usize = 8;
 /// Acumuladores de uma coluna (s6.cu: CW, regiao com contadores)
-const CW: usize = (NLAY + 1) * LW;
+pub(super) const CW: usize = (NLAY + 1) * LW;
 /// smem dinamica do `s6_run{nc}`: SMEM + o R e as escalas das colunas j >= 1 (136 f32 cada)
 fn ver_smem(nc: usize) -> u32 { (SMEM + (nc - 1) * 544) as u32 }
 
@@ -394,6 +394,7 @@ impl<'g> Model<'g> {
                           nsm: k.ly.nsm as i32, pseq: sq, prow: if pre { 0 } else { fw.stage.dev_ptr + OFF_PROWS as u64 }, pflag: fw.stage.dev_ptr + OFF_PSEQ as u64, sx: 0, zs: 0, pend: 0 };
         // SAFETY: s6_run(Cfg) recebe a struct por valor; `Cfg` e repr(C) e espelha a de s6.cu.
         unsafe { s.launch_cooperative(if pos >= S6_MAX_POS { k.fl } else { k.f }, Launch { grid: (k.ly.nsm as u32, 1, 1), block: (NT as u32, 1, 1), smem: SMEM as u32 }, &mut [arg!(c)]).map_err(e)?; }
+        if let Some(h) = self.hook.as_ref() { h.acc(s, k.acc.ptr, CW, 1, pos)?; }   // gancho do DFlash2 (fast/hook.rs)
         if let Some(h) = k.hs.as_ref().filter(|_| kp > 0) { h.launch(s, k.ly, kp, &mut c)?; }
         if late {
             s.query().map_err(e)?;   // o kernel comeca agora (WDDM), nao no sync
@@ -688,6 +689,8 @@ impl S6 {
         }
         Ok(())
     }
+    /// Acumuladores das colunas (o gancho do DFlash2 le a mistura 0 deles, fast/hook.rs).
+    pub(super) fn acc_ptr(&self) -> u64 { self.acc.ptr }
 }
 
 /// Ordem dos carimbos de uma camada (s6.cu: ST) e o trecho que termina em cada um.

@@ -156,6 +156,11 @@ $K --ppl texto.txt --ctx 4096
 | `KING_DFLASH2` | pasta (ou `model.safetensors`) dos pesos do drafter DFlash2; liga o drafter de bloco (`dflash::Config::from_env`). Os pesos não declaram licença: ficam fora do repo |
 | `KING_DFLASH2_W=int8` / `bf16` | pesos do drafter: int8 por grupo de 128 colunas, quantizado na carga (padrão, 269 MiB) ou bf16 (521 MiB) |
 | `KING_DFLASH2_SEL=1` / `0` | seletor do DFlash2 (reticulado sobre os 16 candidatos por slot, +242,5 MiB de codebooks) ou só o top-1 da cabeça por slot |
+| `KING_SPEC=1` | king-server: decodificacao especulativa (lookup e, com `KING_DFLASH2`, o DFlash2). Desligada por padrao: so vale com `--kv f16` e ate a posicao 2048 (fora disso cada passo e T = 1) |
+| `KING_SPEC_SRC=both` / `lookup` / `dflash` | fontes de rascunho do `king --spec` e do king-server (padrao `both`; sem o DFlash2 carregado, `both` = lookup) |
+| `KING_SPEC_DMIN=6` | casamento minimo do lookup para ele ter preferencia sobre o DFlash2 |
+| `KING_SPEC_V="v1,v2,v3,v4,v6,v8"` | custo medido de uma verificacao de T = 1, 2, 3, 4, 6 e 8 colunas (ms), para a politica escolher k |
+| `KING_SPEC_DFORCE=1` | o DFlash2 em todo passo sem lookup longo, sem o teste de custo (medicao da aceitacao crua) |
 
 Sem `KING_MODEL` (ou com o arquivo ausente) os testes que precisam do modelo imprimem `SKIP: ...` e passam; o mesmo
 vale para `KING_GOLDEN` nos que comparam com o llama.cpp. O `king` e o `king-server` exigem `--model` ou `KING_MODEL`.
@@ -214,6 +219,13 @@ prioridade: flag > variável de ambiente > arquivo.
 - Também aceitos, do formato do llama-server: `n_predict` (0 = só processa o prompt), `max_tokens: -1` (sem limite),
   `thinking_budget_tokens`, `return_progress` (`prompt_progress` a cada bloco do prefill, de 1024 tokens ou menos, ver [Contexto longo](#contexto-longo)) e
   `timings_per_token`; os samplers que o King não tem (`dry_*`, `xtc_*`, `typ_p`, `samplers`, ...) são ignorados.
+- Especulativo (`KING_SPEC=1`): o passo verifica [ultimo, d1 .. dk] numa chamada do King Engine e aceita o maior prefixo
+  igual ao que o T = 1 daria; greedy e sampling dao os mesmos tokens que sem ele (cada coluna sorteia com o uniforme que
+  o T = 1 usaria e a penalidade sobre o historico com os rascunhos). Parar no meio do bloco (stop, `stop`, `max_tokens`,
+  orcamento de raciocinio) fecha a verificacao no token da parada. Uma linha `especulativo:` por pedido no log com a
+  aceitacao por fonte. Com `KING_DFLASH2` o drafter carrega na subida (~770 MiB: pesos int8, anel do gancho e uma copia
+  da cabeca) e so fica se sobrar 1,5 GiB livre. Se o sorteio de uma coluna cair no host (candidatos demais), aquele
+  token sai do sorteio do host sobre a cabeca cheia: mesma lei, nao necessariamente o mesmo bit.
 - `"king_debug": true` devolve o prompt renderizado e os ids gerados. `python tools/server-check.py` confere tudo pela API.
 
 ### Contexto longo

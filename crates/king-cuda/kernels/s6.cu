@@ -25,7 +25,8 @@
 //    posicoes vai por flash-decoding por cabeca kv (`attn_gqa_part` / `attn_gqa_comb`): cada linha de K/V lida uma vez.
 //  - MoE: 64 dims ffn de um expert escolhido (linhas gate/up IQ4_XS; down Q4_K lido NO LUGAR do layout por linhas do
 //    gemv_fast: a copia por colunas custaria 6,4 GiB). Shared expert: 32 dims por SM (64..79).
-//  - PLE (camada C.ple_il): 128 linhas do ple_key + 32 do ple_value por SM, uma troca de 13 escalares.
+//  - PLE (camada C.ple_il): 128 linhas do ple_key + 32 do ple_value por SM, uma troca de 13 escalares. O ple_embd vem das
+//    16 linhas IQ4_NL cruas na memoria do host (C.prow), que o host copia do mmap com o kernel ja rodando (C.pflag).
 // Os pesos por linhas sao os MESMOS buffers do caminho com graph (FastW); estado GDN, KV e historico da PLE tambem.
 // Reducoes: s64 em ponto fixo 2^-32 (a conversao de um f32 e exata; soma inteira = mesma resposta em qualquer ordem de
 // chegada). Conferencia: saida identica entre execucoes e com atrasos aleatorios antes de cada arrive (flag 4).
@@ -74,10 +75,18 @@ struct Cfg {
     const float* emb; const u8* pk; const u8* pv; const float* pnk; const float* pnq; const float* pnc; const float* pcw; float* phist;
     u32 pos, max_ctx, epoch, nht; int flags, ple_il; float eps, peps;
     int nsm;   // blocos da grade = SMs usados (s6.rs: Layout)
+    // PLE pela area pinned (prow != 0): as 16 linhas IQ4_NL cruas (16 x 72 B) que o host copia do mmap DEPOIS de lancar
+    // este kernel, enquanto a camada 0 roda; ele grava *pflag = pseq quando terminou. O bloco 0 le e dequantiza para emb e
+    // grava err[3] = pseq; os outros esperam por isso. Com prow == 0 o ple_embd vem de emb, escrito pelo host.
+    u32 pseq; const u8* prow; const u32* pflag;
 };
+static_assert(sizeof(Cfg) == 192, "Cfg (s6.rs)");
+// valores do IQ4_NL (king-quant: KVALUES_IQ4NL)
+__device__ __constant__ signed char KV_NL[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
 
 __device__ __forceinline__ u64 gt() { u64 g; asm volatile("mov.u64 %0, %globaltimer;" : "=l"(g)); return g; }
 __device__ __forceinline__ u32 ld_acq(const u32* p) { u32 v; asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory"); return v; }
+__device__ __forceinline__ u32 ld_acq_sys(const u32* p) { u32 v; asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory"); return v; }
 __device__ __forceinline__ void red_rel(u32* p) { asm volatile("red.release.gpu.global.add.u32 [%0], 1;" :: "l"(p) : "memory"); }
 __device__ __forceinline__ void red_s64(u64* p, s64 v) { asm volatile("red.global.add.u64 [%0], %1;" :: "l"(p), "l"(v) : "memory"); }
 __device__ __forceinline__ void red_f32(float* p, float v) { asm volatile("red.global.add.f32 [%0], %1;" :: "l"(p), "f"(v) : "memory"); }
@@ -712,7 +721,32 @@ __device__ __forceinline__ void s6_body(const Cfg& C) {
                     if (tid < 128) { gk = __ldcs(C.pnk + cch); gq = __ldcs(C.pnq + cch); gc = __ldcs(C.pnc + cch); cw = __ldcs((const float4*)C.pcw + cch); gp = __ldcs(hg + cch);
 #pragma unroll
                         for (int j = 0; j < 9; j++) hh[j] = __ldcs(C.phist + j * 8192 + cch); }
-                    *(float4*)(xp + tid * 4) = __ldcg((const float4*)C.emb + tid);
+                    if (C.prow) {   // linhas do host: so o bloco 0 vai ao PCIe (64 blocos lendo a memoria do host custavam ~110 us)
+                        u32* pdone = (u32*)C.err + 3;   // C.err[3] (err[1], err[2] sao da cabeca, head4.cuh): o ple_embd deste passo (C.pseq) esta em C.emb
+                        if (sm == 0) {   // espera a flag na memoria do host e dequantiza as 16 linhas, bit a bit o dequant_row da CPU
+                            if (tid == 0) { const long long c0 = clock64(); int it = 0;
+                                while (ld_acq_sys(C.pflag) != C.pseq) if ((++it & 255) == 0 && (*(volatile int*)C.err || clock64() - c0 > TIMEOUT_CYC)) { atomicCAS(C.err, 0, 1 + L); break; } }
+                            __syncthreads();
+                            if (tid < 72) ((uint4*)x64)[tid] = __ldcv((const uint4*)C.prow + tid);   // 1152 B; o x64 so volta a ser usado na difusao
+                            __syncthreads();
+                            // 4 valores do bloco tid / 8 (18 B: d f16 + 16 B de nibbles) por thread: y[j] = d * kv[q[j] & 15], y[j + 16] = d * kv[q[j] >> 4]
+                            const u8* bk = (const u8*)x64 + (tid >> 3) * 18;
+                            const float d = __half2float(__ushort_as_half(*(const unsigned short*)bk));
+                            const int sh = tid & 4, j0 = 2 + (tid & 3) * 4;
+                            const float4 y = make_float4(d * (float)KV_NL[(bk[j0] >> sh) & 15], d * (float)KV_NL[(bk[j0 + 1] >> sh) & 15],
+                                                         d * (float)KV_NL[(bk[j0 + 2] >> sh) & 15], d * (float)KV_NL[(bk[j0 + 3] >> sh) & 15]);
+                            *(float4*)(xp + tid * 4) = y;
+                            __stcg((float4*)C.emb + tid, y);
+                            __threadfence();
+                            __syncthreads();
+                            if (tid == 0) asm volatile("st.release.gpu.global.u32 [%0], %1;" :: "l"(pdone), "r"(C.pseq) : "memory");
+                        } else {   // os outros esperam o bloco 0 na L2
+                            if (tid == 0) { const long long c0 = clock64(); int it = 0;
+                                while (ld_acq(pdone) != C.pseq) if ((++it & 255) == 0 && (*(volatile int*)C.err || clock64() - c0 > TIMEOUT_CYC)) { atomicCAS(C.err, 0, 1 + L); break; } }
+                            __syncthreads();
+                            *(float4*)(xp + tid * 4) = __ldcg((const float4*)C.emb + tid);
+                        }
+                    } else *(float4*)(xp + tid * 4) = __ldcg((const float4*)C.emb + tid);
                     __syncthreads();
                     for (int r = wid; r < 160; r += NWP) {
                         const u8* rw = r < 128 ? C.pk + (size_t)((r >> 5) * 2048 + eb * 32 + (r & 31)) * 4096 : C.pv + (size_t)(eb * 32 + r - 128) * 4096;

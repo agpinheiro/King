@@ -95,12 +95,13 @@ impl PleHash {
 }
 
 /// `per_layer_token_embd.weight` (IQ4_NL, shard 2) lida pelo mmap: so as linhas tocadas sao paginadas.
-pub struct PleTable<'a> { data: &'a [u8], row: usize, n_rows: usize }
+/// `hot`: o `warm` terminou (a tabela inteira esta na RAM); so entao o King Engine copia as linhas com o kernel rodando.
+pub struct PleTable<'a> { data: &'a [u8], row: usize, n_rows: usize, hot: std::sync::Arc<std::sync::atomic::AtomicBool> }
 impl<'a> PleTable<'a> {
     pub fn new(g: &'a Gguf) -> Res<Self> {
         let (data, ty, sh) = tensor(g, "per_layer_token_embd.weight")?;
         if ty != Q::IQ4NL || sh[0] as usize != PLE_ROW { return Err(format!("per_layer_token_embd: {ty:?} {sh:?}")); }
-        Ok(Self { data, row: ty.row_bytes(PLE_ROW), n_rows: sh[1] as usize })
+        Ok(Self { data, row: ty.row_bytes(PLE_ROW), n_rows: sh[1] as usize, hot: Default::default() })
     }
     /// Bytes da linha (72 = 4 blocos IQ4_NL): e isto que a GPU leria da memoria pinned mapeada na F4.
     pub fn row_bytes(&self, r: u64) -> Res<&'a [u8]> {
@@ -117,6 +118,39 @@ impl<'a> PleTable<'a> {
         }
         Ok(out)
     }
+    /// Confere as 16 linhas sem tocar o mmap (antes de lancar o kernel que vai esperar por elas).
+    pub fn check(&self, rows: &[u64; N_HEADS]) -> Res<()> { rows.iter().try_for_each(|&r| self.row_bytes(r).map(|_| ())) }
+    /// O `gather` sem o dequant: os bytes crus das 16 linhas, cabeca 0 primeiro, em `dst` (16 x 72 B; o King Engine
+    /// dequantiza na GPU). Linhas ja conferidas por `check`.
+    pub fn copy_raw(&self, rows: &[u64; N_HEADS], dst: &mut [u8]) {
+        assert_eq!(dst.len(), N_HEADS * self.row, "copy_raw: destino");
+        self.prefetch(rows);
+        for (o, &r) in dst.chunks_exact_mut(self.row).zip(rows) { o.copy_from_slice(&self.data[r as usize * self.row..(r as usize + 1) * self.row]); }
+    }
+    /// Leva a tabela inteira para o cache de paginas numa thread de fundo, em fatias de 64 MiB, e liga `hot` no fim. Com ela
+    /// quente nenhum token paga falta de pagina de disco nas 16 linhas (frias: ~0,3-2,6 ms por token num SSD SATA, mais que
+    /// o kernel leva ate a camada da PLE); as paginas ficam na lista standby do sistema, que as devolve sob pressao de
+    /// memoria. `QR_PLE_WARM`: 1 = sempre, 0 = nunca; sem ela, so se a RAM disponivel for o dobro da tabela (10,7 GiB).
+    /// ~25 s num SSD SATA frio, ~1 s se ja esta no cache.
+    pub fn warm(&self) {
+        let (p, n, hot) = (self.data.as_ptr() as usize, self.data.len(), self.hot.clone());
+        let on = match std::env::var("QR_PLE_WARM").as_deref() { Ok("1") => true, Ok("0") => false, _ => avail_ram().is_some_and(|a| a >= 2 * n as u64) };
+        if !on { return; }
+        std::thread::spawn(move || {
+            const CH: usize = 64 << 20;
+            let t = std::time::Instant::now();
+            let ok = (0..n).step_by(CH).all(|o| prefetch_va(&[(p + o, CH.min(n - o))]));
+            hot.store(ok, std::sync::atomic::Ordering::Relaxed);
+            eprintln!("PLE: tabela de {:.1} GiB {} em {:.1} s", n as f64 / (1u64 << 30) as f64, if ok { "no cache de paginas" } else { "nao aqueceu" },
+                      t.elapsed().as_secs_f64());
+        });
+    }
+    /// A tabela esta na RAM (`warm` terminou e nenhuma copia viu falta de pagina de disco desde entao).
+    pub fn hot(&self) -> bool { self.hot.load(std::sync::atomic::Ordering::Relaxed) }
+    /// Uma copia demorou como leitura de disco: o sistema devolveu paginas da tabela, que deixa de contar como quente.
+    pub fn cooled(&self) { self.hot.store(false, std::sync::atomic::Ordering::Relaxed) }
+    #[cfg(test)]
+    pub(crate) fn set_hot(&self, on: bool) { self.hot.store(on, std::sync::atomic::Ordering::Relaxed) }
     /// As 16 linhas caem em paginas espalhadas pela tabela (~11 GB no disco): texto novo = paginas frias, e 16 faltas de
     /// pagina em serie custam ~3 ms por token num SSD SATA (o salto que parecia vir do contexto > 2048). Pedir as 16 de uma
     /// vez deixa o disco ler em paralelo: ~uma latencia de leitura. Pagina ja residente: a chamada e quase de graca.
@@ -127,32 +161,68 @@ impl<'a> PleTable<'a> {
 }
 
 /// Pede ao sistema as paginas destas faixas do mmap sem esperar por elas (leitura em paralelo, para o cache de paginas).
-#[cfg(windows)]
 pub(crate) fn prefetch(ranges: &[&[u8]]) {
+    let r: Vec<(usize, usize)> = ranges.iter().map(|b| (b.as_ptr() as usize, b.len())).collect();
+    prefetch_va(&r);
+}
+/// O `prefetch` por enderecos (inicio, bytes). So faz chamadas ao sistema, nunca le a memoria: uma faixa que ja nao esta
+/// mapeada (o GGUF fechou antes do `warm` acabar) so faz a chamada falhar. `true` = as paginas estao na RAM na volta.
+#[cfg(windows)]
+fn prefetch_va(ranges: &[(usize, usize)]) -> bool {
     #[repr(C)]
-    struct Range { va: *const u8, n: usize }
+    struct Range { va: usize, n: usize }
     unsafe extern "system" {
         fn GetCurrentProcess() -> isize;
         fn PrefetchVirtualMemory(process: isize, n: usize, ranges: *const Range, flags: u32) -> i32;
     }
-    let r: Vec<Range> = ranges.iter().map(|b| Range { va: b.as_ptr(), n: b.len() }).collect();
-    // SAFETY: as faixas apontam para dentro do mmap do GGUF, vivo enquanto os slices; a chamada so le o mapeamento.
-    unsafe { PrefetchVirtualMemory(GetCurrentProcess(), r.len(), r.as_ptr(), 0); }
+    let r: Vec<Range> = ranges.iter().map(|&(va, n)| Range { va, n }).collect();
+    // SAFETY: `Range` = WIN32_MEMORY_RANGE_ENTRY { PVOID, SIZE_T }; a chamada so le o mapeamento do processo e devolve
+    // erro numa faixa invalida.
+    // A chamada volta depois das leituras (medido: 10,7 GiB em ~25 s, o ritmo do disco).
+    unsafe { PrefetchVirtualMemory(GetCurrentProcess(), r.len(), r.as_ptr(), 0) != 0 }
 }
 /// O mesmo no Linux: `madvise(MADV_WILLNEED)` por faixa, alinhado a pagina, dispara a leitura sem esperar por ela.
+/// No Linux o WILLNEED volta antes das leituras: `true` so diz que o pedido foi aceito (o `warm` confere com `mincore`).
 #[cfg(target_os = "linux")]
-pub(crate) fn prefetch(ranges: &[&[u8]]) {
-    unsafe extern "C" { fn madvise(addr: *mut u8, len: usize, advice: i32) -> i32; }
+fn prefetch_va(ranges: &[(usize, usize)]) -> bool {
+    unsafe extern "C" { fn madvise(addr: *mut u8, len: usize, advice: i32) -> i32; fn mincore(addr: *mut u8, len: usize, vec: *mut u8) -> i32; }
     const MADV_WILLNEED: i32 = 3;
-    for b in ranges {
-        let a = b.as_ptr() as usize & !4095;
-        // SAFETY: a faixa, arredondada para a pagina de 4 KiB, esta dentro do mmap do GGUF, vivo enquanto o slice;
-        // WILLNEED so pede leitura antecipada, nao muda o mapeamento.
-        unsafe { madvise(a as *mut u8, b.as_ptr() as usize + b.len() - a, MADV_WILLNEED); }
-    }
+    ranges.iter().all(|&(p, n)| {
+        let a = p & !4095;
+        let len = p + n - a;
+        // SAFETY: WILLNEED so pede leitura antecipada e mincore so le a tabela de paginas; faixa nao mapeada = ENOMEM.
+        if unsafe { madvise(a as *mut u8, len, MADV_WILLNEED) } != 0 { return false; }
+        // espera as paginas chegarem (ate ~10 s por fatia): o King Engine so confia na tabela depois disto
+        let mut v = vec![0u8; len.div_ceil(4096)];
+        (0..1000).any(|_| {
+            // SAFETY: `v` tem uma entrada por pagina da faixa.
+            let ok = unsafe { mincore(a as *mut u8, len, v.as_mut_ptr()) } == 0 && v.iter().all(|&b| b & 1 == 1);
+            if !ok { std::thread::sleep(std::time::Duration::from_millis(10)); }
+            ok
+        })
+    })
 }
 #[cfg(not(any(windows, target_os = "linux")))]
-pub(crate) fn prefetch(_: &[&[u8]]) {}
+fn prefetch_va(_: &[(usize, usize)]) -> bool { false }
+
+/// RAM fisica disponivel (inclui o cache de paginas que o sistema pode reaproveitar), em bytes.
+#[cfg(windows)]
+fn avail_ram() -> Option<u64> {
+    #[repr(C)]
+    struct MemStatus { len: u32, load: u32, total: u64, avail: u64, rest: [u64; 5] }
+    unsafe extern "system" { fn GlobalMemoryStatusEx(m: *mut MemStatus) -> i32; }
+    let mut m = MemStatus { len: std::mem::size_of::<MemStatus>() as u32, load: 0, total: 0, avail: 0, rest: [0; 5] };
+    // SAFETY: `MemStatus` = MEMORYSTATUSEX (64 B) com dwLength preenchido.
+    (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some(m.avail)
+}
+#[cfg(target_os = "linux")]
+fn avail_ram() -> Option<u64> {
+    let s = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let l = s.lines().find(|l| l.starts_with("MemAvailable:"))?;
+    l.split_whitespace().nth(1)?.parse::<u64>().ok().map(|k| k * 1024)
+}
+#[cfg(not(any(windows, target_os = "linux")))]
+fn avail_ram() -> Option<u64> { None }
 
 // ---------------------------------------------------------------- injecao (GPU)
 

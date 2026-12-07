@@ -36,7 +36,16 @@ const OFF_POS: usize = OFF_TIN + 4;
 const OFF_TOK: usize = OFF_POS + 4;
 /// Flag que o kernel `wait_flag` do graph B espera (a GPU le pela memoria mapeada).
 const OFF_FLAG: usize = OFF_TOK + 4;
-const STAGE_BYTES: usize = OFF_FLAG + 4;
+/// King Engine (`decode_s6`): err[0..3] do kernel (copia DtoH: erro e a estatistica da cabeca), numero de sequencia das linhas PLE (o kernel espera ele na
+/// camada da PLE) e as 16 linhas IQ4_NL cruas que o host copia do mmap enquanto a camada 0 roda (16 x 72 B, alinhadas a 16).
+const OFF_ERR: usize = OFF_FLAG + 4;
+const OFF_PSEQ: usize = OFF_ERR + 12;
+const OFF_PROWS: usize = (OFF_PSEQ + 4).next_multiple_of(16);
+const PROWS_BYTES: usize = 16 * 72;
+/// A linha do `token_embd` do token (King Engine sem a tabela residente, `embed_src`): sobe dali para `erow` numa copia
+/// assincrona de verdade (de memoria paginavel o WDDM cobrava ~15-20 us por copia).
+const OFF_EROW: usize = (OFF_PROWS + PROWS_BYTES).next_multiple_of(16);
+const STAGE_BYTES: usize = OFF_EROW + EROW;
 /// Blocos do argmax multi-bloco.
 const ARGMAX_G: u32 = 96;
 const QKV_ROWS: usize = 8192 + 512 + 512;
@@ -59,6 +68,9 @@ pub(super) struct FastW {
     graphs: RefCell<Option<(Graph, Graph)>>,
     /// O A do proximo token ja foi lancado (o host nao sabia o id ainda); `last_id` = o id que ele usa.
     pending: Cell<bool>, last_id: Cell<u32>, seen: Cell<Option<Instant>>,
+    /// King Engine: ultimo numero de sequencia das linhas PLE na area (so cresce; o kernel compara com igualdade).
+    /// `ple_pre` (`QR_PLE_PRE=1`): o `ple_embd` volta a ser montado no host antes do lancamento (o caminho antigo, para A/B).
+    pseq: Cell<u32>, ple_pre: Cell<bool>,
     /// `mk` = 2: o decode vai pelo King Engine (S6, `s6.rs`; padrao), montado no primeiro token sobre estes mesmos pesos;
     /// 0: pelo graph (`QR_MK=0`, ou GPU com menos de `s6::NSM_MIN` SMs). `ke` = o layout do King Engine nesta GPU.
     mk: u8, ke: Option<s6::Layout>, s6: std::cell::OnceCell<s6::S6>,
@@ -88,7 +100,10 @@ impl FastW {
         if let Some(t) = &self.tbl { return Ok((t.ptr, tokp, self.vocab as i32)); }
         // fora do vocabulario o kernel le a linha 0; aqui tambem
         let t = if (tok as usize) < self.vocab { tok as usize } else { 0 };
-        s.copy_htod(&self.erow, &raw[t * EROW..(t + 1) * EROW]).map_err(e)?;
+        // SAFETY: area pinned com STAGE_BYTES; o passo anterior sincronizou, nenhuma copia pendente le esta parte.
+        let dst = unsafe { std::slice::from_raw_parts_mut(self.stage.as_ptr().add(OFF_EROW), EROW) };
+        dst.copy_from_slice(&raw[t * EROW..(t + 1) * EROW]);
+        s.copy_htod(&self.erow, dst).map_err(e)?;
         Ok((self.erow.ptr, self.zi.ptr, 1))
     }
     /// Libera o `wait_flag` do graph B: o `ple_embd` na area ja esta escrito.
@@ -216,6 +231,7 @@ impl<'g> Model<'g> {
             vocab, erow: DevBuf::new(EROW).map_err(e)?, zi: zero, pv: DevBuf::new(ARGMAX_G as usize * 4).map_err(e)?,
             pi: DevBuf::new(ARGMAX_G as usize * 4).map_err(e)?, cnt,
             graphs: RefCell::new(None), pending: Cell::new(false), last_id: Cell::new(0), seen: Cell::new(None),
+            pseq: Cell::new(0), ple_pre: Cell::new(std::env::var("QR_PLE_PRE").is_ok_and(|v| v == "1")),
             mk, ke, s6: std::cell::OnceCell::new(), pf: std::cell::OnceCell::new(), samp: std::cell::OnceCell::new(),
         })
     }

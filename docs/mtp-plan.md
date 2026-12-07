@@ -711,6 +711,110 @@ tabela acima. Foi nessa profundidade que o anel do QSA apareceu (acima): o `--vc
 ativo; o `deep-explain` divergia no token 195 com o DFlash2 e o `deep-new` no 242. Com o `s6_ring`, os 9 pares
 (lookup, DFlash2, os dois) x (3 prompts fundos) saem identicos.
 
+### Fase 1b: V(T) (2026-12-07, branch `ke-vt`): **V(4) 13,1 -> 12,2 ms no curto, portao nao atingido**
+
+Objetivo: baixar V(T), o lancamento cooperativo do S6 com T colunas. Gate: V(4) <= 9,5 ms e V(6) <= 11,0 ms no
+curto. **Nao atingido**: V(4) caiu de ~13,1 para ~12,4 ms (-5,5 %) e V(6) de ~17,1 para ~16,1 ms (-6 %) no curto; no
+fundo o ganho e ~0,5 %. Bit-exato em tudo (s64 de ponto fixo nas reducoes, epilogos com a mesma ordem de expressao).
+
+**O que mudou (`kernels/s6.cu`, o caminho NC > 1; o T = 1 fica com a mesma velocidade, A/B abaixo)**
+
+- **MoE nas 82 SMs, com jobs balanceados (`moe_nc`).** Antes, cada dono fazia os experts da sua coluna e o down
+  (`downm`) por coluna; a carga variava com o top-k e os 18 aux ficavam esperando (atraso no fim do MoE: donos 525 us
+  por token, max 949). Agora o top-k das T colunas vira uma uniao de experts e o MoE tem duas fases na grade inteira:
+  - **G:** a uniao e cortada em unidades de 32 dims de gate/up (~70 KB cada), distribuidas em fatias iguais por todas
+    as 82 SMs; cada unidade e um `rowsm<23,NC,4>` que le o peso uma vez para as T colunas, com prefetch L2 da metade
+    gate da unidade seguinte depois das cargas da atual.
+  - **Barreira de grade** no slot E6 da coluna 1 (o h das T colunas precisa estar completo).
+  - **D (`downd`):** itens (expert, tile Q4_K de 16 linhas), expert-major, fatiados pelas 82 SMs; cada tile e lido
+    uma vez e aplicado as colunas que escolheram o expert. O primeiro tile e carregado antes da barreira e o i+16
+    vai para a L2.
+  - Resultado: atraso no fim do MoE de 525 para ~94 us por token (max 135); aux passam a trabalhar no MoE.
+- **Pesos por coluna do HC lidos uma vez para as T colunas.** hc_down e hc_up passam a ser feitos em lote para as NC
+  colunas: o tile do hc_up e decodificado uma vez (`q6qn<NC>`) e aplicado as NC colunas; o hc_down vai para a smem
+  uma vez por camada.
+- `rowsm` ganhou os parametros `pf`/`pfb` (prefetch L2 de um bloco seguinte) e o epilogo sr/dx saiu do laco.
+- Carga do g4 com `tid < 32*NC`.
+
+**V(T) antes/depois** (`king --vcheck 2,3,4,6,8`, ms; base = `ke-spec` 8015927)
+
+| | V(2) | V(3) | V(4) | V(6) | V(8) |
+|---|---|---|---|---|---|
+| curto (f16, ctx 4096), base | 9,176 | 10,955 | 13,076 | 16,883 | 19,695 |
+| curto, Fase 1b | 8,674 | 10,400 | 12,231 | 15,892 | 18,935 |
+| fundo (deep-edit, q4_0, ctx 32768), base | 10,560 | 12,877 | 15,440 | 20,397 | 24,327 |
+| fundo, Fase 1b | 10,281 | 12,715 | 15,357 | 20,317 | 24,431 |
+
+A/B intercalado (GPU limpa, 928 MiB), V(4) / V(6): base 13,14 / 13,16 / 13,10 e 16,99 / 17,18 / 17,18; Fase 1b
+12,42 / 12,66 / 12,28 e 16,03 / 16,10 / 16,18.
+
+No fundo o ganho quase some: a atencao sobre 29k posicoes por coluna domina, e o MoE ja ficava em parte escondido
+atras dela.
+
+**Perfil S6, V(4) curto** (`QR_S6_PROF=1`, us por token, media dos 64 donos, todas as camadas):
+
+| trecho | base | Fase 1b |
+|---|---|---|
+| total dentro do lancamento | 12767 | 11889 |
+| espera do MoE anterior (E6) | 570 | 447 |
+| combine + hc_down (misturador) | 950 | 759 |
+| hc_up + a (misturador) | 686 | 276 (+ 253 de li/lo, antes em 94) |
+| combine + hc_down (ffn) | 697 | 523 |
+| li/lo + hc_up + a (ffn) | 697 | 483 |
+| experts: gate/up + h (G) | 2257 | 1673 |
+| experts: down (D, inclui a espera da barreira) | 1053 | 1449 |
+| espera E5 + top-k | 225 | 288 |
+
+G + D: 3310 -> 3122 us por token; o resto do ganho vem do HC em lote e do fim do desbalanceamento.
+
+**Especulativo antes/depois** (`king --spec`, tokens identicos ao T = 1 em todos):
+
+| workload | base | Fase 1b |
+|---|---|---|
+| `deep-edit` | 1,56x (278,4 t/s) | 1,56x (277,8) |
+| `deep-explain` | 0,99x | 0,99x |
+| `deep-new` | 0,99x | 1,00x |
+| `edit` | 1,45x (291,8) | 1,46x (294,8) |
+| `rust` | 1,15x (233,4) | 1,16x (234,6) |
+| `new` | 1,02x | 1,02x |
+
+O ganho de ~0,7 ms em V(4) curto vale ~1 % no laco; no fundo, nada mensuravel.
+
+**T = 1, A/B intercalado** (GPU limpa, 888 MiB, mediana de 96 passos): base 4,735 / 4,753 / 4,737 / 4,783 ms; Fase 1b
+4,764 / 4,752 / 4,761 / 4,728 ms. Empate dentro do ruido; o +1,3 % historico do T = 1 nao foi recuperado (nao foi
+atacado nesta fase).
+
+**Invariantes:** vcheck 0 ids / 0 entradas da cabeca diferentes no curto (QR_VREJ 0, 1, 2) e no fundo (0, 2); `--spec`
+identico ao T = 1 nos 6 workloads; ids do `--bench 300` iguais ao `ke-spec` e ao `ids-main`; golden 906/1000; PPL
+2,3597 (ctx 4096, warpeace-450k, 8188 tokens), igual ao doc; 0 warnings; `cargo test --release --workspace` verde.
+
+**O que falhou (revertido)**
+
+- **v1: G e D separados sem sobreposicao** (barreira de grade seca entre as fases): a espera da barreira comia o
+  ganho do balanceamento.
+- **`gpipe`, buffer duplo em registradores para G:** com 1 bloco x 512 threads o teto e 128 registradores; os dados
+  carregados vao para a memoria local (STL logo depois do LDG serializa) e G ficou 2x mais lento. A versao de buffer
+  simples, com a mesma estrutura, tambem perdeu.
+- **v3: tudo `noinline`:** compila com 256 a 480 B de spill (quase tudo callee-save) e nao ganha nada.
+- **D com meio item em buffer duplo:** mais lento que o item inteiro com prefetch L2.
+- **Prefetch L2 da unidade inteira de G (E1):** sem ganho; a metade gate basta.
+- **Rotacao das reducoes (red) entre colunas:** o microbenchmark mostra que a vazao de red nao e o gargalo do combine.
+- **hc_down da camada seguinte na smem durante a fase D** (para tirar o `cp.async` do caminho critico do combine do
+  misturador): bit-exato, mas V(4) 12,47 contra 12,48, sem ganho.
+
+**O que falta**
+
+- **O MoE ainda esta longe da banda.** Em T = 4 a uniao tem ~22 experts: G le ~24,5 MB por camada (ideal ~27 us) e D
+  ~13 MB (~15 us). Medido: G ~42 us, D ~36 us (com ~8 us de espera da barreira) e ~11 us de espera do E6. Juntos
+  ~42 us ideais contra ~89 us medidos: o problema e latencia/ocupacao (1 bloco por SM, 128 registradores), nao bytes.
+  O caminho provavel e mais bytes em voo por SM sem registradores: `cp.async` para a smem em G, como o hc ja faz.
+- **O combine custa ~18 us por camada-misturador em T = 4** e nao e a vazao de red; falta isolar (espera de contador
+  vs epilogo).
+- **Router e cabeca:** o router por linhas (~360 us por lancamento) e a cabeca (`output.weight`, ~1,5 ms por
+  lancamento) nao foram tocados nesta fase.
+- **Gate:** V(4) 12,4 contra 9,5 ms e V(6) 16,1 contra 11,0 ms. Faltam ~3 ms em V(4), mais do que todo o MoE de
+  hoje acima do ideal (~1,9 ms em 40 camadas): o gate pede tambem atacar o misturador (q/k, v/z: ~1,7 ms) e a cabeca.
+
 ### Fase 2 — MTP n=1 greedy no `king` CLI (3–4 dias). **Primeiro marco útil.**
 
 - Carregar o `blk.40` do GGUF principal. Q5_K por linhas usa o leitor que já existe. Os tensores lidos por colunas

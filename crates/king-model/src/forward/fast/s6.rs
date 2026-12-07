@@ -42,6 +42,37 @@ const SCR_IX: usize = 1024 + 16 * S6_MAX_POS + 2 * 32 * 8 * 260;
 const IXR: usize = 640;
 /// s6.cu: SCR_HG (histograma das chaves, 2048 u32 por camada de atencao); as chaves vem depois (SCR_SC)
 const IXH: usize = NLAY / 4 * 2048;
+/// Verificacao de NC colunas (docs/mtp-plan.md, fase 1): os NC com `s6_run{NC}` em s6.cu e o maior deles.
+pub(in crate::forward) const NCS: [usize; 5] = [2, 3, 4, 6, 8];
+pub(in crate::forward) const NCMAX: usize = 8;
+/// Acumuladores de uma coluna (s6.cu: CW, regiao com contadores)
+pub(super) const CW: usize = (NLAY + 1) * LW;
+/// smem dinamica do `s6_run{nc}`: SMEM + o R e as escalas das colunas j >= 1 (136 f32 cada)
+fn ver_smem(nc: usize) -> u32 { (SMEM + (nc - 1) * 544) as u32 }
+
+/// Buffers da verificacao: R das NC colunas (embedding), linhas da PLE, scratch das colunas j >= 1 (`Cfg::sx`), logits e
+/// argmax por coluna.
+struct VerBufs { rn: DevBuf, embn: DevBuf, sx: DevBuf, lg: DevBuf, tk: DevBuf, rows: DevBuf, pv: DevBuf, pi: DevBuf, cnt: DevBuf, out: DevBuf,
+                /// Pendentes do s6_runN para o s6_commit (s6.cu: PD_LEN), os tokens das colunas e o resultado do s6_accept
+                pend: DevBuf, dtk: DevBuf, na: DevBuf, vocab: usize,
+                /// anel do QSA das 10 camadas de atencao antes do bloco (s6_ring)
+                rsv: DevBuf }
+/// s6.cu: PD_LEN (floats dos pendentes da verificacao)
+const PD_LEN: usize = NLAY * NCMAX * (8192 + 64) + NCMAX * 8192;
+impl VerBufs {
+    /// `scr_len`: floats do scr do S6; no caminho longo cada coluna j >= 1 tem um scr inteiro em sx + (j - 1) scr_len
+    fn new(s: &Stream, vocab: usize, scr_len: usize) -> Res<Self> {
+        let n = NCMAX;
+        let v = Self { rn: f32buf(n * R_LEN)?, embn: f32buf(n * N_EMBD)?, sx: f32buf((n - 1) * (1024 + 16 * S6_MAX_POS).max(scr_len))?, lg: f32buf(n * vocab)?,
+                       tk: DevBuf::new(n * 4).map_err(e)?, rows: DevBuf::new(n * EROW).map_err(e)?, pv: f32buf(n * ARGMAX_G as usize)?,
+                       pi: DevBuf::new(n * ARGMAX_G as usize * 4).map_err(e)?, cnt: DevBuf::new(n * 4).map_err(e)?, out: DevBuf::new(n * 4).map_err(e)?,
+                       pend: f32buf(PD_LEN)?, dtk: DevBuf::new(n * 4).map_err(e)?, na: DevBuf::new(8).map_err(e)?, vocab,
+                       rsv: f32buf(NLAY / 4 * 512)? };
+        s.memset(&v.cnt, 0).map_err(e)?;   // argmax_mb_t: o contador volta a zero sozinho
+        Ok(v)
+    }
+    pub(super) fn bytes(&self) -> usize { [&self.rn, &self.embn, &self.sx, &self.lg, &self.tk, &self.rows, &self.pv, &self.pi, &self.cnt, &self.out, &self.pend, &self.dtk, &self.na, &self.rsv].iter().map(|b| b.bytes).sum() }
+}
 
 
 
@@ -54,8 +85,19 @@ struct Lp { hd: [u64; 2], hu: [u64; 2], hg: [u64; 2], mw: u64, mb: u64, mo: u64,
 struct Cfg { lp: u64, acc: u64, ctr0: u64, err: u64, r: u64, logits: u64, scr: u64, dbg: u64, tl: u64,
              emb: u64, pk: u64, pv: u64, pnk: u64, pnq: u64, pnc: u64, pcw: u64, phist: u64,
              pos: u32, max_ctx: u32, epoch: u32, nht: u32, flags: i32, ple_il: i32, eps: f32, peps: f32, nsm: i32,
-             pseq: u32, prow: u64, pflag: u64 }
-const _: () = assert!(std::mem::size_of::<Cfg>() == 192);
+             pseq: u32, prow: u64, pflag: u64,
+             /// Verificacao de NC colunas (`s6_runN`): scratch das colunas j >= 1 (k/v novos e scores); zs sem uso
+             sx: u64, zs: i32,
+             /// Pendentes da verificacao (`s6_commit`)
+             pend: u64 }
+impl Cfg {
+    /// So `lp` (s6_ring / s6_idx: o resto que eles leem, acc e pos, o chamador preenche).
+    fn idx(lp: u64) -> Self {
+        Cfg { lp, acc: 0, ctr0: 0, err: 0, r: 0, logits: 0, scr: 0, dbg: 0, tl: 0, emb: 0, pk: 0, pv: 0, pnk: 0, pnq: 0, pnc: 0, pcw: 0, phist: 0, pos: 0,
+              max_ctx: 0, epoch: 0, nht: 0, flags: 0, ple_il: 0, eps: 0.0, peps: 0.0, nsm: 0, pseq: 0, prow: 0, pflag: 0, sx: 0, zs: 0, pend: 0 }
+    }
+}
+const _: () = assert!(std::mem::size_of::<Cfg>() == 216);
 
 /// Reparticao do King Engine para `nsm` SMs (s6.cu, comentario do topo). Os donos (`NWK`) sao fixos; o que muda com `nsm`
 /// e o que os auxiliares fazem e as divisoes por todos os SMs (router e cabeca). As funcoes espelham as contas do kernel
@@ -133,6 +175,12 @@ pub(super) struct S6 { _m: Module, f: Function, fl: Function, fi: Function, fpoo
                       /// Cabeca com triagem (`s6/head.rs`); None = `QR_HEAD=full` ou sem espaco na smem
                       hs: Option<HeadScr>,
                       epoch: Cell<u32>, flags: i32, eps: f32, max_ctx: u32, nht: u32, ly: Layout,
+                      /// Verificacao de NC colunas: `s6_run{NC}` por NC (2, 3, 4, 6, 8; None com KV q4_0) e os buffers dela
+                      fv: [Option<Function>; NCMAX + 1], fvl: [Option<Function>; NCMAX + 1], scr_len: usize, vb: Option<VerBufs>, facc: Function, fcom: Function, fring: Function,
+                      /// Verificacao sem commit: (posicao da coluna 0, colunas, rascunhos aceitos pelo s6_accept)
+                      pend: Cell<Option<(usize, usize, usize)>>,
+                      /// Coluna cujos acumuladores tem a entrada da cabeca do ultimo token consumido (0 depois do passo T = 1)
+                      hcol: Cell<usize>,
                       /// QR_S6_PROF=1: soma dos trechos (ns) por (grupo, tipo de camada, carimbo) e tokens; grupo 0 = media dos 64
                       /// donos, 1 = media dos aux
                       prof: RefCell<(Vec<f64>, u64)> }
@@ -264,30 +312,44 @@ impl<'g> Model<'g> {
         self.vram_mark("S6: copias por colunas e QSA");
         let s = &self.s;
         let d_lp = upload(s, &lp).map_err(e)?;
-        let (acc, scr, dbg) = (DevBuf::new((NLAY + 1) * LW * 4).map_err(e)?, f32buf(SCR_IX + if qsa { IXR + IXH + kv_ctx / 4 + 64 } else { 0 })?, f32buf(NLAY * R_LEN)?);
+        let kv0 = self.kv.iter().flatten().next().ok_or("S6: sem KV")?;
+        let q4 = kv0.ty == KvType::Q4_0;   // s6_run*_q4: KV q4_0 (kvq4.cuh); F_ROT = 8 liga a rotacao de Hadamard
+        // verificacao de NC colunas: uma regiao de acumuladores por coluna; caminho curto so com KV f16, o longo com f16 e q4_0
+        let ver = std::env::var("QR_S6_VER").map_or(true, |v| v != "0");
+        let scr_len = SCR_IX + if qsa { IXR + IXH + kv_ctx / 4 + 64 } else { 0 };
+        let (acc, scr, dbg) = (DevBuf::new(if ver { NCMAX } else { 1 } * (NLAY + 1) * LW * 4).map_err(e)?, f32buf(scr_len)?, f32buf(NLAY * R_LEN)?);
         // err: [0] = erro do kernel, [1], [2] = triagem da cabeca (head4.cuh), [3] = sequencia do ple_embd que o bloco 0 deixou em `emb` (linhas PLE pela area pinned)
-        let (ctr0, err) = (DevBuf::new(64).map_err(e)?, DevBuf::new(16).map_err(e)?);
+        let (ctr0, err) = (DevBuf::new(64).map_err(e)?, DevBuf::new(32).map_err(e)?);
         let tl = if ev("QR_S6_PROF") { Some(DevBuf::new(ly.nsm * (NLAY + 1) * NST * 4).map_err(e)?) } else { None };
         for b in [&acc, &scr, &dbg, &ctr0, &err] { s.memset(b, 0).map_err(e)?; }
         let m = Module::load(king_cuda::cubin::S6).map_err(e)?;
-        let kv0 = self.kv.iter().flatten().next().ok_or("S6: sem KV")?;
-        let q4 = kv0.ty == KvType::Q4_0;   // s6_run*_q4: KV q4_0 (kvq4.cuh); F_ROT = 8 liga a rotacao de Hadamard
         let (f, fl) = if q4 { (m.function("s6_run_q4").map_err(e)?, m.function("s6_run_long_q4").map_err(e)?) }
                       else { (m.function("s6_run").map_err(e)?, m.function("s6_run_long").map_err(e)?) };
         for g in [&f, &fl] { g.set_max_dynamic_smem(SMEM as u32).map_err(e)?; }
+        let (mut fv, mut fvl): ([Option<Function>; NCMAX + 1], [Option<Function>; NCMAX + 1]) = Default::default();
+        let vb = if ver {
+            for n in NCS {
+                if !q4 { let g = m.function(&format!("s6_run{n}")).map_err(e)?; g.set_max_dynamic_smem(ver_smem(n)).map_err(e)?; fv[n] = Some(g); }
+                let g = m.function(&if q4 { format!("s6_run_long_q4_{n}") } else { format!("s6_run_long{n}") }).map_err(e)?;
+                g.set_max_dynamic_smem(ver_smem(n)).map_err(e)?; fvl[n] = Some(g);
+            }
+            Some(VerBufs::new(s, self.b.logits.bytes / 4, scr_len)?)
+        } else { None };
         let (fi, fpool) = (m.function("s6_idx").map_err(e)?, m.function("s6_idx_pool").map_err(e)?);
+        let (facc, fcom, fring) = (m.function("s6_accept").map_err(e)?, m.function("s6_commit").map_err(e)?, m.function("s6_ring").map_err(e)?);
         let hs = match hsb { Some(b) => Some(head::build(s, &m, lp[NLAY].mw, fw.head_out.rows / 4, ly, b)?), None => None };
         s.sync().map_err(e)?;
         self.vram_mark("S6: modulo e scratch");
         let free = self.free_vram()?;
         let x8r = std::env::var("QR_S6_X8R").map_or(true, |v| v != "0");
         let flags = x8r as i32 | (ev("QR_S6_X8C") as i32) << 1 | (ev("QR_S6_PERT") as i32) << 2 | ((q4 && kv0.rot) as i32) << 3 | (qsa as i32) << 4;
-        eprintln!("King Engine (S6): {} SMs ({NWK} donos + {} aux, {} com o shared expert); copias por colunas {} MiB; VRAM livre {} MiB; KV {:?}; flags {flags} (1 = linhas Q8_0 em int8, 2 = colunas, 4 = atrasos, 8 = rotacao, 16 = QSA); cabeca {}",
+        eprintln!("King Engine (S6): {} SMs ({NWK} donos + {} aux, {} com o shared expert); copias por colunas {} MiB; VRAM livre {} MiB; KV {:?}; flags {flags} (1 = linhas Q8_0 em int8, 2 = colunas, 4 = atrasos, 8 = rotacao, 16 = QSA); cabeca {}; verificacao {}",
                   ly.nsm, ly.nsm - NWK, ly.nsh(), cols.iter().map(|b| b.bytes).sum::<usize>() >> 20, free >> 20, kv0.ty,
-                  if hs.is_some() { "com triagem (planos de 4 + 1 bits, 337 MiB)" } else { "cheia" });
+                  if hs.is_some() { "com triagem (planos de 4 + 1 bits, 337 MiB)" } else { "cheia" },
+                  vb.as_ref().map_or("desligada (QR_S6_VER=0)".to_string(), |v| format!("de ate {NCMAX} colunas ({} MiB{})", (v.bytes() + (NCMAX - 1) * CW * 4) >> 20, if q4 { ", so acima de 2048 com KV q4_0" } else { "" })));
         if free < MIN_FREE { return Err(format!("S6: sobram {} MiB de VRAM (tinha {} antes das copias por colunas); o minimo e 1536", free >> 20, free0 >> 20)); }
         Ok(S6 { _m: m, f, fl, fi, fpool, qsa, ix, lp: d_lp, acc, ctr0, err, scr, dbg, tl, _cols: cols, hs, epoch: Cell::new(0), flags, eps,
-                max_ctx: self.kv.iter().flatten().next().map_or(0, |k| k.max_ctx) as u32, nht: (fw.head_out.rows / 4) as u32, ly,
+                max_ctx: self.kv.iter().flatten().next().map_or(0, |k| k.max_ctx) as u32, nht: (fw.head_out.rows / 4) as u32, ly, fv, fvl, scr_len, vb, facc, fcom, fring, pend: Cell::new(None), hcol: Cell::new(0),
                 prof: RefCell::new((vec![0f64; 6 * NST + ly.nsm], 0)) })
     }
 
@@ -295,6 +357,7 @@ impl<'g> Model<'g> {
     /// Com `hook`, o mesmo lancamento grava R depois de cada camada numa area de depuracao. Com `gs`, o argmax vira o
     /// sampling na GPU (`samp.rs`), no mesmo stream e com o mesmo sync; `u32::MAX` = candidatos demais (o host sorteia).
     pub(super) fn decode_s6(&mut self, tok: u32, mut hook: Option<Hook>, gs: Option<&crate::sampler::GpuSample>) -> Res<u32> {
+        self.spec_settle()?;
         let t0 = Instant::now();
         let pos = self.tokens.len();
         let cap = self.kv.iter().flatten().next().map_or(usize::MAX, |k| k.max_ctx);
@@ -339,13 +402,15 @@ impl<'g> Model<'g> {
         k.epoch.set(k.epoch.get() + 1);
         // cabeca: k' > 0 = triagem + Q6_K exato das linhas que podem estar no top-k' (head.rs); 0 = a cabeca cheia
         let kp = if k.hs.is_some() { HeadScr::kprime(gs) } else { 0 };
+        k.hcol.set(0);
         let mut c = Cfg { lp: k.lp.ptr, acc: k.acc.ptr, ctr0: k.ctr0.ptr, err: k.err.ptr, r: b.r.ptr, logits: b.logits.ptr, scr: k.scr.ptr,
                           dbg: if hook.is_some() { k.dbg.ptr } else { 0 }, tl: k.tl.as_ref().map_or(0, |p| p.ptr),
                           emb: p.emb.ptr, pk: p.key_w.ptr, pv: p.val_w.ptr, pnk: p.nk.ptr, pnq: p.nq.ptr, pnc: p.nc.ptr, pcw: p.conv_w.ptr, phist: p.hist.ptr,
                           pos: pos as u32, max_ctx: k.max_ctx, epoch: k.epoch.get(), nht: k.nht, flags: k.flags | HeadScr::flags(kp), ple_il: self.ple_il as i32, eps: k.eps, peps: p.eps,
-                          nsm: k.ly.nsm as i32, pseq: sq, prow: if pre { 0 } else { fw.stage.dev_ptr + OFF_PROWS as u64 }, pflag: fw.stage.dev_ptr + OFF_PSEQ as u64 };
+                          nsm: k.ly.nsm as i32, pseq: sq, prow: if pre { 0 } else { fw.stage.dev_ptr + OFF_PROWS as u64 }, pflag: fw.stage.dev_ptr + OFF_PSEQ as u64, sx: 0, zs: 0, pend: 0 };
         // SAFETY: s6_run(Cfg) recebe a struct por valor; `Cfg` e repr(C) e espelha a de s6.cu.
         unsafe { s.launch_cooperative(if pos >= S6_MAX_POS { k.fl } else { k.f }, Launch { grid: (k.ly.nsm as u32, 1, 1), block: (NT as u32, 1, 1), smem: SMEM as u32 }, &mut [arg!(c)]).map_err(e)?; }
+        if let Some(h) = self.hook.as_ref() { h.acc(s, k.acc.ptr, CW, 1, pos)?; }   // gancho do DFlash2 (fast/hook.rs)
         if let Some(h) = k.hs.as_ref().filter(|_| kp > 0) { h.launch(s, k.ly, kp, &mut c)?; }
         if late {
             s.query().map_err(e)?;   // o kernel comeca agora (WDDM), nao no sync
@@ -407,8 +472,238 @@ impl<'g> Model<'g> {
             use std::io::Write;
             std::fs::OpenOptions::new().create(true).append(true).open(&f).and_then(|mut o| o.write_all(&b)).map_err(|x| format!("{f}: {x}"))?;
         }
-        let from = std::env::var("QR_S6_PROF_FROM").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);   // so posicoes >= from
-        if let Some(tl) = k.tl.as_ref().filter(|_| pos >= from) {
+        // QR_S6_PROF_VER=1: o perfil so dos lancamentos de verificacao (s6_run{n}); QR_S6_PROF_FROM=N: so posicoes >= N
+        let from = std::env::var("QR_S6_PROF_FROM").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+        if pos >= from && !std::env::var("QR_S6_PROF_VER").is_ok_and(|v| v == "1") { k.prof_take(s)?; }
+        let mut tm = self.timing.get();
+        tm.prep += (t1 - t0).as_secs_f64(); tm.launch += (t2 - t1).as_secs_f64(); tm.wait += (t3 - t2).as_secs_f64(); tm.tokens += 1;
+        self.timing.set(tm);
+        Ok(id[0] as u32)
+    }
+
+    /// Verificacao de `toks.len()` colunas (NCS) num lancamento: a coluna j consome `toks[j]` na posicao `tokens.len() + j`
+    /// e escolhe o id dela: o argmax dos logits (o id que o passo T = 1 daria ali) ou, com `samp`, o sorteio da GPU com
+    /// `samp[j]` (o uniforme e a penalidade daquele token). Devolve (ids, a): `toks[1..]` sao rascunhos e `a` quantos
+    /// deles o `s6_accept` aceitou (o rascunho j + 1 e aceito se o id da coluna j for ele, em sequencia).
+    /// O estado fica PENDENTE: com a coluna 0 aplicada e as outras guardadas. `spec_commit(c)` (c <= a) aplica as c
+    /// seguintes; qualquer outro passo antes disso faz `spec_commit(a)`. Id -1: o sorteio da coluna caiu para o host.
+    /// So caminho curto (posicao final <= S6_MAX_POS), KV f16, cabeca com triagem, x int8 nas linhas Q8_0.
+    pub fn verify(&mut self, toks: &[u32], samp: Option<&[crate::sampler::GpuSample]>) -> Res<(Vec<i32>, usize)> {
+        self.spec_settle()?;
+        let t0 = Instant::now();
+        let (n, pos) = (toks.len(), self.tokens.len());
+        let fw = self.fast.as_ref().ok_or("verificacao: sem caminho rapido")?;
+        if fw.mk_level() != 2 { return Err("verificacao: so com o King Engine".into()); }
+        if fw.pending() { return Err("King Engine com um graph pendente do caminho rapido".into()); }
+        if fw.s6.get().is_none() { let k = self.s6_build(fw)?; let _ = fw.s6.set(k); }
+        let k = fw.s6.get().unwrap();
+        // caminho longo (pos >= S6_MAX_POS: attn_gqa + QSA por coluna) ou curto (pos + n <= S6_MAX_POS, KV f16); nunca cruzando
+        let long = pos >= S6_MAX_POS;
+        if !long && pos + n > S6_MAX_POS { return Err(format!("verificacao de {pos} a {}: cruza S6_MAX_POS {S6_MAX_POS} (passo T = 1 ate la)", pos + n)); }
+        if pos + n > k.max_ctx as usize { return Err(format!("verificacao ate a posicao {} passa do contexto {}", pos + n, k.max_ctx)); }
+        let f = if long { &k.fvl } else { &k.fv }.get(n).and_then(|f| f.as_ref())
+            .ok_or(format!("verificacao de {n} colunas: s6_run{}{n} indisponivel (NC em {NCS:?}; o caminho curto so com KV f16)", if long { "_long" } else { "" }))?;
+        let v = k.vb.as_ref().unwrap();
+        if k.flags & 3 != 1 || k.ly.nsh() < NSH { return Err(format!("verificacao: precisa de QR_S6_X8R ligado, QR_S6_X8C desligado e {NSH} aux no shared expert")); }
+        let h = k.hs.as_ref().ok_or("verificacao: precisa da cabeca com triagem (QR_HEAD=screen)")?;
+        let mut emb = Vec::with_capacity(n * N_EMBD);
+        // o hash da PLE le os 2 tokens anteriores (ple_rows: tokens.len()): cada coluna entra no historico antes da seguinte
+        for &t in toks { emb.extend(self.ple_embd(t)?); self.tokens.push(t); }
+        let s = &self.s;
+        s.copy_htod(&v.embn, &emb).map_err(e)?;
+        let (tb, ti, voc): (u64, Vec<i32>, usize) = match &fw.tbl {
+            Some(tb) => (tb.ptr, toks.iter().map(|&x| x as i32).collect(), fw.vocab),
+            None => {
+                let raw = self.te.raw().map_or(&[][..], |r| r.0);
+                let mut rows = Vec::with_capacity(n * EROW);
+                for &x in toks { let x = if (x as usize) < fw.vocab { x as usize } else { 0 }; rows.extend_from_slice(&raw[x * EROW..(x + 1) * EROW]); }
+                s.copy_htod(&v.rows, &rows).map_err(e)?;
+                (v.rows.ptr, (0..n as i32).collect(), n)
+            }
+        };
+        s.copy_htod(&v.tk, &ti).map_err(e)?;
+        let (mut tb, mut tkp, mut voc, mut r) = (tb, v.tk.ptr, voc as i32, v.rn.ptr);
+        // SAFETY: embed_q5k_t(const uchar*, const int*, int, float*): coluna = gridDim.y, R_LEN por coluna.
+        unsafe { s.launch(self.embed_t, Launch { grid: (8, n as u32, 1), block: (256, 1, 1), smem: 0 }, &mut [arg!(tb), arg!(tkp), arg!(voc), arg!(r)]).map_err(e)?; }
+        let t1 = Instant::now();
+        k.epoch.set(k.epoch.get() + 1);
+        let (s, p) = (&self.s, &self.ple);
+        let mut c = Cfg { lp: k.lp.ptr, acc: k.acc.ptr, ctr0: k.ctr0.ptr, err: k.err.ptr, r: v.rn.ptr, logits: v.lg.ptr, scr: k.scr.ptr, dbg: 0, tl: k.tl.as_ref().map_or(0, |p| p.ptr),
+                          emb: v.embn.ptr, pk: p.key_w.ptr, pv: p.val_w.ptr, pnk: p.nk.ptr, pnq: p.nq.ptr, pnc: p.nc.ptr, pcw: p.conv_w.ptr, phist: p.hist.ptr,
+                          pos: pos as u32, max_ctx: k.max_ctx, epoch: k.epoch.get(), nht: k.nht, flags: k.flags | HeadScr::flags(1), ple_il: self.ple_il as i32, eps: k.eps, peps: p.eps,
+                          nsm: k.ly.nsm as i32, pseq: fw.pseq.get(), prow: 0, pflag: fw.stage.dev_ptr + OFF_PSEQ as u64, sx: v.sx.ptr, zs: if long { k.scr_len as i32 } else { 0 }, pend: v.pend.ptr };
+        if k.qsa {
+            // o anel do QSA antes do bloco: as colunas rejeitadas escrevem por cima dele (s6_ring; o commit devolve)
+            let (mut cc, mut sv, mut lo, mut hi, mut md) = (Cfg::idx(k.lp.ptr), v.rsv.ptr, 0i32, 0i32, 0i32);
+            // SAFETY: s6_ring(Cfg, float*, int, int, int): 10 blocos (camadas de atencao) de 128.
+            unsafe { s.launch(k.fring, Launch { grid: (NLAY as u32 / 4, 1, 1), block: (128, 1, 1), smem: 0 }, &mut [arg!(cc), arg!(sv), arg!(lo), arg!(hi), arg!(md)]).map_err(e)?; }
+        }
+        // SAFETY: s6_run{n}(Cfg) recebe a struct por valor; smem dinamica de ver_smem(n), ajustada no s6_build.
+        unsafe { s.launch_cooperative(*f, Launch { grid: (k.ly.nsm as u32, 1, 1), block: (NT as u32, 1, 1), smem: ver_smem(n) }, &mut [arg!(c)]).map_err(e)?; }
+        let (acc0, lg0) = (c.acc, c.logits);
+        for j in 0..n {
+            // cabeca e indexer QSA da coluna j: a mesma Cfg com os acumuladores (e os logits) da coluna, na posicao pos + j
+            (c.acc, c.logits, c.pos) = (acc0 + (j * CW * 4) as u64, lg0 + (j * v.vocab * 4) as u64, (pos + j) as u32);
+            h.launch(s, k.ly, 1, &mut c)?;
+            if k.qsa && !long {   // como no passo T = 1: no caminho longo o indexer roda dentro do s6_run_long (qsa_layer)
+                // SAFETY: s6_idx(Cfg) / s6_idx_pool(Cfg), a mesma struct por valor.
+                unsafe { s.launch(k.fi, Launch { grid: (160, 1, 1), block: (256, 1, 1), smem: 0 }, &mut [arg!(c)]).map_err(e)?; }
+                if (pos + j) & 3 == 3 { unsafe { s.launch(k.fpool, Launch { grid: (10, 1, 1), block: (32, 1, 1), smem: 0 }, &mut [arg!(c)]).map_err(e)?; } }
+            }
+        }
+        k.hcol.set(n - 1);   // `head_fresh` / `logits`: a cabeca da ultima coluna (ate o commit)
+        if let Some(gs) = samp {
+            if gs.len() != n { return Err(format!("verificacao: {} sorteios para {n} colunas", gs.len())); }
+            if fw.samp.get().is_none() { let q = crate::sampler::GpuSampler::new(s)?; let _ = fw.samp.set(q); }
+            let q = fw.samp.get().unwrap();
+            for (j, g) in gs.iter().enumerate() { q.enqueue_ptr(s, lg0 + (j * v.vocab * 4) as u64, v.vocab, v.out.ptr + 4 * j as u64, 0, g)?; }
+        } else {
+            let (mut x, mut nv, mut pv, mut pi, mut cnt, mut o) = (v.lg.ptr, v.vocab as i32, v.pv.ptr, v.pi.ptr, v.cnt.ptr, v.out.ptr);
+            // SAFETY: argmax_mb_t(const float*, int, float*, int*, unsigned*, int*), coluna = gridDim.y.
+            unsafe { s.launch(self.argmax_mb_t, Launch { grid: (ARGMAX_G, n as u32, 1), block: (1024, 1, 1), smem: 0 }, &mut [arg!(x), arg!(nv), arg!(pv), arg!(pi), arg!(cnt), arg!(o)]).map_err(e)?; }
+        }
+        // aceitacao na GPU: o maior prefixo dos rascunhos igual aos ids das colunas anteriores
+        let ti: Vec<i32> = toks.iter().map(|&x| x as i32).collect();
+        s.copy_htod(&v.dtk, &ti).map_err(e)?;
+        {
+            let (mut o, mut d, mut nn, mut na) = (v.out.ptr, v.dtk.ptr, n as i32, v.na.ptr);
+            // SAFETY: s6_accept(const int*, const int*, int, int*): um thread.
+            unsafe { s.launch(k.facc, Launch { grid: (1, 1, 1), block: (32, 1, 1), smem: 0 }, &mut [arg!(o), arg!(d), arg!(nn), arg!(na)]).map_err(e)?; }
+        }
+        let t2 = Instant::now();
+        let (mut ids, mut er, mut na) = (vec![0i32; n], [0i32; 3], [0i32; 2]);
+        s.copy_dtoh(&mut ids, &v.out).map_err(e)?;
+        s.copy_dtoh(&mut na, &v.na).map_err(e)?;
+        s.copy_dtoh(&mut er, &k.err).map_err(e)?;
+        s.sync().map_err(e)?;
+        if er[0] != 0 {
+            for bf in [&k.err, &k.ctr0] { s.memset(bf, 0).map_err(e)?; }
+            k.epoch.set(0);
+            if er[0] < 0 { return Err(format!("S6: grade de {} blocos recusada pelo kernel (layout)", k.ly.nsm)); }
+            return Err(format!("S6: kernel de {n} colunas abortou (espera sem resposta na camada {}) na posicao {pos}", er[0] - 1));
+        }
+        h.note(er[1], er[2]);
+        self.head_stale.set(true);
+        if std::env::var("QR_S6_PROF_VER").is_ok_and(|v| v == "1") { k.prof_take(s)?; }
+        let mut tm = self.timing.get();
+        tm.prep += (t1 - t0).as_secs_f64(); tm.launch += (t2 - t1).as_secs_f64(); tm.wait += t2.elapsed().as_secs_f64(); tm.tokens += n as u64;
+        self.timing.set(tm);
+        let a = na[0] as usize;
+        k.pend.set(Some((pos, n, a)));
+        Ok((ids, a))
+    }
+
+    /// Fecha a verificacao pendente com `c` rascunhos aceitos (c <= a; menos que a quando o chamador para no meio do
+    /// bloco: stop, orcamento, limite): o estado e `tokens` ficam como se so a coluna 0 e os c rascunhos tivessem passado
+    /// pelo passo T = 1. `head_fresh` / `logits_into` passam a ser os da coluna c.
+    pub fn spec_commit(&mut self, c: usize) -> Res<()> {
+        let fw = self.fast.as_ref().ok_or("commit: sem caminho rapido")?;
+        let Some(k) = fw.s6.get() else { return Ok(()) };
+        let Some((pos, n, a)) = k.pend.take() else { return Ok(()) };
+        if c > a { return Err(format!("commit de {c} rascunhos com {a} aceitos")); }
+        let v = k.vb.as_ref().unwrap();
+        if c > 0 {
+            let p = &self.ple;
+            let mut cf = Cfg { lp: k.lp.ptr, acc: 0, ctr0: 0, err: 0, r: 0, logits: 0, scr: 0, dbg: 0, tl: 0, emb: 0, pk: 0, pv: 0, pnk: 0, pnq: 0, pnc: 0, pcw: 0,
+                               phist: p.hist.ptr, pos: 0, max_ctx: 0, epoch: 0, nht: 0, flags: 0, ple_il: 0, eps: 0.0, peps: 0.0, nsm: 0, pseq: 0, prow: 0, pflag: 0,
+                               sx: 0, zs: 0, pend: v.pend.ptr };
+            for (ph, nb) in [(0i32, 30 * 32u32), (1, 30 * 32 + 32)] {
+                let (mut cc, mut ph) = (c as i32, ph);
+                // SAFETY: s6_commit(Cfg, int, int): 30 x 32 blocos (S do GDN) e depois 30 x 32 + 32 (conv e historico da PLE).
+                unsafe { self.s.launch(k.fcom, Launch { grid: (nb, 1, 1), block: (256, 1, 1), smem: 0 }, &mut [arg!(cf), arg!(cc), arg!(ph)]).map_err(e)?; }
+            }
+        }
+        if k.qsa && c + 1 < n {
+            // anel do QSA: as posicoes pos + c - 3 ..= pos + c. As de antes do bloco voltam da copia (s6_ring), as das colunas
+            // aceitas sao regravadas pelo s6_idx sobre os acumuladores de cada coluna (vivos ate o proximo lancamento)
+            let mut cf = Cfg::idx(k.lp.ptr);
+            if c < 3 {
+                let (mut sv, mut lo, mut hi, mut md) = (v.rsv.ptr, (pos + c) as i32 - 3, pos as i32, 1i32);
+                // SAFETY: s6_ring(Cfg, float*, int, int, int): 10 blocos de 128.
+                unsafe { self.s.launch(k.fring, Launch { grid: (NLAY as u32 / 4, 1, 1), block: (128, 1, 1), smem: 0 }, &mut [arg!(cf), arg!(sv), arg!(lo), arg!(hi), arg!(md)]).map_err(e)?; }
+            }
+            for i in c.saturating_sub(3)..=c {
+                (cf.acc, cf.pos) = (k.acc.ptr + (i * CW * 4) as u64, (pos + i) as u32);
+                // SAFETY: s6_idx(Cfg): 160 blocos de 256, le lp, acc (o `a` de cada camada de atencao) e pos.
+                unsafe { self.s.launch(k.fi, Launch { grid: (160, 1, 1), block: (256, 1, 1), smem: 0 }, &mut [arg!(cf)]).map_err(e)?; }
+            }
+        }
+        debug_assert!(self.tokens.len() == pos + n);
+        self.tokens.truncate(pos + 1 + c);
+        k.hcol.set(c);
+        self.head_stale.set(true);
+        Ok(())
+    }
+
+    /// Uma verificacao de `t` colunas cabe aqui: King Engine com a variante NC do caminho (curto: pos + t <= S6_MAX_POS, so KV
+    /// f16; longo: pos >= S6_MAX_POS, f16 ou q4_0) e dentro do contexto. Falso = o chamador faz o passo normal.
+    pub fn spec_fits(&self, t: usize) -> bool {
+        let Some(fw) = self.fast.as_ref() else { return false };
+        let pos = self.tokens.len();
+        if fw.mk_level() != 2 || (pos < S6_MAX_POS && pos + t > S6_MAX_POS) { return false; }
+        let Some(k) = fw.s6.get() else { return pos + t <= S6_MAX_POS };
+        pos + t <= k.max_ctx as usize && k.vb.is_some() && if pos >= S6_MAX_POS { &k.fvl } else { &k.fv }.get(t).is_some_and(|f| f.is_some())
+    }
+
+    /// Ha uma verificacao sem commit (o estado ainda nao e o de `tokens`).
+    pub fn spec_pending(&self) -> bool { self.fast.as_ref().and_then(|f| f.s6.get()).is_some_and(|k| k.pend.get().is_some()) }
+    /// Descarta a verificacao pendente (o estado vai ser zerado ou restaurado inteiro).
+    pub(crate) fn spec_drop(&self) { if let Some(k) = self.fast.as_ref().and_then(|f| f.s6.get()) { k.pend.set(None); } }
+
+    /// Verificacao pendente: commit com o que o `s6_accept` aceitou.
+    pub(crate) fn spec_settle(&mut self) -> Res<()> {
+        let a = self.fast.as_ref().and_then(|f| f.s6.get()).and_then(|k| k.pend.get()).map(|p| p.2);
+        match a { Some(a) => self.spec_commit(a), None => Ok(()) }
+    }
+}
+
+impl Model<'_> {
+    /// Depuracao: a entrada da cabeca (f32 [2048], o `a` da camada 40) da coluna `j` do ultimo lancamento do King Engine
+    /// (`j` = 0 depois do passo T = 1; 0 .. n depois de `verify` de n colunas).
+    pub fn head_in(&self, j: usize) -> Res<Vec<f32>> {
+        let k = self.fast.as_ref().and_then(|f| f.s6.get()).ok_or("head_in: sem King Engine")?;
+        if j > 0 && k.vb.is_none() || j >= NCMAX { return Err(format!("head_in: coluna {j}")); }
+        let mut x = vec![0f32; N_EMBD];
+        self.s.copy_dtoh_raw(&mut x, k.acc.ptr + ((j * CW + NLAY * LW + OA) * 4) as u64).map_err(e)?;
+        self.s.sync().map_err(e)?;
+        Ok(x)
+    }
+
+    /// Depuracao (`king --vcheck` com QR_VDUMP=1): a regiao de acumuladores inteira da coluna `j`, (NLAY + 1) x LW u32.
+    pub fn acc_col(&self, j: usize) -> Res<Vec<u32>> {
+        let k = self.fast.as_ref().and_then(|f| f.s6.get()).ok_or("acc_col: sem King Engine")?;
+        if j > 0 && k.vb.is_none() || j >= NCMAX { return Err(format!("acc_col: coluna {j}")); }
+        let mut x = vec![0u32; CW];
+        self.s.copy_dtoh_raw(&mut x, k.acc.ptr + (j * CW * 4) as u64).map_err(e)?;
+        self.s.sync().map_err(e)?;
+        Ok(x)
+    }
+
+    /// Depuracao: a primeira regiao (camada, nome) em que duas copias de `acc_col` diferem, com quantas palavras.
+    pub fn acc_first_diff(a: &[u32], b: &[u32]) -> Option<String> {
+        const R: [(&str, usize, usize); 7] =
+            [("P", 0, 4176), ("Y", 4176, 8272), ("Z", 8272, 12368), ("PL", 13040, 13120), ("A0", 13120, 15168), ("A1", 15168, 17216), ("LG", 21440, 21728)];
+        for l in 0..=NLAY {
+            let mut out = vec![];
+            for &(nm, i0, i1) in &R {
+                let (x, y) = (&a[l * LW + i0..l * LW + i1], &b[l * LW + i0..l * LW + i1]);
+                let d = x.iter().zip(y).filter(|(p, q)| p != q).count();
+                if d > 0 {
+                    let k = x.iter().zip(y).position(|(p, q)| p != q).unwrap();
+                    out.push(format!("{nm} {d}/{} em +{k} ({:#x} x {:#x})", i1 - i0, x[k], y[k]));
+                }
+            }
+            if !out.is_empty() { return Some(format!("camada {l}: {}", out.join("; "))); }
+        }
+        None
+    }
+}
+
+impl S6 {
+    /// QR_S6_PROF: soma os carimbos do ultimo lancamento (k.tl) no perfil.
+    fn prof_take(&self, s: &Stream) -> Res<()> {
+        let k = self;
+        if let Some(tl) = k.tl.as_ref() {
             let mut st = vec![0u32; k.ly.nsm * (NLAY + 1) * NST];
             s.copy_dtoh(&mut st, tl).map_err(e)?;
             s.sync().map_err(e)?;
@@ -435,11 +730,10 @@ impl<'g> Model<'g> {
             }
             a.1 += 1;
         }
-        let mut tm = self.timing.get();
-        tm.prep += (t1 - t0).as_secs_f64(); tm.launch += (t2 - t1).as_secs_f64(); tm.wait += (t3 - t2).as_secs_f64(); tm.tokens += 1;
-        self.timing.set(tm);
-        Ok(id[0] as u32)
+        Ok(())
     }
+    /// Acumuladores das colunas (o gancho do DFlash2 le a mistura 0 deles, fast/hook.rs).
+    pub(super) fn acc_ptr(&self) -> u64 { self.acc.ptr }
 }
 
 /// Ordem dos carimbos de uma camada (s6.cu: ST) e o trecho que termina em cada um.

@@ -156,6 +156,7 @@ impl<'g> Model<'g> {
     /// estado (progresso); um erro do sink para ali, com o estado inteiro ate `n`.
     pub fn prefill(&mut self, toks: &[u32], from: Option<usize>, sink: &mut dyn FnMut(usize, &[f32]) -> Res<()>) -> Res<(u32, PrefillStats)> {
         if toks.is_empty() { return Err("prefill vazio".into()); }
+        self.spec_settle()?;
         let t0 = Instant::now();
         self.head_stale.set(false);   // os logits que ficam sao os do prefill (cabeca cheia)
         let fw = self.fast.as_ref().ok_or("prefill so no caminho rapido")?;
@@ -324,6 +325,7 @@ impl<'g> Model<'g> {
     fn pf_layer(&self, fw: &FastW, w: &Ws, il: usize, t: usize, pos0: usize, qsa: bool) -> Res<()> {
         let (s, lw, tt) = (&self.s, &fw.layers[il], w.t);
         self.pmix(fw, w, &lw.hc[0], t, il != 0 && il != self.ple_il, w.a.ptr)?;
+        if let (Some(h), true) = (self.hook.as_ref(), il >= 20 && il <= 36 && il % 4 == 0) { h.rows(s, w.a.ptr, t, pos0, (il - 20) / 4)?; }   // gancho do DFlash2
         let (bo, by) = (w.bb.ptr, Ws::at(&w.bb, tt * 4096));
         match &lw.mixer {
             FMixer::Gdn { qkvz, ba, out, w: gw } => {

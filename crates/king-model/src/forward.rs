@@ -117,6 +117,8 @@ pub struct Model<'g> {
     pf_t: Cell<usize>,
     /// O retrato do estado (`save_state`, ~63 MiB) fica na RAM pinned em vez da VRAM (`QR_SNAP_HOST=1`).
     snap_host: Cell<bool>,
+    /// Gancho do DFlash2 (`enable_hook`, fast/hook.rs): None = desligado.
+    hook: Option<fast::hook::HookK>,
 }
 
 /// Estado recorrente salvo por `Model::save_state` (GDN, historico da PLE, anel do QSA) e os tokens daquele ponto.
@@ -157,7 +159,7 @@ impl<'g> Model<'g> {
             resident: None,
             head_hc: Some(Self::load_hc_head(g, &s)?), head_out: None,
             gdn: (0..N_LAYER).map(|_| None).collect(), kv: (0..N_LAYER).map(|_| None).collect(),
-            tokens: vec![], b: Bufs::new()?, max_ctx, hp, dev, s, min_free: Cell::new(usize::MAX), fast: None, timing: Default::default(), head_stale: Cell::new(false), topk: Default::default(), router: std::rc::Rc::new(Cell::new([0.0; N_EXPERT])),
+            tokens: vec![], b: Bufs::new()?, max_ctx, hp, dev, s, min_free: Cell::new(usize::MAX), fast: None, timing: Default::default(), head_stale: Cell::new(false), hook: None, topk: Default::default(), router: std::rc::Rc::new(Cell::new([0.0; N_EXPERT])),
             vmark: Cell::new(None),
             pf_t: Cell::new(std::env::var("QR_PREFILL_T").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1024).clamp(1, 1024)),
             snap_host: Cell::new(std::env::var("QR_SNAP_HOST").is_ok_and(|v| v == "1")),
@@ -487,6 +489,7 @@ impl<'g> Model<'g> {
     /// Nova sequencia: zera estados GDN, historico do PLE e a lista de tokens (o KV e lido so ate a posicao atual).
     pub fn reset(&mut self) -> Res<()> {
         if self.fast.as_ref().is_some_and(|f| f.pending()) { return Err("reset com a camada 0 do proximo token ja lancada (decode_chain sem seguimento)".into()); }
+        self.spec_drop();
         for st in self.gdn.iter().flatten() { self.s.memset(&st.conv, 0).map_err(e)?; self.s.memset(&st.s, 0).map_err(e)?; }
         self.ple.reset(&self.s)?;
         self.tokens.clear();
@@ -524,6 +527,7 @@ impl<'g> Model<'g> {
     /// Guarda o estado recorrente e `tokens` em `snap` (aloca na primeira vez, ~63 MiB). O KV nao e copiado: e indexado por
     /// posicao, e voltar a um prefixo so precisa truncar `tokens` (`restore_state`).
     pub fn save_state(&self, snap: &mut Option<Snapshot>) -> Res<()> {
+        if self.spec_pending() { return Err("save_state com verificacao pendente (spec_commit antes)".into()); }
         let rg = self.state_regions();
         let total: usize = rg.iter().map(|r| r.1).sum();
         let host = self.snap_host.get();
@@ -550,6 +554,7 @@ impl<'g> Model<'g> {
     /// fica la e e sobrescrito).
     pub fn restore_state(&mut self, snap: &Snapshot) -> Res<()> {
         if self.fast.as_ref().is_some_and(|f| f.pending()) { return Err("restore_state com decode_chain pendente".into()); }
+        self.spec_drop();
         let rg = self.state_regions();
         if rg.iter().map(|r| r.1).sum::<usize>() != snap.buf.bytes() { return Err("restore_state: snapshot de outro layout".into()); }
         let mut off = 0;

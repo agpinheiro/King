@@ -125,10 +125,10 @@ impl Model<'_> {
         let fw = self.fast.as_ref().ok_or("cabeca: sem caminho rapido")?;
         let k = fw.s6.get().ok_or("cabeca: sem King Engine")?;
         let h = k.hs.as_ref().ok_or("cabeca: sem triagem")?;
-        let mut c = Cfg { lp: k.lp.ptr, acc: k.acc.ptr, ctr0: 0, err: k.err.ptr, r: 0, logits: self.b.logits.ptr, scr: 0, dbg: 0, tl: 0,
+        let mut c = Cfg { lp: k.lp.ptr, acc: k.acc.ptr + (k.hcol.get() * CW * 4) as u64, ctr0: 0, err: k.err.ptr, r: 0, logits: self.b.logits.ptr, scr: 0, dbg: 0, tl: 0,
                           emb: 0, pk: 0, pv: 0, pnk: 0, pnq: 0, pnc: 0, pcw: 0, phist: 0,
                           pos: 0, max_ctx: 0, epoch: 0, nht: k.nht, flags: 0, ple_il: 0, eps: 0.0, peps: 0.0, nsm: k.ly.nsm as i32,
-                          pseq: 0, prow: 0, pflag: 0 };
+                          pseq: 0, prow: 0, pflag: 0, sx: 0, zs: 0, pend: 0 };
         // SAFETY: s6_head(Cfg), a struct por valor; grade nsm x NT como a cabeca do s6_run.
         unsafe { self.s.launch(h.fh, Launch { grid: (k.ly.nsm as u32, 1, 1), block: (NT as u32, 1, 1), smem: 0 }, &mut [arg!(c)]).map_err(e)?; }
         self.head_stale.set(false);

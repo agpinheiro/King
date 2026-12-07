@@ -7,6 +7,11 @@
 //!   --bench N [--prompt FILE]: prompt curto (padrao embutido) e N tokens greedy cronometrados; t/s, us/token, host us e
 //!                GB/s efetivos (bytes do GGUF, ver `token_bytes`) contra o teto de 884. QR_BENCH_PF=1: o prompt pelo
 //!                prefill em lote (bench numa posicao funda; sem ele o prompt vai token a token).
+//!   --vcheck 2,4,8 [-n N]: a verificacao de T colunas (`Model::verify`) contra o greedy T = 1 de N tokens depois do prompt
+//!                do --bench: mesmos ids e mesmos bits na entrada da cabeca de cada coluna; V(T) em ms (mediana).
+//!   --spec --prompt FILE [-n N]: decodificacao especulativa (`king_model::spec_df`: lookup adaptX e o DFlash2 com
+//!                KING_DFLASH2; KING_SPEC_SRC=lookup|dflash|both) contra o greedy T = 1 do mesmo prompt: tokens identicos,
+//!                t/s dos dois, aceitacao por fonte. O prompt vai pelo prefill em lote.
 //!   com --check: teacher-forcing do prompt + tokens do golden; imprime a concordancia top-1 por posicao e a
 //!                primeira divergencia (= onde o greedy livre divergiria, pois antes dela as entradas sao iguais).
 use king_gguf::{Gguf, Value};
@@ -40,6 +45,8 @@ fn main() -> Result<(), String> {
     let (mut ppl, mut chunks) = (None::<String>, 4usize);
     let mut dump_lp = None::<String>;
     let mut bench = None::<usize>;
+    let mut vcheck: Vec<usize> = vec![];
+    let mut spec = false;
     let mut mkdiff = None::<String>;
     let (mut pfcheck, mut pfbench, mut pflen) = (None::<String>, None::<String>, vec![1024usize]);
     while let Some(k) = a.next() {
@@ -57,6 +64,8 @@ fn main() -> Result<(), String> {
             "--mkdiff" => mkdiff = Some(v()?),
             "--pfcheck" => pfcheck = Some(v()?),
             "--pfbench" => pfbench = Some(v()?),
+            "--spec" => spec = true,
+            "--vcheck" => vcheck = v()?.split(',').map(|x| x.parse().map_err(|_| "--vcheck".to_string())).collect::<Result<_, _>>()?,
             "--pflen" => pflen = v()?.split(',').map(|x| x.parse().map_err(|_| "--pflen".to_string())).collect::<Result<_, _>>()?,
             // SAFETY: ainda single-thread (nada foi lancado); o Model le QR_KV ao criar os caches.
             "--kv" => unsafe { std::env::set_var("QR_KV", v()?) },
@@ -299,6 +308,121 @@ fn main() -> Result<(), String> {
             Some(d) => println!("primeira divergencia do greedy livre: token gerado #{d}"),
             None => println!("sem divergencia: o greedy livre seria identico em {} tokens", gen_.len()),
         }
+        return Ok(());
+    }
+
+    if !vcheck.is_empty() {
+        // verificacao de T colunas (fase 1 do MTP): o greedy T = 1 de -n tokens depois do prompt do --bench, com a entrada da
+        // cabeca de cada passo; depois, para cada T de --vcheck, os mesmos tokens em blocos de T (teacher-forcing) pelo
+        // `verify`: ids e entradas da cabeca tem de ser os mesmos bits. Tempo: mediana por lancamento, V(T) em ms.
+        let text = match &prompt { Some(p) => std::fs::read_to_string(p).map_err(|e| format!("{p}: {e}"))?, None => "Write a short story about a lighthouse keeper who finds a message in a bottle.".into() };
+        let p = tok.encode(&text, true);
+        // o prompt pelo prefill em blocos quando ha (um prompt fundo passo a passo levaria minutos por T)
+        let pre = |m: &mut Model| -> Result<u32, String> {
+            m.reset()?;
+            if m.prefill_on() { Ok(m.prefill(&p, None, &mut |_, _| Ok(()))?.0) } else { let mut x = 0; for &t in &p { x = m.decode(t)?; } Ok(x) }
+        };
+        let first = pre(&mut m)?;
+        let (mut fed, mut out, mut hin, mut per) = (vec![first], vec![], vec![], vec![]);
+        // QR_VDUMP=1: acumuladores das 8 primeiras posicoes, e no primeiro bloco de cada T a primeira regiao diferente por coluna
+        let vdump = std::env::var("QR_VDUMP").is_ok_and(|v| v == "1");
+        let mut accs = vec![];
+        for i in 0..n {
+            let t = Instant::now();
+            let x = m.decode(fed[i])?;
+            per.push(t.elapsed().as_secs_f64() * 1e3);
+            hin.push(m.head_in(0)?);
+            if vdump && i < 8 { accs.push(m.acc_col(0)?); }
+            out.push(x);
+            fed.push(x);
+        }
+        let med = |v: &mut Vec<f64>| { v.sort_by(f64::total_cmp); v[v.len() / 2] };
+        let v1 = med(&mut per);
+        println!("T=1: {n} passos, mediana {v1:.3} ms ({:.1} t/s)", 1e3 / v1);
+        let mut res = vec![];
+        for &t in &vcheck {
+            let first2 = pre(&mut m)?;
+            if first2 != first { return Err(format!("T={t}: o prompt deu {first2}, antes {first}")); }
+            let (mut bad_id, mut bad_h, mut per) = (0usize, 0usize, vec![]);
+            let mut first_bad = None;
+            let mut i = 0;
+            // QR_VREJ=1: o ultimo rascunho de cada bloco errado de proposito: a = T - 2 e o commit desfaz a coluna T - 1.
+            // QR_VREJ=2: o primeiro: a = 0 e o commit desfaz as colunas 1 .. T - 1 (o anel do QSA passa por cima das aceitas)
+            let rej: usize = std::env::var("QR_VREJ").ok().and_then(|v| v.parse().ok()).unwrap_or(0).min(2);
+            let mut bad_a = 0usize;
+            while i + t <= n {
+                let mut blk = fed[i..i + t].to_vec();
+                match rej { 1 => blk[t - 1] ^= 1, 2 => blk[1] ^= 1, _ => {} }
+                let tt = Instant::now();
+                let (ids, a) = m.verify(&blk, None)?;
+                m.spec_commit(a)?;   // o commit roda junto com o proximo lancamento (entra no tempo dele)
+                per.push(tt.elapsed().as_secs_f64() * 1e3);
+                if a != [t - 1, t - 2, 0][rej] { bad_a += 1; }
+                let ids: Vec<u32> = ids.iter().map(|&x| x as u32).collect();
+                for j in 0..=a {
+                    if vdump && i == 0 { println!("  T={t} coluna {j}: {}", Model::acc_first_diff(&m.acc_col(j)?, &accs[j]).unwrap_or("igual".into())); }
+                    let h = m.head_in(j)?;
+                    let hb = h.iter().zip(&hin[i + j]).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+                    if ids[j] != out[i + j] { bad_id += 1; }
+                    if hb > 0 { bad_h += 1; }
+                    if (hb > 0 || ids[j] != out[i + j]) && first_bad.is_none() { first_bad = Some((i + j, hb, ids[j], out[i + j])); }
+                }
+                i += a + 1;
+            }
+            let vt = med(&mut per);
+            println!("T={t}: {} lancamentos, V({t}) mediana {vt:.3} ms = {:.2} x T=1; ids diferentes {bad_id}, entradas da cabeca diferentes {bad_h} de {i}{}{}", per.len(), vt / v1,
+                     if bad_a > 0 { format!("; aceitacao errada em {bad_a} blocos") } else { String::new() },
+                     first_bad.map_or(String::new(), |(p, hb, a, b)| format!("; primeira na posicao {p} ({hb} de 2048 floats, id {a} contra {b})")));
+            res.push((t, vt, bad_id + bad_h + bad_a));
+        }
+        println!("V(T) ms: {}", res.iter().map(|(t, v, _)| format!("V({t}) {v:.3}")).collect::<Vec<_>>().join("  "));
+        if res.iter().any(|r| r.2 > 0) { return Err("verificacao diferente do passo T = 1".into()); }
+        return Ok(());
+    }
+
+    if spec {
+        // greedy T = 1 e depois o mesmo prompt com a politica (lookup adaptX e/ou DFlash2, KING_SPEC_SRC): os mesmos n
+        // tokens, t/s de cada um. O DFlash2 (KING_DFLASH2) carrega antes do T = 1: o gancho fica ligado nos dois.
+        let path = prompt.as_ref().ok_or("--spec precisa de --prompt FILE")?;
+        let p = tok.encode(&std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?, true);
+        if p.is_empty() || p.len() + n + 8 > ctx { return Err(format!("prompt {} + n {n} nao cabe em ctx {ctx}", p.len())); }
+        let dfl = king_model::spec_df::Dfl::load(&mut m, &model)?;
+        let mut sp = king_model::spec_df::Spec::new(dfl)?;
+        eprintln!("fontes: {:?}{}", sp.mode, if sp.pol.d_force { " (DFlash2 forcado)" } else { "" });
+        let pre = |m: &mut Model, sp: &mut king_model::spec_df::Spec| -> Result<u32, String> {
+            m.reset()?;
+            sp.rewind(m, 0)?;
+            if m.prefill_on() { Ok(m.prefill(&p, None, &mut |_, _| Ok(()))?.0) } else { let mut x = 0; for &t in &p { x = m.decode(t)?; } Ok(x) }
+        };
+        let mut next = pre(&mut m, &mut sp)?;
+        let t0 = Instant::now();
+        let mut base = Vec::with_capacity(n);
+        for i in 0..n { base.push(next); if i + 1 < n { next = m.decode_chain(next, i + 2 < n)?; } }
+        let t1 = t0.elapsed().as_secs_f64();
+        next = pre(&mut m, &mut sp)?;
+        let (t0, mut hist, mut out) = (Instant::now(), p.clone(), Vec::with_capacity(n + 8));
+        let mut vs = 0usize;
+        while out.len() < n {
+            out.push(next); hist.push(next);
+            if out.len() >= n { break; }
+            let plan = sp.plan(&m, &hist, n - out.len())?;
+            if plan.draft.is_empty() { next = m.decode(next)?; sp.learn(&plan, 0); continue; }
+            let blk: Vec<u32> = [&[next][..], &plan.draft[..]].concat();
+            let (ids, a) = sp.verify(&mut m, &blk, None)?;
+            m.spec_commit(a)?;
+            vs += 1;
+            for &x in &ids[..a] { out.push(x as u32); hist.push(x as u32); }
+            next = ids[a] as u32;
+            sp.learn(&plan, a);
+        }
+        let t2 = t0.elapsed().as_secs_f64();
+        out.truncate(n);
+        let d = base.iter().zip(&out).position(|(a, b)| a != b);
+        println!("prompt {} tokens; T=1: {n} tokens em {t1:.3} s ({:.1} t/s); especulativo: {:.3} s ({:.1} t/s, {:.2}x), {vs} verificacoes",
+                 p.len(), n as f64 / t1, t2, n as f64 / t2, t1 / t2);
+        println!("{}", sp.pol.summary());
+        if let Some(d) = &sp.dfl { println!("DFlash2: {} MiB de VRAM, {} MiB livres; custo medio {:.2} ms/rascunho", d.vram >> 20, d.free >> 20, sp.pol.d_cost); }
+        match d { None => println!("tokens identicos ao T = 1 ({n})"), Some(i) => return Err(format!("especulativo diferente do T = 1 no token {i}: {} contra {}", out[i], base[i])) }
         return Ok(());
     }
 

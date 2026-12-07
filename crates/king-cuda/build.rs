@@ -28,8 +28,17 @@ fn find_ccbin() -> Option<PathBuf> {
     })
 }
 
+/// s6.cu sem contracao implicita em FMA: a conta de uma coluna do King Engine com T colunas tem de sair bit a bit igual a
+/// do passo de 1 token, e a contracao do nvcc muda de uma instancia do template para outra (docs/mtp-plan.md, fase 0b).
+/// Os FMA dos lacos quentes estao escritos a mao (`__fmaf_rn`), iguais em toda instancia.
+fn fmad(src: &Path) -> &'static [&'static str] {
+    let on = std::env::var("QR_S6_FMAD").is_ok_and(|v| v == "1");
+    if !on && src.file_name().is_some_and(|f| f == "s6.cu") { &["-fmad=false"] } else { &[] }
+}
+
 fn main() {
     println!("cargo:rerun-if-env-changed=QR_NVCC");
+    println!("cargo:rerun-if-env-changed=QR_S6_FMAD");
     println!("cargo:rerun-if-env-changed=QR_CUDA_ARCHS");
     // arquiteturas no fatbin: 86 = RTX 3090, 120 = RTX 5090 (o driver escolhe o SASS da placa ao carregar).
     // A ultima tambem vai como PTX, para placas mais novas. QR_CUDA_ARCHS=86 compila so a 3090 (metade do tempo).
@@ -75,7 +84,7 @@ fn main() {
         if !fresh {
         let st = Command::new(&nvcc)
             .arg("-fatbin").args(&gencode)
-            .args(["-O3", "-std=c++17", "-lineinfo"]).args(&host).arg("-o").arg(&dst).arg(&src)
+            .args(["-O3", "-std=c++17", "-lineinfo"]).args(fmad(&src)).args(&host).arg("-o").arg(&dst).arg(&src)
             .status().unwrap_or_else(|e| panic!("failed to run {nvcc}: {e}"));
         if !st.success() { panic!("nvcc failed on {}", src.display()); }
         }

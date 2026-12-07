@@ -578,7 +578,7 @@ hi<|im_end|>
         bos: meta("tokenizer.ggml.bos_token_id").and_then(GV::as_u64).map_or(String::new(), |b| tok.decode(&[b as u32])),
         eos: tok.decode(&[eos]),
     });
-    // KING_SPEC=1: decodificacao especulativa (f16 e q4_0, curto e longo; um bloco que cruzaria 2048 vira T = 1)
+    // KING_SPEC=1: decodificacao especulativa (f16 em qualquer posicao, q4_0 so acima de 2048; um bloco que cruzaria 2048 vira T = 1)
     let spec = if std::env::var("KING_SPEC").is_ok_and(|v| v == "1") {
         let dfl = Dfl::load(&mut m, &model)?;
         let sp = Spec::new(dfl)?;

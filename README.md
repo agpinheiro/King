@@ -161,7 +161,7 @@ $K --spec --prompt prompt.txt -n 400 --kv q4_0 --ctx 32768   # decodificacao esp
 | `KING_DFLASH2` | pasta (ou `model.safetensors`) dos pesos do drafter DFlash2; liga o drafter de bloco (`dflash::Config::from_env`). Os pesos não declaram licença: ficam fora do repo |
 | `KING_DFLASH2_W=int8` / `bf16` | pesos do drafter: int8 por grupo de 128 colunas, quantizado na carga (padrão, 269 MiB) ou bf16 (521 MiB) |
 | `KING_DFLASH2_SEL=1` / `0` | seletor do DFlash2 (reticulado sobre os 16 candidatos por slot, +242,5 MiB de codebooks) ou só o top-1 da cabeça por slot |
-| `KING_SPEC=1` | king-server: decodificacao especulativa (lookup e, com `KING_DFLASH2`, o DFlash2). Desligada por padrao. Vale com KV f16 e q4_0, abaixo e acima de 2048; um bloco que cruzaria a posicao 2048 vira passo T = 1 |
+| `KING_SPEC=1` | king-server: decodificacao especulativa (lookup e, com `KING_DFLASH2`, o DFlash2). Desligada por padrao. Com KV f16 vale em qualquer posicao; com q4_0 (o padrao) so acima de 2048, onde roda o caminho longo. Um bloco que cruzaria a posicao 2048 vira passo T = 1 |
 | `KING_SPEC_SRC=both` / `lookup` / `dflash` | fontes de rascunho do `king --spec` e do king-server (padrao `both`; sem o DFlash2 carregado, `both` = lookup) |
 | `KING_SPEC_DMIN=6` | casamento minimo do lookup para ele ter preferencia sobre o DFlash2 |
 | `KING_SPEC_V="v1,v2,v3,v4,v6,v8"` | custo medido de uma verificacao de T = 1, 2, 3, 4, 6 e 8 colunas (ms), para a politica escolher k |

@@ -1946,6 +1946,17 @@ extern "C" __global__ void __launch_bounds__(32) s6_idx_pool(Cfg C) {
     float v[4]; ix_pool(rr, (const float*)__ldcg(&lp->pad[1]) + 128, pos - 3, lane, v);
     for (int i = 0; i < 4; i++) PK[(size_t)(pos >> 2) * 128 + lane + 32 * i] = __float2half(v[i]);
 }
+// Verificacao com QSA: o anel de 4 posicoes de cada camada de atencao. As colunas rejeitadas de um bloco gravam o anel
+// nas posicoes delas, que caem por cima (mod 4) das ultimas posicoes aceitas e das de antes do bloco. mode 0 (antes do
+// s6_runN): copia os 10 aneis para sv. mode 1 (commit): devolve de sv as entradas das posicoes [lo, hi) (as de antes do
+// bloco); as das colunas aceitas o host regrava com o s6_idx sobre os acumuladores delas. Bloco = camada, 128 threads.
+extern "C" __global__ void __launch_bounds__(128) s6_ring(Cfg C, float* sv, int lo, int hi, int mode) {
+    const int L = 4 * blockIdx.x + 3, t = threadIdx.x;
+    float* ring = (float*)__ldcg(&C.lp[L].pad[2]);
+    float* s = sv + blockIdx.x * 512;
+    if (mode == 0) { for (int i = t; i < 512; i += 128) s[i] = __ldcg(ring + i); return; }
+    for (int p = max(lo, 0); p < hi; p++) ring[(p & 3) * 128 + t] = s[(p & 3) * 128 + t];
+}
 // Teste (s6.rs): o indexer de uma camada num bloco, sobre entradas sinteticas. IX = 640 saidas cruas das linhas, nw =
 // normas, ring = anel com as 3 posicoes anteriores, PK = pooled [nv][128]; sai SC (chaves), a lista inteira de celulas
 // (32 fatias concatenadas, cada uma em out + w * 72, tamanho em cnt[w]; nas impares a selecao pelo L2, sem a smem das

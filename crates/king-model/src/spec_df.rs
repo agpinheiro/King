@@ -54,6 +54,8 @@ impl Dfl {
     /// shard do alvo (cabeca e embedding do drafter). Chamar antes do primeiro prefill.
     pub fn load(m: &mut Model, gguf: &str) -> Res<Option<Dfl>> {
         let Some(mut cfg) = Config::from_env() else { return Ok(None) };
+        // so o lookup: nem carrega. Um Dfl descartado depois do `enable_hook` deixaria o gancho escrevendo no anel liberado
+        if SrcMode::from_env()? == SrcMode::Lookup { return Ok(None); }
         cfg.selector = false;
         let free0 = m.free_vram()?;
         let ring = HookRing::new()?;
@@ -141,8 +143,10 @@ impl Spec {
     }
 
     /// `Model::verify` do bloco [ultimo, rascunho] e o gancho das colunas.
-    pub fn verify(&self, m: &mut Model, blk: &[u32], samp: Option<&[crate::sampler::GpuSample]>) -> Res<(Vec<i32>, usize)> {
+    pub fn verify(&mut self, m: &mut Model, blk: &[u32], samp: Option<&[crate::sampler::GpuSample]>) -> Res<(Vec<i32>, usize)> {
+        let t0 = std::time::Instant::now();
         let r = m.verify(blk, samp)?;
+        self.pol.observe_v(blk.len(), t0.elapsed().as_secs_f64() * 1e3);
         // depois do verify: ele fecha antes uma verificacao pendente, e `tokens` passa a ser pos + n
         if self.dfl.is_some() { m.hook_cols(m.tokens.len() - blk.len(), blk.len())?; }
         Ok(r)

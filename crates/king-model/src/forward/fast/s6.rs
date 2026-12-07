@@ -54,7 +54,9 @@ fn ver_smem(nc: usize) -> u32 { (SMEM + (nc - 1) * 544) as u32 }
 /// argmax por coluna.
 struct VerBufs { rn: DevBuf, embn: DevBuf, sx: DevBuf, lg: DevBuf, tk: DevBuf, rows: DevBuf, pv: DevBuf, pi: DevBuf, cnt: DevBuf, out: DevBuf,
                 /// Pendentes do s6_runN para o s6_commit (s6.cu: PD_LEN), os tokens das colunas e o resultado do s6_accept
-                pend: DevBuf, dtk: DevBuf, na: DevBuf, vocab: usize }
+                pend: DevBuf, dtk: DevBuf, na: DevBuf, vocab: usize,
+                /// anel do QSA das 10 camadas de atencao antes do bloco (s6_ring)
+                rsv: DevBuf }
 /// s6.cu: PD_LEN (floats dos pendentes da verificacao)
 const PD_LEN: usize = NLAY * NCMAX * (8192 + 64) + NCMAX * 8192;
 impl VerBufs {
@@ -64,11 +66,12 @@ impl VerBufs {
         let v = Self { rn: f32buf(n * R_LEN)?, embn: f32buf(n * N_EMBD)?, sx: f32buf((n - 1) * (1024 + 16 * S6_MAX_POS).max(scr_len))?, lg: f32buf(n * vocab)?,
                        tk: DevBuf::new(n * 4).map_err(e)?, rows: DevBuf::new(n * EROW).map_err(e)?, pv: f32buf(n * ARGMAX_G as usize)?,
                        pi: DevBuf::new(n * ARGMAX_G as usize * 4).map_err(e)?, cnt: DevBuf::new(n * 4).map_err(e)?, out: DevBuf::new(n * 4).map_err(e)?,
-                       pend: f32buf(PD_LEN)?, dtk: DevBuf::new(n * 4).map_err(e)?, na: DevBuf::new(8).map_err(e)?, vocab };
+                       pend: f32buf(PD_LEN)?, dtk: DevBuf::new(n * 4).map_err(e)?, na: DevBuf::new(8).map_err(e)?, vocab,
+                       rsv: f32buf(NLAY / 4 * 512)? };
         s.memset(&v.cnt, 0).map_err(e)?;   // argmax_mb_t: o contador volta a zero sozinho
         Ok(v)
     }
-    pub(super) fn bytes(&self) -> usize { [&self.rn, &self.embn, &self.sx, &self.lg, &self.tk, &self.rows, &self.pv, &self.pi, &self.cnt, &self.out, &self.pend, &self.dtk, &self.na].iter().map(|b| b.bytes).sum() }
+    pub(super) fn bytes(&self) -> usize { [&self.rn, &self.embn, &self.sx, &self.lg, &self.tk, &self.rows, &self.pv, &self.pi, &self.cnt, &self.out, &self.pend, &self.dtk, &self.na, &self.rsv].iter().map(|b| b.bytes).sum() }
 }
 
 
@@ -87,6 +90,13 @@ struct Cfg { lp: u64, acc: u64, ctr0: u64, err: u64, r: u64, logits: u64, scr: u
              sx: u64, zs: i32,
              /// Pendentes da verificacao (`s6_commit`)
              pend: u64 }
+impl Cfg {
+    /// So `lp` (s6_ring / s6_idx: o resto que eles leem, acc e pos, o chamador preenche).
+    fn idx(lp: u64) -> Self {
+        Cfg { lp, acc: 0, ctr0: 0, err: 0, r: 0, logits: 0, scr: 0, dbg: 0, tl: 0, emb: 0, pk: 0, pv: 0, pnk: 0, pnq: 0, pnc: 0, pcw: 0, phist: 0, pos: 0,
+              max_ctx: 0, epoch: 0, nht: 0, flags: 0, ple_il: 0, eps: 0.0, peps: 0.0, nsm: 0, pseq: 0, prow: 0, pflag: 0, sx: 0, zs: 0, pend: 0 }
+    }
+}
 const _: () = assert!(std::mem::size_of::<Cfg>() == 216);
 
 /// Reparticao do King Engine para `nsm` SMs (s6.cu, comentario do topo). Os donos (`NWK`) sao fixos; o que muda com `nsm`
@@ -166,7 +176,7 @@ pub(super) struct S6 { _m: Module, f: Function, fl: Function, fi: Function, fpoo
                       hs: Option<HeadScr>,
                       epoch: Cell<u32>, flags: i32, eps: f32, max_ctx: u32, nht: u32, ly: Layout,
                       /// Verificacao de NC colunas: `s6_run{NC}` por NC (2, 3, 4, 6, 8; None com KV q4_0) e os buffers dela
-                      fv: [Option<Function>; NCMAX + 1], fvl: [Option<Function>; NCMAX + 1], scr_len: usize, vb: Option<VerBufs>, facc: Function, fcom: Function,
+                      fv: [Option<Function>; NCMAX + 1], fvl: [Option<Function>; NCMAX + 1], scr_len: usize, vb: Option<VerBufs>, facc: Function, fcom: Function, fring: Function,
                       /// Verificacao sem commit: (posicao da coluna 0, colunas, rascunhos aceitos pelo s6_accept)
                       pend: Cell<Option<(usize, usize, usize)>>,
                       /// Coluna cujos acumuladores tem a entrada da cabeca do ultimo token consumido (0 depois do passo T = 1)
@@ -326,7 +336,7 @@ impl<'g> Model<'g> {
             Some(VerBufs::new(s, self.b.logits.bytes / 4, scr_len)?)
         } else { None };
         let (fi, fpool) = (m.function("s6_idx").map_err(e)?, m.function("s6_idx_pool").map_err(e)?);
-        let (facc, fcom) = (m.function("s6_accept").map_err(e)?, m.function("s6_commit").map_err(e)?);
+        let (facc, fcom, fring) = (m.function("s6_accept").map_err(e)?, m.function("s6_commit").map_err(e)?, m.function("s6_ring").map_err(e)?);
         let hs = match hsb { Some(b) => Some(head::build(s, &m, lp[NLAY].mw, fw.head_out.rows / 4, ly, b)?), None => None };
         s.sync().map_err(e)?;
         self.vram_mark("S6: modulo e scratch");
@@ -339,7 +349,7 @@ impl<'g> Model<'g> {
                   vb.as_ref().map_or("desligada (QR_S6_VER=0)".to_string(), |v| format!("de ate {NCMAX} colunas ({} MiB{})", (v.bytes() + (NCMAX - 1) * CW * 4) >> 20, if q4 { ", so acima de 2048 com KV q4_0" } else { "" })));
         if free < MIN_FREE { return Err(format!("S6: sobram {} MiB de VRAM (tinha {} antes das copias por colunas); o minimo e 1536", free >> 20, free0 >> 20)); }
         Ok(S6 { _m: m, f, fl, fi, fpool, qsa, ix, lp: d_lp, acc, ctr0, err, scr, dbg, tl, _cols: cols, hs, epoch: Cell::new(0), flags, eps,
-                max_ctx: self.kv.iter().flatten().next().map_or(0, |k| k.max_ctx) as u32, nht: (fw.head_out.rows / 4) as u32, ly, fv, fvl, scr_len, vb, facc, fcom, pend: Cell::new(None), hcol: Cell::new(0),
+                max_ctx: self.kv.iter().flatten().next().map_or(0, |k| k.max_ctx) as u32, nht: (fw.head_out.rows / 4) as u32, ly, fv, fvl, scr_len, vb, facc, fcom, fring, pend: Cell::new(None), hcol: Cell::new(0),
                 prof: RefCell::new((vec![0f64; 6 * NST + ly.nsm], 0)) })
     }
 
@@ -522,6 +532,12 @@ impl<'g> Model<'g> {
                           emb: v.embn.ptr, pk: p.key_w.ptr, pv: p.val_w.ptr, pnk: p.nk.ptr, pnq: p.nq.ptr, pnc: p.nc.ptr, pcw: p.conv_w.ptr, phist: p.hist.ptr,
                           pos: pos as u32, max_ctx: k.max_ctx, epoch: k.epoch.get(), nht: k.nht, flags: k.flags | HeadScr::flags(1), ple_il: self.ple_il as i32, eps: k.eps, peps: p.eps,
                           nsm: k.ly.nsm as i32, pseq: fw.pseq.get(), prow: 0, pflag: fw.stage.dev_ptr + OFF_PSEQ as u64, sx: v.sx.ptr, zs: if long { k.scr_len as i32 } else { 0 }, pend: v.pend.ptr };
+        if k.qsa {
+            // o anel do QSA antes do bloco: as colunas rejeitadas escrevem por cima dele (s6_ring; o commit devolve)
+            let (mut cc, mut sv, mut lo, mut hi, mut md) = (Cfg::idx(k.lp.ptr), v.rsv.ptr, 0i32, 0i32, 0i32);
+            // SAFETY: s6_ring(Cfg, float*, int, int, int): 10 blocos (camadas de atencao) de 128.
+            unsafe { s.launch(k.fring, Launch { grid: (NLAY as u32 / 4, 1, 1), block: (128, 1, 1), smem: 0 }, &mut [arg!(cc), arg!(sv), arg!(lo), arg!(hi), arg!(md)]).map_err(e)?; }
+        }
         // SAFETY: s6_run{n}(Cfg) recebe a struct por valor; smem dinamica de ver_smem(n), ajustada no s6_build.
         unsafe { s.launch_cooperative(*f, Launch { grid: (k.ly.nsm as u32, 1, 1), block: (NT as u32, 1, 1), smem: ver_smem(n) }, &mut [arg!(c)]).map_err(e)?; }
         let (acc0, lg0) = (c.acc, c.logits);
@@ -595,6 +611,21 @@ impl<'g> Model<'g> {
                 let (mut cc, mut ph) = (c as i32, ph);
                 // SAFETY: s6_commit(Cfg, int, int): 30 x 32 blocos (S do GDN) e depois 30 x 32 + 32 (conv e historico da PLE).
                 unsafe { self.s.launch(k.fcom, Launch { grid: (nb, 1, 1), block: (256, 1, 1), smem: 0 }, &mut [arg!(cf), arg!(cc), arg!(ph)]).map_err(e)?; }
+            }
+        }
+        if k.qsa && c + 1 < n {
+            // anel do QSA: as posicoes pos + c - 3 ..= pos + c. As de antes do bloco voltam da copia (s6_ring), as das colunas
+            // aceitas sao regravadas pelo s6_idx sobre os acumuladores de cada coluna (vivos ate o proximo lancamento)
+            let mut cf = Cfg::idx(k.lp.ptr);
+            if c < 3 {
+                let (mut sv, mut lo, mut hi, mut md) = (v.rsv.ptr, (pos + c) as i32 - 3, pos as i32, 1i32);
+                // SAFETY: s6_ring(Cfg, float*, int, int, int): 10 blocos de 128.
+                unsafe { self.s.launch(k.fring, Launch { grid: (NLAY as u32 / 4, 1, 1), block: (128, 1, 1), smem: 0 }, &mut [arg!(cf), arg!(sv), arg!(lo), arg!(hi), arg!(md)]).map_err(e)?; }
+            }
+            for i in c.saturating_sub(3)..=c {
+                (cf.acc, cf.pos) = (k.acc.ptr + (i * CW * 4) as u64, (pos + i) as u32);
+                // SAFETY: s6_idx(Cfg): 160 blocos de 256, le lp, acc (o `a` de cada camada de atencao) e pos.
+                unsafe { self.s.launch(k.fi, Launch { grid: (160, 1, 1), block: (256, 1, 1), smem: 0 }, &mut [arg!(cf)]).map_err(e)?; }
             }
         }
         debug_assert!(self.tokens.len() == pos + n);

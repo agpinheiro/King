@@ -166,6 +166,8 @@ pub struct Policy {
     d_acc: f64,
     pub d_cost: f64,
     d_skip: u32,
+    /// passos sem pagar ate a proxima sonda do DFlash2 (32 ..= 512, dobra a cada sonda que nao pagou)
+    d_probe: u32,
     /// Contadores (passos, rascunhados, aceitos, tokens) por fonte: [lookup, dflash]
     pub stats: [[u64; 4]; 2],
     pub t1_steps: u64,
@@ -176,7 +178,7 @@ impl Policy {
         Policy { cost, tried: [[2.0; KMAX + 1]; BUCKETS.len()], accd: [[1.4; KMAX + 1]; BUCKETS.len()], skip: [0; BUCKETS.len()], probe: [32; BUCKETS.len()], lk: Lookup::new(),
                  dk: k_fit(dk.clamp(1, KMAX)), dflash, dflash_min: std::env::var("KING_SPEC_DMIN").ok().and_then(|v| v.parse().ok()).unwrap_or(6),
                  lookup: true, d_force: false,
-                 d_acc: 1.5, d_cost: 1.4, d_skip: 0, stats: [[0; 4]; 2], t1_steps: 0 }
+                 d_acc: 1.5, d_cost: 1.4, d_skip: 0, d_probe: 32, stats: [[0; 4]; 2], t1_steps: 0 }
     }
 
     /// O lookup sozinho (o adaptX): o rascunho e o balde, ou vazio.
@@ -206,7 +208,7 @@ impl Policy {
             let k = self.dk;
             let pays = self.d_force || (1.0 + self.d_acc) / (self.cost.v(k + 1) + self.d_cost) > 1.0 / self.cost.v(1);
             self.d_skip = if pays { 0 } else { self.d_skip + 1 };
-            if pays || self.d_skip >= 32 {
+            if pays || self.d_skip >= self.d_probe {
                 self.d_skip = 0;
                 let dd = dflash(k);
                 if !dd.is_empty() { return Plan { src: Src::Dflash, draft: dd, bucket: 0 }; }
@@ -231,9 +233,18 @@ impl Policy {
             Src::Dflash => {
                 self.d_acc = 0.9 * self.d_acc + 0.1 * a as f64;
                 if ms > 0.0 { self.d_cost = 0.9 * self.d_cost + 0.1 * ms; }
+                // a sonda pagou (tokens por ms acima do T = 1)? senao a proxima fica para o dobro de passos
+                let paid = (1.0 + a as f64) / (self.cost.v(k + 1) + self.d_cost) > 1.0 / self.cost.v(1);
+                self.d_probe = if paid { 32 } else { (self.d_probe * 2).min(512) };
                 let s = &mut self.stats[1]; s[0] += 1; s[1] += k as u64; s[2] += a as u64; s[3] += a as u64 + 1;
             }
         }
+    }
+
+    /// Custo medido de uma verificacao de `t` colunas (ms de parede, com a sincronizacao): media movel sobre a tabela.
+    /// O V(T) cresce com a profundidade (curto 13,3 ms em T = 4, ~15 com 29k de contexto); a tabela fixa subestimava.
+    pub fn observe_v(&mut self, t: usize, ms: f64) {
+        if (2..=KMAX + 1).contains(&t) && ms > 0.0 && ms < 1e3 { self.cost.0[t] = 0.9 * self.cost.0[t] + 0.1 * ms; }
     }
 
     /// Resumo para o log: "lookup p passos k/a; dflash ...; T=1 n".

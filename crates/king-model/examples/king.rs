@@ -317,7 +317,11 @@ fn main() -> Result<(), String> {
         // `verify`: ids e entradas da cabeca tem de ser os mesmos bits. Tempo: mediana por lancamento, V(T) em ms.
         let text = match &prompt { Some(p) => std::fs::read_to_string(p).map_err(|e| format!("{p}: {e}"))?, None => "Write a short story about a lighthouse keeper who finds a message in a bottle.".into() };
         let p = tok.encode(&text, true);
-        let pre = |m: &mut Model| -> Result<u32, String> { m.reset()?; let mut x = 0; for &t in &p { x = m.decode(t)?; } Ok(x) };
+        // o prompt pelo prefill em blocos quando ha (um prompt fundo passo a passo levaria minutos por T)
+        let pre = |m: &mut Model| -> Result<u32, String> {
+            m.reset()?;
+            if m.prefill_on() { Ok(m.prefill(&p, None, &mut |_, _| Ok(()))?.0) } else { let mut x = 0; for &t in &p { x = m.decode(t)?; } Ok(x) }
+        };
         let first = pre(&mut m)?;
         let (mut fed, mut out, mut hin, mut per) = (vec![first], vec![], vec![], vec![]);
         // QR_VDUMP=1: acumuladores das 8 primeiras posicoes, e no primeiro bloco de cada T a primeira regiao diferente por coluna
@@ -342,17 +346,18 @@ fn main() -> Result<(), String> {
             let (mut bad_id, mut bad_h, mut per) = (0usize, 0usize, vec![]);
             let mut first_bad = None;
             let mut i = 0;
-            // QR_VREJ=1: o ultimo rascunho de cada bloco errado de proposito: a = T - 2 e o commit desfaz a coluna T - 1
-            let rej = std::env::var("QR_VREJ").is_ok_and(|v| v == "1");
+            // QR_VREJ=1: o ultimo rascunho de cada bloco errado de proposito: a = T - 2 e o commit desfaz a coluna T - 1.
+            // QR_VREJ=2: o primeiro: a = 0 e o commit desfaz as colunas 1 .. T - 1 (o anel do QSA passa por cima das aceitas)
+            let rej: usize = std::env::var("QR_VREJ").ok().and_then(|v| v.parse().ok()).unwrap_or(0).min(2);
             let mut bad_a = 0usize;
             while i + t <= n {
                 let mut blk = fed[i..i + t].to_vec();
-                if rej { blk[t - 1] ^= 1; }
+                match rej { 1 => blk[t - 1] ^= 1, 2 => blk[1] ^= 1, _ => {} }
                 let tt = Instant::now();
                 let (ids, a) = m.verify(&blk, None)?;
                 m.spec_commit(a)?;   // o commit roda junto com o proximo lancamento (entra no tempo dele)
                 per.push(tt.elapsed().as_secs_f64() * 1e3);
-                if a != t - 1 - rej as usize { bad_a += 1; }
+                if a != [t - 1, t - 2, 0][rej] { bad_a += 1; }
                 let ids: Vec<u32> = ids.iter().map(|&x| x as u32).collect();
                 for j in 0..=a {
                     if vdump && i == 0 { println!("  T={t} coluna {j}: {}", Model::acc_first_diff(&m.acc_col(j)?, &accs[j]).unwrap_or("igual".into())); }

@@ -4,7 +4,7 @@
 
 # King
 
-**Decode do Qwen4-35B-A3B a ~197 tokens/s numa única RTX 3090.**
+**Decode do Qwen4-35B-A3B a ~197 tokens/s numa única RTX 3090, e até ~360 t/s com decodificação especulativa.**
 Runner próprio em Rust + CUDA, sem runtime C++ no meio e sem crate de binding.
 
 </div>
@@ -58,6 +58,35 @@ Anna Pávlovna Schérer), ~249k tokens atrás.
 
 Qualidade: PPL (ctx 4096) de 4,4626 no King Engine int8 e 4,4818 no graph. Contra o llama.cpp, o
 KLD médio é 0,009, o mesmo piso que o llama.cpp tem entre o próprio batched e o batch 1.
+
+### Decodificação especulativa
+
+O King verifica até 8 tokens de rascunho numa única chamada do King Engine e aceita o maior prefixo igual ao que o
+passo normal daria: a saída é a mesma, token por token. Há dois rascunhadores: a busca no contexto (lookup, só no
+host) e o drafter [DFlash2](docs/dflash2-aceitacao.md) (5 camadas em int8, ~0,9 ms por rascunho).
+
+`king-server`, KV q4_0, prompt de ~29k tokens, 2026-12-07. Nessa profundidade o passo normal faz ~181 t/s.
+
+| tarefa | t/s | de onde vem |
+|---|---|---|
+| editar um arquivo que está no contexto | **360** (1,99×) | lookup: ~7,4 tokens aceitos por verificação |
+| código novo | 196 | lookup (com o DFlash2 junto: 182–193) |
+| explicação com raciocínio | 180 | lookup (com o DFlash2 junto: 159–174) |
+| sessão real, DFlash2 em todo passo (33k de contexto, 10.785 tokens gerados) | 204,5 | DFlash2 aceita 72 %, 3,16 tokens por verificação |
+
+Nesses prompts de teste o DFlash2 aceita só 48–65 % e quase não ajuda; na sessão real aceitou 72 %. A sessão real
+foi medida antes do último ganho na verificação (V(4) fundo 13,8 → 12,5 ms).
+
+O que limita código novo e raciocínio é o custo da verificação: com ~3 tokens aceitos por passo, o DFlash2 rende pouco
+acima do passo normal. Custo de uma verificação de T colunas, em ms (`king --vcheck`):
+
+| | T = 1 | V(2) | V(3) | V(4) | V(6) | V(8) |
+|---|---|---|---|---|---|---|
+| contexto fundo (q4_0, 29k) | 5,4 | 8,97 | 10,75 | 12,51 | 16,17 | 19,37 |
+| contexto curto (f16) | 4,8 | 8,01 | 9,28 | 10,47 | 13,18 | 15,48 |
+
+O histórico das fases e dos perfis está em [`docs/mtp-plan.md`](docs/mtp-plan.md). Os estudos dos concorrentes estão em
+[`docs/qengine-estudo.md`](docs/qengine-estudo.md) e [`docs/llamampere-estudo.md`](docs/llamampere-estudo.md).
 
 ## O King Engine
 
@@ -165,7 +194,9 @@ $K --spec --prompt prompt.txt -n 400 --kv q4_0 --ctx 32768   # decodificacao esp
 | `KING_SPEC_SRC=both` / `lookup` / `dflash` | fontes de rascunho do `king --spec` e do king-server (padrao `both`; sem o DFlash2 carregado, `both` = lookup) |
 | `KING_SPEC_DMIN=6` | casamento minimo do lookup para ele ter preferencia sobre o DFlash2 |
 | `KING_SPEC_V="v1,v2,v3,v4,v6,v8"` | custo medido de uma verificacao de T = 1, 2, 3, 4, 6 e 8 colunas (ms), para a politica escolher k |
-| `KING_SPEC_DFORCE=1` | o DFlash2 em todo passo sem lookup longo, sem o teste de custo (medicao da aceitacao crua) |
+| `KING_SPEC_DFORCE=1` | o DFlash2 em todo passo sem lookup longo, sem o teste de custo da política (na sessão real do autor, 204 t/s contra ~180) |
+| `QR_VERIFY_EXACT=1` | força a verificação com as contas do passo T = 1 (flag 128); hoje o caminho padrão também sai bit a bit |
+| `QR_VEPS=0,05` | `king --vcheck`: diferença de logit abaixo da qual uma troca de argmax conta como quase-empate |
 
 Sem `KING_MODEL` (ou com o arquivo ausente) os testes que precisam do modelo imprimem `SKIP: ...` e passam; o mesmo
 vale para `KING_GOLDEN` nos que comparam com o llama.cpp. O `king` e o `king-server` exigem `--model` ou `KING_MODEL`.
@@ -224,13 +255,18 @@ prioridade: flag > variável de ambiente > arquivo.
 - Também aceitos, do formato do llama-server: `n_predict` (0 = só processa o prompt), `max_tokens: -1` (sem limite),
   `thinking_budget_tokens`, `return_progress` (`prompt_progress` a cada bloco do prefill, de 1024 tokens ou menos, ver [Contexto longo](#contexto-longo)) e
   `timings_per_token`; os samplers que o King não tem (`dry_*`, `xtc_*`, `typ_p`, `samplers`, ...) são ignorados.
-- Especulativo (`KING_SPEC=1`): o passo verifica [ultimo, d1 .. dk] numa chamada do King Engine e aceita o maior prefixo
-  igual ao que o T = 1 daria; greedy e sampling dao os mesmos tokens que sem ele (cada coluna sorteia com o uniforme que
-  o T = 1 usaria e a penalidade sobre o historico com os rascunhos). Parar no meio do bloco (stop, `stop`, `max_tokens`,
-  orcamento de raciocinio) fecha a verificacao no token da parada. Uma linha `especulativo:` por pedido no log com a
-  aceitacao por fonte. Com `KING_DFLASH2` o drafter carrega na subida (~770 MiB: pesos int8, anel do gancho e uma copia
-  da cabeca) e so fica se sobrar 1,5 GiB livre. Se o sorteio de uma coluna cair no host (candidatos demais), aquele
-  token sai do sorteio do host sobre a cabeca cheia: mesma lei, nao necessariamente o mesmo bit.
+- Especulativo (`KING_SPEC=1`): o passo verifica [último, d1 .. dk] numa chamada do King Engine e aceita o maior prefixo
+  igual ao que o T = 1 daria; greedy e sampling dão os mesmos tokens que sem ele (cada coluna sorteia com o uniforme que
+  o T = 1 usaria e a penalidade sobre o histórico com os rascunhos). Parar no meio do bloco (stop, `stop`, `max_tokens`,
+  orçamento de raciocínio) fecha a verificação no token da parada. Com KV q4_0 só vale acima da posição 2048.
+- A política escolhe, a cada passo, entre lookup, DFlash2 e T = 1 pelo custo medido online (V(1) e V(T)) e pela
+  aceitação de cada fonte; quando o DFlash2 não está sendo usado, ele rascunha sem verificar a cada 16 passos (~1 %)
+  para a estimativa não envelhecer. `KING_SPEC_DFORCE=1` usa o DFlash2 em todo passo. Uma linha `especulativo:` por
+  pedido no log traz a aceitação por fonte e o V(1)/V(4) estimados.
+- Com `KING_DFLASH2` o drafter carrega na subida (~375–770 MiB: pesos int8, anel do gancho e uma cópia da cabeça) e só
+  fica se sobrar 1,5 GiB livre, o que na 3090 com o desktop limita o `--ctx` a ~131072. Se o sorteio de uma coluna cair
+  no host (candidatos demais), aquele token sai do sorteio do host sobre a cabeça cheia: mesma lei, não necessariamente
+  o mesmo bit.
 - `"king_debug": true` devolve o prompt renderizado e os ids gerados. `python tools/server-check.py` confere tudo pela API.
 
 ### Contexto longo
@@ -332,9 +368,13 @@ t/s. Só os passos 1 e 2 dizem o número de verdade.
 - [x] Prefill em lote com MMQ e flash-attention em tensor core: empata com o llama.cpp em 4k e passa em 32k
 - [x] Servidor OpenAI/Anthropic com cache de prompt (`king-server`)
 - [x] King Engine como padrão (o CUDA graph fica como alternativa, `QR_MK=0`)
+- [x] Decodificação especulativa: verificação de até 8 colunas bit a bit numa chamada, rollback do GDN/KV/QSA, lookup
+  no contexto e drafter DFlash2 nativo, com política por passo (`KING_SPEC=1`)
+- [ ] Verificação mais barata: V(4) fundo em 12,51 ms; para código novo passar de ~250 t/s ela precisa chegar perto de
+  ~9–10 ms ([`docs/mtp-plan.md`](docs/mtp-plan.md), Fases 1–1f)
 
-MTP foi testado e descartado: no verify com T=2 cada token traz 8 experts distintos, o passo custa
-≥ 7,05 ms e o King Engine sozinho já é mais rápido. O código foi removido; as medidas estão no [`PLAN.md`](PLAN.md).
+A cabeça MTP do próprio modelo não é usada: nas fases 0 e 0b do plano a verificação ainda era cara demais para ela
+pagar. Os rascunhadores são o lookup e o DFlash2; as medidas estão em [`docs/mtp-plan.md`](docs/mtp-plan.md).
 
 ## Licença
 

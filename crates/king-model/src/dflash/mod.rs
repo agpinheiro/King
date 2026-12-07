@@ -48,7 +48,9 @@ const NSLOT: usize = 64;
 
 pub(crate) fn ck(e: king_cuda::Error) -> String { e.to_string() }
 
-/// (p1, margem) de um slot pelos 16 maiores logits crus em ordem decrescente: p1 = 1 / sum_i exp(u_i - u_0).
+/// (p1, margem) de um slot pelos 16 maiores logits crus em ordem decrescente (`Dflash::last_head`): p1 = 1 / sum_i
+/// exp(u_i - u_0), o softmax sobre os 16 (com a lista curta, os 16 maiores dela), e a margem u_0 - u_1. E o que a politica
+/// usa para escolher k por passo (`spec.rs`).
 pub fn conf_of(u: &[f32; TOPK]) -> (f32, f32) {
     let s: f32 = u.iter().map(|&x| (x - u[0]).exp()).sum();
     (1.0 / s, u[0] - u[1])
@@ -473,7 +475,7 @@ impl Dflash {
         };
         self.launch(s, self.f_sel, (k as u32, 1), 256, &mut [arg!(a)])?;
         s.record(&self.ev[4]).map_err(ck)?;
-        // tudo ate os logits crus U (1,6 KB): a confianca por slot (`last_conf`) sai deles
+        // tudo (1,6 KB): ids, candidatos, q e os logits crus da cabeca (`last_head`)
         let words = O_LEN;
         let rb = unsafe { std::slice::from_raw_parts_mut(self.rb.as_ptr() as *mut i32, words) };
         s.copy_dtoh_raw(rb, ob).map_err(ck)?;
@@ -523,17 +525,6 @@ impl Dflash {
         Ok(())
     }
 
-    /// Do ultimo `propose`, por slot: (p1, margem) do top-1 da cabeca, com p1 = softmax sobre os 16 maiores logits crus
-    /// (um limite superior da probabilidade cheia) e a margem = logit do 1o - do 2o. E o que a politica usa para escolher
-    /// k por passo (spec.rs, `Conf`).
-    pub fn last_conf(&self) -> Vec<(f32, f32)> {
-        let rb = unsafe { std::slice::from_raw_parts(self.rb.as_ptr() as *const u32, O_LEN) };
-        (0..self.last_k).map(|e| {
-            let u: [f32; TOPK] = std::array::from_fn(|i| f32::from_bits(rb[O_U + e * TOPK + i]));
-            conf_of(&u)
-        }).collect()
-    }
-
     /// Do ultimo `propose` com temp > 0: por slot, os 16 candidatos, a distribuicao q do caminho amostrado (na linha do
     /// predecessor escolhido) e o indice escolhido. Vazio se o ultimo foi greedy.
     pub fn last_dist(&self) -> Vec<([u32; TOPK], [f32; TOPK], usize)> {
@@ -547,6 +538,21 @@ impl Dflash {
                 q[i] = f32::from_bits(rb[O_Q + e * TOPK + i] as u32);
             }
             (c, q, rb[O_CIDX + e] as usize)
+        }).collect()
+    }
+
+    /// Do ultimo `propose`: por slot, os 16 candidatos da cabeca e os logits crus deles, em ordem decrescente (com a
+    /// cabeca da lista curta, os 16 maiores da lista). Para a confianca do rascunho: margem `l[0] - l[1]`, ou o softmax
+    /// sobre os 16. Com o seletor desligado e temp 0 o id proposto no slot e `ids[0]`.
+    pub fn last_head(&self) -> Vec<([u32; TOPK], [f32; TOPK])> {
+        let rb = unsafe { std::slice::from_raw_parts(self.rb.as_ptr() as *const i32, O_LEN) };
+        (0..self.last_k).map(|e| {
+            let (mut c, mut l) = ([0u32; TOPK], [0f32; TOPK]);
+            for i in 0..TOPK {
+                c[i] = rb[O_CAND + e * TOPK + i] as u32;
+                l[i] = f32::from_bits(rb[O_U + e * TOPK + i] as u32);
+            }
+            (c, l)
         }).collect()
     }
 

@@ -555,7 +555,7 @@ gerados) que o `logs/moe/ids-main.json` do main.
 | `crates/king-model/src/dflash/target.rs` | `TargetSide` (o que o drafter pede do alvo) e `LocalTarget`, a implementacao temporaria |
 | `crates/king-model/src/dflash/weights.rs` | leitor de safetensors, quantizacao int8 e re-arrumacao, re-arrumacao da cabeca Q6_K |
 | `crates/king-cuda/kernels/dflash.cu` | GEMV (int8/bf16, N <= 8 linhas, prologos RMS/convolucao/gancho, epilogos convolucao+residuo/SiLU), atencao, ingestao, seletor |
-| `crates/king-cuda/kernels/dflash_tmphead.cu` | cabeca temporaria: `output.weight` Q6_K inteiro + top-16 em duas passadas |
+| `crates/king-cuda/kernels/dflash_tmphead.cu` | cabeca propria do drafter: `output.weight` Q6_K (inteiro ou lista curta, secao 12) + top-16 em duas passadas |
 | `crates/king-model/tests/dflash.rs` + `tests/fixtures/dflash/` | teste de GPU contra a referencia (fixture de 532 KB, sem pesos) |
 | `crates/king-model/examples/dflash_run.rs` | teacher-forcing sobre os ganchos gravados, `--trace` e `--bench` |
 | `tools/dflash/hook.py`, `ref_run.py`, `compare.py`, `king_run.sh` | ganchos bf16 a partir dos dumps, referencia sobre eles, comparacao, rodada do King em todas as tarefas |
@@ -674,8 +674,8 @@ Com contexto raso (P = 361, 12 dos 64 splits da atencao com chaves) as camadas l
   - Banda: sao 50,8 MB de pesos int8 + escalas por camada, ~41 % dos 884 GB/s.
 - **`observe(4)`.** Os kernels levam 55 us: `fc` 37, K/V 13, `kv_store` 5. O resto sao 3 lancamentos e a copia de
   parametros, fora de grafo.
-- **Cabeca temporaria.** 689 us para os 404,7 MiB do Q6_K (61 % da banda), mais 44 us de top-16. No King de verdade
-  ela e a do alvo (11.7).
+- **Cabeca temporaria.** 689 us para os 404,7 MiB do Q6_K (61 % da banda), mais 44 us de top-16. A lista curta da
+  secao 12 leva a cabeca para 0,17 ms.
 - **O que levou de 2,8 ms (k = 7, primeira versao) ao numero acima:**
   - **Acumuladores na memoria local.** A reducao transposta com `lane & s ? acc[i] : acc[i + s]` virava indexacao
     dinamica e punha um frame de 128 B na pilha de toda GEMV. Trocada por 32 somas de warp.
@@ -703,8 +703,8 @@ Em MiB:
 | int8 sem seletor | 268,5 | 0 | 10,0 | 4,9 | **283,4** | 40,0 | 323,4 |
 | bf16 + seletor | 521,4 | 242,5 | 10,0 | 4,9 | **778,8** | 40,0 | 818,8 |
 
-A secao 8 nao contava o anel do gancho, que e do alvo. A cabeca temporaria (404,7 MiB + 7 MiB de logits) so existe no
-teste e no `dflash_run`.
+A secao 8 nao contava o anel do gancho, que e do alvo. A cabeca cheia (404,7 MiB + 7 MiB de logits) ficou so como
+`KING_DFLASH2_HEAD=full`; o padrao e a lista curta da secao 12 (~94 MiB).
 
 ### 11.7 O que a fase 1 (branch `ke-spec`) precisa entregar ao drafter
 
@@ -750,4 +750,158 @@ python tools/dflash/compare.py logs/dflash/hooks/<tarefa>/ logs/dflash/king/bf16
 # tempo por etapa
 KING_GPU_LOCK=E:/DEV/King/logs/gpu.lock sh tools/gpulock.sh target/release/examples/dflash_run \
   --hooks logs/dflash/hooks/c_novo-greedy_off --k 3 --w int8 --limit 200 --bench 500
+```
+
+## 12. Cabeca da lista curta
+
+Branch `ke-head`, 2026-12-07. A cabeca propria do drafter (norma final + `output.weight` Q6_K + top-16) custava
+0,75 ms por passo, quase tanto quanto as 5 camadas, e 417 MiB de VRAM. Agora ela le so as linhas de uma **lista curta**
+de tokens frequentes mais as dos tokens que ja apareceram no contexto. O drafter so rascunha tokens que estao na
+lista ou no contexto.
+
+### 12.1 Como funciona
+
+- **Lista estatica.** `crates/king-model/src/dflash/shortlist.bin` e um bitmap de 31 KB embutido no binario
+  (`include_bytes!`). Contem os 49.152 tokens mais frequentes e os 276 especiais (ids >= 248044), 49.422 linhas no total.
+  - A frequencia e a media de duas fontes, cada uma normalizada para soma 1:
+    - um corpus de 6,84 M tokens: 1.546 arquivos de docs e codigo do King, do turboquant, do llama.cpp e de outros
+      projetos locais, contados pelo `vocab_freq`;
+    - os fluxos gerados pelo alvo nas 8 tarefas (`logs/dflash/seqs`).
+- **Linhas quentes.** A cada `draft` o `spec_df` passa a `add_hot` os tokens novos do contexto (prompt e aceitos).
+  - Os que estao fora da lista sao re-arrumados no host (Q6_K, 1680 B por linha) e copiados para o fim da cabeca.
+  - Cabem 8.192 linhas quentes (`KING_DFLASH2_HOT`). Quando enchem, as quentes sao zeradas e entram so os tokens
+    mais recentes.
+  - Um `map` i32 por linha devolve o id real. O top-16 continua em ordem decrescente, com empate para o menor id.
+- **Kernels.** `tmp_head_n*` sao os mesmos, so que sobre `rows` linhas em vez de 248.320. Mudou so o
+  `tmp_topk_a`, que recebe o `map` (nulo na cabeca cheia), e o numero de grupos da segunda passada:
+  `ceil(rows / 1024)` entre 32 e 256.
+- **Variaveis de ambiente.**
+  - `KING_DFLASH2_HEAD=full` volta a cabeca cheia.
+  - `KING_DFLASH2_LIST=<bitmap>` troca a lista.
+  - `KING_DFLASH2_HOT=<n>` muda o numero de linhas quentes; 0 desliga.
+- **O alvo nao muda.** A cabeca e do drafter. O alvo, o S6 e a triagem nao foram tocados, e os ids greedy sairam
+  identicos ao T = 1 em todas as rodadas `--spec` abaixo.
+
+### 12.2 Tempo e VRAM
+
+Medido com `dflash_run --bench 500` na ultima ancora de c_novo, int8, k = 3, sem seletor (P = 2261). Tempos em ms. As
+5 camadas levam 0,70-0,73 ms em todas as linhas.
+
+| cabeca | norma + cabeca + top-16 | propose | propose + observe | VRAM da cabeca |
+|---|---|---|---|---|
+| cheia (248.320 linhas) | 0,754-0,760 | 1,539-1,552 | 1,657-1,666 | 404,7 MiB |
+| lista 32.768 | 0,128 | 0,874 | 0,989 | ~67 MiB |
+| **lista 49.152 (padrao)** | **0,172** | **0,936** | **1,046** | **~94 MiB** |
+| lista 65.536 | 0,226 | 0,990 | 1,111 | ~120 MiB |
+
+- A VRAM conta 8.192 linhas quentes, o `map` e os logits.
+- Na carga do `king --spec` o DFlash2 caiu de **772 para 460 MiB (-312 MiB)**.
+
+### 12.3 Aceitacao
+
+**Teacher-forcing.** `dflash_run` sobre os ganchos de `logs/dflash2/hooks`, int8 sem seletor, AL proc k3 / k7. Para nao
+medir a lista sobre o proprio conjunto de teste, a coluna "lista" usa uma lista feita **so do corpus**
+(`list-clean`, 49.428 ids). Nenhum fluxo de avaliacao entra nela; os tokens deles chegam pelas linhas quentes.
+
+| tarefa | cheia | lista |
+|---|---|---|
+| a_arquivo | 3,666 / 5,433 | 3,671 / 5,443 |
+| b_edit | 1,729 / 1,751 | 1,722 / 1,744 |
+| c_novo | 3,032 / 4,020 | 3,029 / 3,999 |
+| d_explica | 2,720 / 3,394 | 2,715 / 3,382 |
+| e_agente | 2,550 / 3,013 | 2,559 / 3,025 |
+| f_renomeia | 3,637 / 5,504 | 3,637 / 5,504 |
+| g_prosa | 1,683 / 1,717 | 1,664 / 1,696 |
+| h_chat | 1,958 / 2,119 | 1,940 / 2,102 |
+
+- **Codigo.** As tarefas de codigo ficam entre -0,4 % e +0,3 %.
+- **Prosa e chat.** Perdem ~1 %. O corpus quase nao tem portugues corrido, e no BPE do Qwen as palavras em
+  portugues ficam nos ids 150k-240k.
+- **Cabeca cheia.** Da o AL exato das rodadas int8-sel0 anteriores (11.4).
+
+**Online.** `king --spec` com `KING_SPEC_SRC=dflash KING_SPEC_DFORCE=1`, so o DFlash2, sem politica.
+- deep-*: KV q4_0, ctx 32768, prompt ~29k, -n 300.
+- new: ctx 4096, -n 400.
+- Duas rodadas intercaladas por cabeca, GPU limpa.
+
+| workload | cabeca | aceitos | tok/passo | t/s (x T = 1) | custo do rascunho |
+|---|---|---|---|---|---|
+| deep-new | cheia | 187/338 (55 %) | 2,65 | 180,8 / 181,1 (0,99x) | 1,59 / 1,58 ms |
+| deep-new | lista | 187/338 (55 %) | 2,65 | **189,0 / 187,9 (1,03x)** | **1,04 / 1,05 ms** |
+| deep-explain | cheia | 175/373 (47 %) | 2,40 | 162,8 / 162,6 (0,89x) | 1,60 / 1,58 ms |
+| deep-explain | lista | 175/373 (47 %) | 2,40 | **169,2 / 169,8 (0,92x)** | **1,03 / 1,04 ms** |
+| new | cheia | 257/426 (60 %) | 2,81 | 221,3 / 221,1 (1,07-1,10x) | 1,57 ms |
+| new | lista | 258/423 (61 %) | 2,83 | **234,6 / 234,9 (1,13x)** | **1,00-1,02 ms** |
+
+- **Aceitacao.** Identica nos dois deep, e uma a mais em new.
+- **Velocidade.** O rascunho fica 0,55 ms mais barato e a velocidade sobe 4-6 %.
+- **deep-explain.** Continua abaixo do T = 1 com o DFlash2 forcado, como antes. Isso fica a cargo da politica, nao
+  da cabeca.
+
+**Com a politica padrao.** `KING_SPEC_SRC=both`, sem `DFORCE`; uma rodada por cabeca.
+
+| workload | cabeca | passos dflash2 (aceitos/rascunhados) | t/s especulativo (x T = 1) | custo medio do rascunho |
+|---|---|---|---|---|
+| deep-new | cheia / lista | 2 (1/6) / 2 (1/6) | 186,2 (1,02x) / 188,0 (1,02x) | 1,42 / 1,32 ms |
+| deep-explain | cheia / lista | 2 (2/5) / 2 (2/5) | 172,4 (0,94x) / 173,7 (0,94x) | 1,43 / 1,33 ms |
+| deep-edit | cheia / lista | 2 (2/6) / 2 (2/6) | 341,6 (1,86x) / 343,0 (1,86x) | 1,43 / 1,34 ms |
+| new | cheia / lista | 69 (141/197) / 66 (143/197) | 218,5 (1,06x) / 217,5 (1,14x) | 1,57 / 1,20 ms |
+
+- **deep.** A politica quase nao usa o DFlash2 no contexto fundo (2 passos), entao a cabeca so muda o custo das
+  sombras.
+- **new.** A aceitacao fica igual (72-73 %). O T = 1 da rodada da lista saiu 7 % mais lento (190,7 contra 206,4
+  t/s), entao o 1,14x nao e comparavel com o 1,06x. O tempo especulativo absoluto e o mesmo (1,839 contra 1,831 s).
+  As rodadas DFORCE acima sao a medida limpa da cabeca.
+- **Custo medio.** E a media que o `spec` imprime, sobre rascunhos e sombras, com o k que a politica escolheu. Nao e
+  diretamente comparavel com a coluna das rodadas DFORCE, mas a reducao (0,10 ms no fundo, 0,37 ms em new) e da
+  cabeca.
+
+### 12.4 Descartado
+
+- **Triagem do alvo** (`forward/fast/s6/head.rs`). Os planos de 4 + 1 bits cobrem o vocabulario inteiro (337 MiB).
+  - So ler o plano de 4 bits (290 MB) ja custa ~0,35 ms, acima da meta de 0,2 ms.
+  - Ela e fundida no kernel cooperativo do S6, que nao tem entrada para um x de fora com n <= 7 linhas.
+  - Reusar exigiria mexer no caminho do alvo para ganhar menos que a lista.
+- **Lista pelos menores ids.** Usar os ids BPE < N como lista perde AL logo de saida: c_novo k3 cai de 3,032 para
+  2,929 com 32k. A ordem dos ids nao e a da frequencia.
+- **Lista so dos fluxos.** Feita deixando uma tarefa de fora, perde ~1 % ja em codigo com 65k. O corpus generaliza
+  melhor.
+- **32k e 65k.** Com 32k a cabeca leva 0,128 ms, mas perde um pouco mais em prosa. Com 65k leva 0,226 ms, acima da
+  meta. 49k fica no meio.
+
+### 12.5 Seletor e interface para a politica
+
+- **Seletor.** O top-16 agora e o top-16 *dentro da lista + contexto*.
+  - O seletor esta desligado no `spec_df`, entao isso so importa se ele voltar.
+  - Se voltar, os candidatos ficam restritos as mesmas linhas.
+  - O AL com o seletor (11.4) foi medido com a cabeca cheia: `KING_DFLASH2_HEAD=full` para comparar.
+- **`Dflash::last_head()`.** Devolve, para cada slot do ultimo `propose`, `([u32; 16], [f32; 16])`: os 16
+  candidatos da cabeca e seus logits crus, em ordem decrescente.
+  - O `propose` ja copia isso de volta (1,6 KB por passo, dentro da copia que ja existia), sem sincronizacao extra.
+  - Com o seletor desligado e temp 0, o id proposto e `ids[0]`.
+  - A margem `l[0] - l[1]`, ou o softmax sobre os 16, servem de confianca do drafter para escolher k. Os logits fora da
+    lista nao estao la: a margem e dentro da lista.
+
+### 12.6 Reproducao
+
+```sh
+export KING_MODEL=E:/models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf KING_DFLASH2=E:/models/Qwen4-35B-A3B-Dflash2
+L="KING_GPU_LOCK=E:/DEV/King/logs/gpu.lock sh tools/gpulock.sh"
+# lista: contagem do corpus (CPU; files.txt = um caminho por linha) e o bitmap
+target/release/examples/vocab_freq --out corpus.u64 files.txt
+python tools/dflash/shortlist.py build --n 49152 --corpus corpus.u64 --seqs logs/dflash/seqs \
+  --out crates/king-model/src/dflash/shortlist.bin
+python tools/dflash/shortlist.py eval --n 32768,49152,65536 --corpus corpus.u64 --seqs logs/dflash/seqs \
+  --king logs/dflash2/king/int8-sel0 --hooks logs/dflash2/hooks          # AL offline, uma tarefa de fora
+# teste de GPU (cabeca cheia x lista curta, ids e logits iguais bit a bit)
+env $L cargo test --release -p king-model --test dflash -- --nocapture --test-threads 1
+# tempo por etapa
+env $L target/release/examples/dflash_run --hooks logs/dflash2/hooks/c_novo-greedy_off --k 3 --w int8 --sel 0 \
+  --limit 2100 --bench 500 --head full|list
+# teacher-forcing (--out .bin para o compare.py / report.py); KING_DFLASH2_LIST=list-clean.bin para a lista sem fluxos
+env $L target/release/examples/dflash_run --hooks logs/dflash2/hooks/<tarefa> --k 7 --w int8 --sel 0 --head list \
+  --out <tarefa>.bin
+# online: so o DFlash2 (DFORCE=1) e com a politica (SRC=both)
+KING_SPEC_SRC=dflash KING_SPEC_DFORCE=1 KING_DFLASH2_HEAD=full|list env $L target/release/examples/king \
+  --kv q4_0 -n 300 --ctx 32768 --spec --prompt logs/vt2/prompts/deep-new.txt
 ```

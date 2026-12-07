@@ -159,7 +159,7 @@ pub fn bf2f(u: u16) -> f32 { f32::from_bits((u as u32) << 16) }
 // Quantizacao e re-arrumacao
 
 /// Aplica `f(linha, saida)` a cada linha em paralelo (saida de `ow` elementos por linha).
-fn par_rows<T: Copy + Default + Send>(rows: usize, ow: usize, f: impl Fn(usize, &mut [T]) + Sync) -> Vec<T> {
+pub(crate) fn par_rows<T: Copy + Default + Send>(rows: usize, ow: usize, f: impl Fn(usize, &mut [T]) + Sync) -> Vec<T> {
     let mut out = vec![T::default(); rows * ow];
     let nt = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(16);
     let per = rows.div_ceil(nt).max(1);

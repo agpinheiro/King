@@ -1,13 +1,14 @@
 //! Protocolos: pedido OpenAI (`/v1/chat/completions`) e Anthropic (`/v1/messages`) -> `Req` (prompt ja renderizado pelo
 //! template do GGUF) e os eventos do motor (`Ev`) -> respostas JSON / SSE de cada um.
 use crate::sample::Params;
-use king_tok::{Effort, Message, Role, ToolCall};
+use king_tok::{Effort, Message, Prompt, Role, ToolCall};
 use serde_json::{json, Map, Value};
 
 /// O que o motor precisa para gerar.
 #[derive(Debug, Default)]
 pub struct Req {
-    pub prompt: String,
+    /// O texto e o que nele veio das mensagens (tokenizado sem tokens especiais).
+    pub prompt: Prompt,
     pub params: Params,
     /// None = ate encher o contexto.
     pub max_tokens: Option<usize>,
@@ -584,11 +585,11 @@ mod tests {
         let p = parse_openai(r#"{"messages": [{"role": "system", "content": "S"}, {"role": "user", "content": [{"type": "text", "text": "oi"}]},
             {"role": "assistant", "content": "ola", "reasoning_content": "r"}, {"role": "user", "content": "e?"}],
             "temperature": 0, "max_tokens": 5, "stop": "X", "stream": true, "reasoning_effort": "low"}"#).unwrap();
-        assert_eq!(p.req.prompt, "<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n<|im_start|>system\nS<|im_end|>\n<|im_start|>user\noi<|im_end|>\n\
+        assert_eq!(p.req.prompt.text, "<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n<|im_start|>system\nS<|im_end|>\n<|im_start|>user\noi<|im_end|>\n\
 <|im_start|>assistant\n<think>r</think>ola<|im_end|>\n<|im_start|>user\ne?<|im_end|>\n<|im_start|>assistant\n<think>");
         assert_eq!((p.req.params.temperature, p.req.max_tokens, p.req.stop.clone(), p.stream), (0.0, Some(5), vec!["X".to_string()], true));
         let p = parse_openai(r#"{"messages": [{"role": "user", "content": "oi"}], "chat_template_kwargs": {"enable_thinking": false}}"#).unwrap();
-        assert!(p.req.prompt.ends_with("<think></think>") && p.req.prompt.contains("effort is set to off"));
+        assert!(p.req.prompt.text.ends_with("<think></think>") && p.req.prompt.text.contains("effort is set to off"));
         assert!(parse_openai(r#"{"messages": [{"role": "user", "content": [{"type": "image_url"}]}]}"#).is_err());
     }
 
@@ -599,7 +600,7 @@ mod tests {
             "messages": [{"role": "user", "content": "u"}, {"role": "system", "content": "S2"},
               {"role": "assistant", "content": [{"type": "thinking", "thinking": "t"}, {"type": "tool_use", "id": "a", "name": "get", "input": {"city": "Rio", "n": 2}}]},
               {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "a", "content": [{"type": "text", "text": "30"}]}]}]}"#).unwrap();
-        assert_eq!(p.req.prompt, "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n\
+        assert_eq!(p.req.prompt.text, "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n\
 You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n\
 {\"type\": \"function\", \"function\": {\"name\": \"get\", \"description\": \"d\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}}}}\n</tools>\n\n\
 If you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n\
@@ -608,7 +609,7 @@ If you choose to call a function, use exactly this format:\n<tool_call>\n<functi
 <|im_start|>tool\n30\n<|im_end|>\n<|im_start|>assistant\n<think>");
         assert_eq!(p.req.max_tokens, Some(9));
         let p = parse_anthropic(r#"{"max_tokens": 9, "messages": [{"role": "user", "content": "u"}]}"#).unwrap();
-        assert!(p.req.prompt.ends_with("<think></think>"));
+        assert!(p.req.prompt.text.ends_with("<think></think>"));
     }
 
     #[test]
@@ -670,8 +671,8 @@ If you choose to call a function, use exactly this format:\n<tool_call>\n<functi
             let p = parse_openai(&format!(r#"{{"messages":[{{"content":"oi","role":"user"}}],"return_progress":true,"sse_ping_interval":1,
                 "stream":true,"reasoning_format":"auto","chat_template_kwargs":{{"enable_thinking":true}},"reasoning_effort":"{e}",
                 "reasoning_control":true,"backend_sampling":false,"timings_per_token":true}}"#)).unwrap();
-            assert!(p.req.prompt.starts_with(&format!("<|im_start|>system
-Reasoning effort is set to {e}.<|im_end|>")), "{}", p.req.prompt);
+            assert!(p.req.prompt.text.starts_with(&format!("<|im_start|>system
+Reasoning effort is set to {e}.<|im_end|>")), "{}", p.req.prompt.text);
             assert_eq!((p.req.max_tokens, p.req.think_budget), (None, None));
         }
         // pre-encode: so o prompt; sem stream nao ha progresso

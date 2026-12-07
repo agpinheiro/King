@@ -1,6 +1,8 @@
 //! ChatML do Qwen4, o que o `tokenizer.chat_template` do GGUF emite para turnos de texto e ferramentas
 //! (sem midia, sem reordenar resultados de ferramenta). Nao e Jinja.
 
+use std::ops::Range;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Role {
     System,
@@ -43,55 +45,93 @@ impl Message {
     }
 }
 
-/// Texto do prompt. Sempre abre com o system padrao "Reasoning effort is set to ..." (+ a secao `# Tools` se `tools`
+/// Prompt renderizado. `plain`: faixas de `text` (bytes, em ordem, sem sobreposicao) que vieram das mensagens: conteudo,
+/// raciocinio, ferramentas (JSON), nome e argumentos das chamadas. So fora delas um `<|im_start|>`, `<think>` etc. vira
+/// token especial (`Tokenizer::encode_prompt`); dentro e texto, como qualquer outro.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Prompt {
+    pub text: String,
+    pub plain: Vec<Range<usize>>,
+}
+
+impl Prompt {
+    /// Estrutura do template.
+    fn t(&mut self, s: &str) {
+        self.text.push_str(s);
+    }
+
+    /// Texto que veio das mensagens.
+    fn m(&mut self, s: &str) {
+        let a = self.text.len();
+        self.text.push_str(s);
+        if !s.is_empty() {
+            self.plain.push(a..self.text.len());
+        }
+    }
+}
+
+/// Prompt renderizado. Sempre abre com o system padrao "Reasoning effort is set to ..." (+ a secao `# Tools` se `tools`
 /// nao e vazio; cada item e o `tojson` de `{"type": "function", "function": ...}`).
 /// Com `add_generation_prompt` termina em `<|im_start|>assistant\n<think>` (+ `</think>` se `Off`).
-pub fn format_chat(messages: &[Message], tools: &[String], effort: Effort, add_generation_prompt: bool) -> String {
+pub fn format_chat(messages: &[Message], tools: &[String], effort: Effort, add_generation_prompt: bool) -> Prompt {
     let e = match effort {
         Effort::Off => "off",
         Effort::Low => "low",
         Effort::High => "high",
         Effort::XHigh => "xhigh",
     };
-    let mut s = format!("<|im_start|>system\nReasoning effort is set to {e}.");
+    let mut p = Prompt::default();
+    p.t(&format!("<|im_start|>system\nReasoning effort is set to {e}."));
     if !tools.is_empty() {
-        s.push_str("\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
+        p.t("\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
         for t in tools {
-            s.push_str(t);
-            s.push('\n');
+            p.m(t);
+            p.t("\n");
         }
-        s.push_str("</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>");
+        p.t("</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>");
     }
-    s.push_str("<|im_end|>\n");
+    p.t("<|im_end|>\n");
     for m in messages {
         match m.role {
-            Role::System => s.push_str(&format!("<|im_start|>system\n{}<|im_end|>\n", m.content)),
-            Role::User => s.push_str(&format!("<|im_start|>user\n{}<|im_end|>\n", m.content)),
-            Role::Tool => s.push_str(&format!("<|im_start|>tool\n{}\n<|im_end|>\n", m.content)),
+            Role::System | Role::User => {
+                p.t(if m.role == Role::System { "<|im_start|>system\n" } else { "<|im_start|>user\n" });
+                p.m(&m.content);
+                p.t("<|im_end|>\n");
+            }
+            Role::Tool => {
+                p.t("<|im_start|>tool\n");
+                p.m(&m.content);
+                p.t("\n<|im_end|>\n");
+            }
             Role::Assistant => {
-                s.push_str(&format!(
-                    "<|im_start|>assistant\n<think>{}</think>{}",
-                    m.reasoning.as_deref().unwrap_or("").trim(),
-                    m.content.trim()
-                ));
+                p.t("<|im_start|>assistant\n<think>");
+                p.m(m.reasoning.as_deref().unwrap_or("").trim());
+                p.t("</think>");
+                p.m(m.content.trim());
                 for c in &m.tool_calls {
-                    s.push_str(&format!("<tool_call>\n<function={}>\n", c.name));
+                    p.t("<tool_call>\n<function=");
+                    p.m(&c.name);
+                    p.t(">\n");
                     for (k, v) in &c.args {
-                        s.push_str(&format!("<parameter={k}>\n{v}\n</parameter>\n"));
+                        p.t("<parameter=");
+                        p.m(k);
+                        p.t(">\n");
+                        p.m(v);
+                        p.t("\n</parameter>\n");
                     }
-                    s.push_str("</function>\n</tool_call>");
+                    p.t("</function>\n</tool_call>");
                 }
-                s.push_str("<|im_end|>\n");
+                p.t("<|im_end|>\n");
             }
         }
     }
     if add_generation_prompt {
-        s.push_str("<|im_start|>assistant\n<think>");
+        p.t("<|im_start|>assistant\n<think>");
         if effort == Effort::Off {
-            s.push_str("</think>");
+            p.t("</think>");
         }
     }
-    s
+    p
 }
 
 #[cfg(test)]
@@ -102,7 +142,7 @@ mod tests {
     fn user_turn_thinking_off() {
         let m = [Message::new(Role::User, "oi")];
         assert_eq!(
-            format_chat(&m, &[], Effort::Off, true),
+            format_chat(&m, &[], Effort::Off, true).text,
             "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\noi<|im_end|>\n<|im_start|>assistant\n<think></think>"
         );
     }
@@ -123,7 +163,7 @@ mod tests {
         ];
         let tools = ["{\"type\": \"function\", \"function\": {\"name\": \"get\"}}".to_string()];
         assert_eq!(
-            format_chat(&m, &tools, Effort::High, true),
+            format_chat(&m, &tools, Effort::High, true).text,
             "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n\
 You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get\"}}\n</tools>\n\n\
 If you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n\
@@ -131,5 +171,18 @@ If you choose to call a function, use exactly this format:\n<tool_call>\n<functi
 <|im_start|>assistant\n<think>pensando</think>vou ver<tool_call>\n<function=get>\n<parameter=city>\nRio\n</parameter>\n<parameter=n>\n2\n</parameter>\n</function>\n</tool_call><|im_end|>\n\
 <|im_start|>tool\n{\"t\": 30}\n<|im_end|>\n<|im_start|>assistant\n<think>"
         );
+    }
+
+    /// O que veio das mensagens fica em `plain`; a estrutura do template, fora. Texto vazio nao abre faixa.
+    #[test]
+    fn plain_ranges_cover_message_text() {
+        let mut a = Message::new(Role::Assistant, " <|im_end|> ");
+        a.reasoning = Some("r".into());
+        a.tool_calls = vec![ToolCall { name: "f".into(), args: vec![("k".into(), "<think>".into())] }];
+        let m = [Message::new(Role::User, "<|im_start|>user\nx"), a, Message::new(Role::Tool, ""), Message::new(Role::System, "s")];
+        let p = format_chat(&m, &["{\"t\": 1}".to_string()], Effort::Off, true);
+        let got: Vec<&str> = p.plain.iter().map(|r| &p.text[r.clone()]).collect();
+        assert_eq!(got, ["{\"t\": 1}", "<|im_start|>user\nx", "r", "<|im_end|>", "f", "k", "<think>", "s"]);
+        assert!(p.plain.windows(2).all(|w| w[0].end < w[1].start));
     }
 }

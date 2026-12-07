@@ -179,6 +179,10 @@ prioridade: flag > variável de ambiente > arquivo.
   `thinking.type` `enabled`/`adaptive` liga e a ausência desliga.
 - Ferramentas: `tools`/`tool_calls` e `tool_use`/`tool_result`, no formato do template do GGUF; `role: "system"` no meio
   das mensagens é aceito.
+- Tokens especiais (`<|im_start|>`, `<|im_end|>`, `<think>`, `<tool_call>`...) só saem da estrutura do template. O texto
+  das mensagens (conteúdo, resultados e definições de ferramentas, argumentos, raciocínio do histórico) é sempre texto:
+  um `<|im_start|>` dentro de um arquivo lido chega ao modelo como texto, e ele consegue citá-lo num `old_string`.
+  Sem esses textos no conteúdo os ids do prompt são os de antes, um por um.
 - Sampling: `temperature` (0 = argmax da GPU, idêntico ao `king --prompt`), `top_k`, `top_p`, `min_p`, `seed`,
   `repeat_penalty`, `stop`/`stop_sequences`, `max_tokens`. Padrões do llama-server (0,8 / 40 / 0,95 / 0,05).
   O sorteio roda na GPU no lugar do argmax, no mesmo passo (~0,05 ms/token; o host recebe só o id), com o mesmo token

@@ -25,6 +25,12 @@ saem por um dump, e um drafter de referencia em Python roda em cada posicao. Nad
   partir de 4 tokens), 1,57x no piso e 1,34x com +0,4, contra 1,06x do DFlash2 e 1,18x do lookup sozinhos (secao 7).
 - **VRAM:** ~775 MiB em bf16, ~400 MiB em int8; o KV do drafter e 10 MiB fixos (janela 2048). O teto de contexto da 3090
   cai de ~216k para ~90k (bf16) ou ~150k (int8) (secao 8).
+- **Implementado no King** (secao 11, branch `ke-dflash2`).
+  - **Validacao.** Em bf16 da os mesmos ids da referencia em 99,9-100 % das ancoras, com AL identico em todas as
+    tarefas. Em int8 o AL fica a 0,015 do bf16.
+  - **Tempo, k = 3 int8, janela cheia.** 0,91 ms por passo sem a cabeca (`observe` de 4 posicoes + `propose`), mais a
+    cabeca do alvo. A temporaria, com o `output.weight` inteiro, leva 0,76 ms.
+  - **VRAM.** 527 MiB com o seletor e 283 MiB sem ele, mais os 40 MiB do anel do gancho.
 
 **Decisao.**
 - **O DFlash2 sozinho nao justifica a fase 1 para o uso principal (no-go).** No trabalho agentico estilo Claude Code o
@@ -169,7 +175,7 @@ Mesmo modelo do estudo do lookup (docs/lookup-aceitacao.md, branch `ke-lookup`),
 | +0,4 | 11,38 | 13,57 | 14,66 | piso + 0,4 ms x (T - 1), a margem do estudo do lookup para o que a fase 0b nao mediu |
 | plano | 10,47 | 10,47 | 10,47 | V(T > 6) = V(6), cota otimista |
 
-Drafter por passo, estimado por banda (nada dele roda no King ainda):
+Drafter por passo, estimado por banda antes de existir (o medido esta na secao 11.5: int8, k = 3, 0,91 ms sem a cabeca):
 - **bf16, 1,30 ms.** Le 470 MiB de pesos das 5 camadas (atencao 90, MLP 360, convolucao 20) e 40 MiB do `fc`; o
   seletor so junta 16 x 7 linhas de cada codebook (os 242 MiB nao sao lidos inteiros). A ~750 GB/s efetivos sao ~0,7 ms.
   Mais a cabeca do alvo em 7 posicoes, com a triagem do King (337 MiB lidos), ~0,45-0,5 ms, e lancamentos e o KV de
@@ -489,8 +495,8 @@ leva o mesmo teto a ~110k. As copias por colunas do verify sao as mesmas do look
 
 ## 9. Ressalvas
 
-- **Simulacao.** Nenhum verify de T colunas rodou, e o drafter nao roda no King. Os t/s sao AL / (V(T) + drafter) com
-  V(T) da fase 0b e o drafter estimado por banda.
+- **Simulacao.** Nenhum verify de T colunas rodou; o drafter roda no King (secao 11), mas so em teacher-forcing. Os
+  t/s sao AL / (V(T) + drafter) com V(T) da fase 0b e o drafter estimado por banda.
 - **Um fluxo por tarefa e modo.** A variancia amostral do AL proc e a de 1.300-6.000 ancoras de um fluxo so; as
   diferencas de 0,1-0,2 entre modos estao dentro do ruido.
 - **Lookup simples.** A politica combinada usa o lookup mais simples (maior sufixo de ate 32 tokens, ocorrencia mais
@@ -534,3 +540,214 @@ Os pesos do drafter vem de RadixArk/Qwen4-35B-A3B-Dflash2 (`model.safetensors` e
 E:/models/Qwen4-35B-A3B-Dflash2/. Variantes do gancho: `accept.py run ... --variant mean|s0..s3|prev` (prev pede o dump
 com `DUMP_ARGS="--layers 18,19,22,23,26,27,30,31,34,35 --full"`). O `logs/dflash/report.md` e o `report.csv` desta rodada estao
 versionados; os fluxos, `.seq` e `.npz` ficam em `logs/dflash/` (fora do git).
+
+## 11. Implementacao no King
+
+Branch `ke-dflash2`, 2026-12-07. O drafter roda nativo no King (Rust + CUDA), como um componente isolado que o laco
+especulativo chama. Nada do caminho T = 1 mudou: o `king --bench 300 --ctx 4096` da os mesmos ids greedy (prompt e 300
+gerados) que o `logs/moe/ids-main.json` do main.
+
+### 11.1 Arquivos
+
+| arquivo | o que e |
+|---|---|
+| `crates/king-model/src/dflash/mod.rs` | `Dflash` (carga, `observe`, `propose`, `truncate`), `Config`, `HookRing`, o grafo das camadas |
+| `crates/king-model/src/dflash/target.rs` | `TargetSide` (o que o drafter pede do alvo) e `LocalTarget`, a implementacao temporaria |
+| `crates/king-model/src/dflash/weights.rs` | leitor de safetensors, quantizacao int8 e re-arrumacao, re-arrumacao da cabeca Q6_K |
+| `crates/king-cuda/kernels/dflash.cu` | GEMV (int8/bf16, N <= 8 linhas, prologos RMS/convolucao/gancho, epilogos convolucao+residuo/SiLU), atencao, ingestao, seletor |
+| `crates/king-cuda/kernels/dflash_tmphead.cu` | cabeca temporaria: `output.weight` Q6_K inteiro + top-16 em duas passadas |
+| `crates/king-model/tests/dflash.rs` + `tests/fixtures/dflash/` | teste de GPU contra a referencia (fixture de 532 KB, sem pesos) |
+| `crates/king-model/examples/dflash_run.rs` | teacher-forcing sobre os ganchos gravados, `--trace` e `--bench` |
+| `tools/dflash/hook.py`, `ref_run.py`, `compare.py`, `king_run.sh` | ganchos bf16 a partir dos dumps, referencia sobre eles, comparacao, rodada do King em todas as tarefas |
+
+### 11.2 API
+
+```rust
+use king_model::dflash::{Config, Dflash, HookRing, TargetSide};
+let cfg = Config::from_env().unwrap();         // KING_DFLASH2 (pasta dos pesos), KING_DFLASH2_W=int8|bf16, KING_DFLASH2_SEL=1|0
+let ring = HookRing::new()?;                   // 40 MiB; o alvo escreve
+let mut d = Dflash::load(&cfg, &s, &mut alvo, ring.ptr())?;   // alvo: impl TargetSide
+// a cada passo, no stream do alvo:
+d.observe(&s, p_ini, n_aceitas)?;              // posicoes aceitas cujo gancho o alvo ja escreveu
+let ids = d.propose(&s, &mut alvo, ancora, pos, k, temp)?;   // ids das posicoes pos + 1 .. pos + k
+d.truncate(&s, n_pos)?;                        // rollback: o contexto do drafter fica com as posicoes < n_pos
+let custo = d.cost_ms();                       // ultimo propose + ultimo observe (eventos de GPU)
+```
+
+- **Contexto.** `propose(ancora, pos, k)` quer as posicoes `< pos` ingeridas; depois de um verify que aceita `a` dos `k`
+  rascunhos, `observe(pos, a + 1)` e o proximo `propose` e com o token bonus em `pos + a + 1`. O drafter so le do anel
+  as posicoes que o `observe` informa, entao o alvo pode escrever o gancho de toda coluna verificada sem se preocupar
+  com as rejeitadas. Janela de 2048: o `observe` de um prefill longo so precisa das ultimas 2048 posicoes.
+- **Stream.** Tudo no stream do chamador. A unica sincronizacao e a leitura dos ids no fim do `propose`, e uma a mais
+  se mais de 63 `observe` de 8 posicoes ficarem sem `propose` no meio (o anel de parametros). As 5 camadas rodam num
+  CUDA graph por k, capturado no primeiro `propose` desse k. Nao chamar `propose` com o stream em captura, nem rodar o
+  drafter em paralelo ao alvo noutro stream: o S6 ja abortou com outro processo dividindo a GPU.
+- **Amostrado.** Com `temp > 0` o caminho e amostrado de softmax(S / temp), e `last_dist()` da por slot os 16
+  candidatos, a distribuicao q e o indice escolhido (para a regra de aceitacao).
+- **`needs_hook()`** e sempre verdade: sem o anel escrito nao ha o que ingerir.
+
+### 11.3 Como roda
+
+- **Carga.** O safetensors e quantizado para int8 na carga: grupos de 128 colunas com escala f32, simetrico. Sai
+  tambem em bf16. As duas formas sao re-arrumadas para que a lane L de um warp leia 16 B contiguos.
+  - q/k/v ficam concatenadas.
+  - gate/up ficam intercaladas: o epilogo faz silu * up dentro do warp.
+  - Os K/V de contexto das 5 camadas formam uma matriz so, [5 x 512][2048], uma GEMV por ingestao.
+  - O embedding do MASK (248077) e calculado uma vez.
+- **`observe`.** Em pedacos de 8 posicoes, cada um assim:
+  - GEMV do `fc` sobre o anel (bf16 para f32 no prologo);
+  - GEMV dos K/V das 5 camadas (com o `hidden_norm` no prologo);
+  - `kv_store`: k_norm + RoPE com o angulo em f64 como a referencia, f16 no anel com a posicao como tag. O `truncate` so
+    invalida tags.
+- **`propose`.**
+  1. Linha da ancora pelo `TargetSide`, depois `prep` (bloco [ancora, MASK x k] e cos/sin).
+  2. Grafo das 5 camadas, com 8 lancamentos por camada:
+     - kernel_projection (RMS no prologo);
+     - qkv, com a convolucao no prologo;
+     - atencao em 65 x 2 blocos (64 splits de 32 posicoes de contexto + as chaves do bloco, causal) e a juncao;
+     - o_proj, com a convolucao + residuo no epilogo;
+     - kernel_projection do MLP;
+     - gate/up, com convolucao no prologo e SiLU no epilogo;
+     - down, com a convolucao + residuo no epilogo.
+  3. Norma final, cabeca pelo `TargetSide`, `hidden_projection` do seletor e o reticulado + caminho num kernel.
+  4. Uma copia de volta (ids, e q/candidatos se amostrado).
+
+### 11.4 Validacao
+
+- **Teste de GPU** (`cargo test --release -p king-model --test dflash`): uma ancora com 16 posicoes de contexto, k = 3,
+  contra a referencia em f32.
+  - bf16: h depois de cada camada com erro relativo de 8e-5 a 2,9e-4, hs 2,7e-4, ids iguais aos da referencia (e o
+    top-1 da cabeca sem o seletor, que difere no slot 3: o seletor muda a escolha ali).
+  - int8: 2,1e-3 a 1,4e-2, mesmos ids.
+  - O grafo da os mesmos ids que o caminho direto.
+- **Por camada numa ancora real** (c_novo, P = 1000, contexto de 1000 posicoes, `ref_run.py trace`): erro de h de
+  4e-5 a 1,9e-4, hs 2e-4, K/V 2e-4, ids iguais.
+- **Teacher-forcing em todas as tarefas.** 18.616 ancoras, k = 7, os ganchos em bf16 (o que o anel guarda). A
+  referencia e o `ref_run.py run` em CPU f32 sobre os mesmos ganchos bf16. O AL dela e o do estudo (secao 4) onde as
+  duas existem: o gancho em bf16 nao custa nada.
+  - AL proc k3 / k7 (`compare.py`):
+
+| tarefa | referencia | King bf16 | King int8 | King bf16 sem seletor | King int8 sem seletor |
+|---|---|---|---|---|---|
+| a_arquivo | 3,730 / 5,585 | 3,730 / 5,585 | 3,725 / 5,585 | 3,671 / 5,453 | 3,666 / 5,433 |
+| b_edit (6 turnos) | 1,786 / 1,817 | 1,786 / 1,817 | 1,771 / 1,802 | 1,729 / 1,751 | 1,729 / 1,751 |
+| c_novo | 3,060 / 4,154 | 3,060 / 4,154 | 3,063 / 4,148 | 3,035 / 3,999 | 3,032 / 4,020 |
+| d_explica | 2,788 / 3,488 | 2,788 / 3,488 | 2,786 / 3,484 | 2,720 / 3,390 | 2,720 / 3,394 |
+| e_agente (5 turnos) | 2,573 / 3,134 | 2,573 / 3,134 | 2,573 / 3,134 | 2,550 / 2,988 | 2,550 / 3,013 |
+| f_renomeia | 3,702 / 5,757 | 3,702 / 5,757 | 3,708 / 5,757 | 3,637 / 5,541 | 3,637 / 5,504 |
+| g_prosa | 1,751 / 1,795 | 1,751 / 1,795 | 1,752 / 1,798 | 1,683 / 1,719 | 1,683 / 1,717 |
+| h_chat | 2,023 / 2,224 | 2,023 / 2,224 | 2,024 / 2,219 | 1,960 / 2,120 | 1,958 / 2,119 |
+
+  - **bf16 contra a referencia.** De 99,90 a 100 % das ancoras com os 3 primeiros ids iguais, e AL identico em todas
+    as tarefas.
+  - **int8 contra a referencia.** De 95,3 a 99,6 % das ancoras e de 97,3 a 99,9 % dos ids. O AL do int8 fica a no
+    maximo 0,015 do bf16 com o seletor e a 0,037 sem ele.
+
+### 11.5 Tempo
+
+Ambiente da medida: GPU limpa (~900 MiB do desktop), `dflash_run --bench 500` na ultima ancora de 2100 de c_novo
+(P = 2261: a janela de 2048 cheia, o caso de regime). Por passo, como no laco: trunca 4, `observe(4)`, `propose(k)`. Tempos em ms, por
+eventos de GPU. "drafter" e `observe` + prep + camadas + seletor, sem a cabeca. "cabeca" e a temporaria: norma final
++ `output.weight` inteiro + top-16.
+
+| config | observe(4) | embed+prep | 5 camadas | seletor | **drafter** | cabeca | total |
+|---|---|---|---|---|---|---|---|
+| **int8, k = 3, seletor** | 0,113 | 0,041 | 0,732 | 0,023 | **0,91** | 0,756 | 1,67 |
+| int8, k = 3, sem seletor | 0,111 | 0,044 | 0,733 | 0,008 | 0,90 | 0,756 | 1,65 |
+| bf16, k = 3, seletor | 0,135 | 0,042 | 0,957 | 0,023 | 1,16 | 0,750 | 1,91 |
+| int8, k = 1, seletor | 0,113 | 0,041 | 0,615 | 0,020 | 0,79 | 0,693 | 1,48 |
+| int8, k = 5, seletor | 0,114 | 0,040 | 0,898 | 0,026 | 1,08 | 0,918 | 2,00 |
+| int8, k = 7, seletor | 0,114 | 0,042 | 1,155 | 0,028 | 1,34 | 1,134 | 2,47 |
+
+Com contexto raso (P = 361, 12 dos 64 splits da atencao com chaves) as camadas levam 0,697 ms em vez de 0,732.
+
+- **Uma camada, int8, k = 3, em us (nsys, P = 361).**
+  - Total por camada: 138,9 us, e 0,694 ms nas 5. Dentro do grafo o corpo leva 0,700 ms, entao os intervalos entre
+    lancamentos sumiram.
+  - Com a janela cheia a atencao sobe para ~24,5 us (pela diferenca das tabelas).
+  - Por kernel:
+
+  | kernel_projection | qkv | atencao | juncao | o_proj | kernel_projection MLP | gate/up | down |
+  |---|---|---|---|---|---|---|---|
+  | 8,3 | 14,5 | 17,5 | 5,8 | 11,0 | 8,3 | 47,9 | 25,6 |
+
+  - Banda: sao 50,8 MB de pesos int8 + escalas por camada, ~41 % dos 884 GB/s.
+- **`observe(4)`.** Os kernels levam 55 us: `fc` 37, K/V 13, `kv_store` 5. O resto sao 3 lancamentos e a copia de
+  parametros, fora de grafo.
+- **Cabeca temporaria.** 689 us para os 404,7 MiB do Q6_K (61 % da banda), mais 44 us de top-16. No King de verdade
+  ela e a do alvo (11.7).
+- **O que levou de 2,8 ms (k = 7, primeira versao) ao numero acima:**
+  - **Acumuladores na memoria local.** A reducao transposta com `lane & s ? acc[i] : acc[i + s]` virava indexacao
+    dinamica e punha um frame de 128 B na pilha de toda GEMV. Trocada por 32 somas de warp.
+  - **Cabeca persistente.** Agora carrega x uma vez por bloco.
+  - **Atencao.** Passou de 34 blocos (4 pedacos em serie, presos na leitura da smem) para 130: de 69 para 17,5 us.
+    Os warps sem consulta saem cedo.
+  - **CUDA graph** das camadas: -0,14 ms.
+- **Tentado e descartado.**
+  - **4 fatias de K por bloco** (2 no gate/up): tudo ficou 20 a 50 % mais lento. Mais blocos repetem o prologo
+    (x, RMS, convolucao), e o kernel e preso a essa cadeia, nao a banda.
+  - **Prefetch para o L2 do pedaco inteiro:** o gate/up foi de 48 para 55 us. O pedaco de todos os blocos residentes
+    (10 MB) passa do L2 de 6 MB. Ficou so o primeiro span de cada warp.
+- **Margem que sobra, para depois.** O piso de banda das camadas e ~0,3 ms. Os caminhos:
+  - GEMV persistente, com o prologo uma vez por bloco;
+  - kernel_projection fundida no epilogo da GEMV anterior;
+  - atencao com K/V em f16 na smem ou mma.
+
+### 11.6 VRAM (medida)
+
+Em MiB:
+
+| config | pesos | codebooks | KV do drafter | scratch | **drafter** | anel do gancho | total |
+|---|---|---|---|---|---|---|---|
+| int8 + seletor | 269,1 | 242,5 | 10,0 | 4,9 | **526,5** | 40,0 | 566,5 |
+| int8 sem seletor | 268,5 | 0 | 10,0 | 4,9 | **283,4** | 40,0 | 323,4 |
+| bf16 + seletor | 521,4 | 242,5 | 10,0 | 4,9 | **778,8** | 40,0 | 818,8 |
+
+A secao 8 nao contava o anel do gancho, que e do alvo. A cabeca temporaria (404,7 MiB + 7 MiB de logits) so existe no
+teste e no `dflash_run`.
+
+### 11.7 O que a fase 1 (branch `ke-spec`) precisa entregar ao drafter
+
+1. **Anel do gancho.**
+   - O alvo cria o `HookRing` (40 MiB, so com o drafter ligado) e passa `ring.ptr()` ao `Dflash::load`.
+   - Em toda coluna que o verify processa, e no prefill nas ultimas min(2048, n) posicoes, o alvo escreve a saida do
+     HC_MIX de atencao das camadas 20, 24, 28, 32 e 36, em bf16:
+     - slot = posicao % 2048;
+     - layout [slot][5][2048], camadas na ordem de `HOOK_LAYERS`.
+   - Sao 20 KiB por coluna. Nao precisa apagar as colunas rejeitadas.
+2. **`TargetSide` do alvo**, no lugar da `LocalTarget`:
+   - **`embed_row(tok, dst)`.** A linha f32 [2048] do `token_embd`, sem escala, assincrona no stream. Se vier de uma
+     area fixada no host, ela tem que valer ate a sincronizacao do fim do `propose`.
+   - **`head_top16(x, n, ids, logits)`.**
+     - Para n <= 7 linhas, **so** a matriz `output.weight`, sem o `output_norm` do alvo: x ja vem da norma final do
+       drafter.
+     - Devolve os 16 maiores logits crus por linha, em ordem decrescente, com empate para o menor id.
+     - Com o seletor desligado e temp 0 so o argmax e usado. A cabeca pode por o argmax em `ids[r][0]` e
+       `logits[r][0]` e -inf nos outros 15, e entao a triagem do alvo basta (hoje so o argmax). Com o seletor, sao os
+       16 de verdade: ou a triagem e estendida, ou a cabeca cheia, ~0,5 ms no piso de banda para 3 linhas.
+3. **Chamadas no laco**, todas no mesmo stream do alvo:
+   - `observe(pos, a + 1)` depois de cada verify;
+   - `propose(bonus, pos + a + 1, k)` para o proximo rascunho;
+   - `truncate(n)` quando o contexto do alvo voltar para antes do que foi ingerido (troca de conversa, reuso parcial
+     do cache);
+   - um `observe` das ultimas 2048 posicoes depois de cada prefill (~0,1 ms por 8 posicoes, ~25 ms para 2048).
+   - `cost_ms()` alimenta a escolha de k e de lookup x DFlash2 por passo.
+4. **Configuracao recomendada.** k = 3, int8, seletor ligado so se o top-16 da cabeca sair barato. Sem ele o AL cai
+   0,02-0,07 com k = 3 (tabela da 11.4), economiza 242,5 MiB, e a cabeca vira a triagem que o alvo ja tem.
+
+### 11.8 Reproducao
+
+```sh
+export KING_MODEL=E:/models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf   # KING_DFLASH2 padrao: E:/models/Qwen4-35B-A3B-Dflash2
+# ganchos bf16 a partir dos dumps da secao 10 (CPU) e a referencia sobre eles (CPU, ~15 min)
+python tools/dflash/hook.py logs/dflash/dumps/<tarefa> logs/dflash/hooks/<tarefa>
+python tools/dflash/ref_run.py run logs/dflash/hooks/<tarefa>/ logs/dflash/refbf/<tarefa>.npz --cache logs/dflash/cache
+# teste de GPU e as rodadas do King (int8|bf16, seletor 1|0)
+KING_GPU_LOCK=E:/DEV/King/logs/gpu.lock sh tools/gpulock.sh cargo test --release -p king-model --test dflash -- --nocapture
+KING_GPU_LOCK=E:/DEV/King/logs/gpu.lock sh tools/gpulock.sh sh tools/dflash/king_run.sh int8 1
+python tools/dflash/compare.py logs/dflash/hooks/<tarefa>/ logs/dflash/king/bf16-sel1/<tarefa>.bin \
+  logs/dflash/king/int8-sel1/<tarefa>.bin --ref logs/dflash/refbf/<tarefa>.npz --k 3
+# tempo por etapa
+KING_GPU_LOCK=E:/DEV/King/logs/gpu.lock sh tools/gpulock.sh target/release/examples/dflash_run \
+  --hooks logs/dflash/hooks/c_novo-greedy_off --k 3 --w int8 --limit 200 --bench 500
+```

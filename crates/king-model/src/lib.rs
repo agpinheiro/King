@@ -10,6 +10,7 @@ pub mod gemv_fast;
 pub mod mmq;
 pub mod sampler;
 pub mod spec;
+pub mod dflash;
 
 use king_cuda::{DevBuf, Stream};
 

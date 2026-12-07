@@ -12,7 +12,7 @@
 //!   `KING_DFLASH2_HEAD=full` volta a cabeca cheia de 417 MiB) e a linha Q5_K do `token_embd` desquantizada no host;
 //! - so liga se sobrar >= 1,5 GiB livre depois de carregar; senao descarrega e segue sem ele.
 use crate::dflash::target::LocalTarget;
-use crate::dflash::{Config, Dflash, HookRing, RING};
+use crate::dflash::{conf_of, Config, Dflash, HookRing, RING};
 use crate::forward::Model;
 use crate::spec::{k_fit, Cost, Plan, Policy, Src};
 
@@ -88,7 +88,8 @@ impl Dfl {
     }
 
     /// `k` rascunhos depois do ultimo token de `hist` (o alvo ja processou hist[.. len - 1]).
-    pub fn draft(&mut self, m: &Model, hist: &[u32], k: usize) -> Res<Vec<u32>> {
+    /// Com a confianca por slot (`dflash::conf_of` sobre os logits de `Dflash::last_head`).
+    pub fn draft(&mut self, m: &Model, hist: &[u32], k: usize) -> Res<(Vec<u32>, Vec<(f32, f32)>)> {
         let pos = hist.len() - 1;
         self.rewind(m, pos)?;
         let from = self.obs.max(pos.saturating_sub(RING - 8));
@@ -97,7 +98,8 @@ impl Dfl {
         // os tokens novos do contexto entram na cabeca (lista curta); o propose sincroniza antes do proximo add_hot
         self.tgt.add_hot(&m.s, &hist[self.hot.min(pos + 1)..=pos])?;
         self.hot = pos + 1;
-        self.d.propose(&m.s, &mut self.tgt, hist[pos], pos, k, 0.0)
+        let ids = self.d.propose(&m.s, &mut self.tgt, hist[pos], pos, k, 0.0)?;
+        Ok((ids, self.d.last_head().iter().map(|(_, l)| conf_of(l)).collect()))
     }
 
     /// Custo do ultimo rascunho (ms): o propose e a ingestao, esta rateada a 8 posicoes (a de um passo normal) para que
@@ -122,7 +124,10 @@ impl Spec {
         let mode = SrcMode::from_env()?;
         if mode == SrcMode::Dflash && dfl.is_none() { return Err("KING_SPEC_SRC=dflash sem o DFlash2 (KING_DFLASH2)".into()); }
         let dfl = if mode == SrcMode::Lookup { None } else { dfl };
-        let mut pol = Policy::new(Cost::from_env(), dfl.is_some(), 3);
+        // KING_SPEC_DK: tamanho do rascunho do DFlash2 (padrao 3; 7 para coletar o traco)
+        let dk = std::env::var("KING_SPEC_DK").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
+        let mut pol = Policy::new(Cost::from_env(), dfl.is_some(), dk);
+        pol.collect = std::env::var("KING_SPEC_COLLECT").is_ok_and(|v| v == "1");
         pol.lookup = mode != SrcMode::Dflash;
         pol.d_force = std::env::var("KING_SPEC_DFORCE").is_ok_and(|v| v == "1");
         Ok(Spec { pol, dfl, mode })
@@ -139,9 +144,9 @@ impl Spec {
             let dfl = &mut self.dfl;
             self.pol.plan(hist, &mut |k| {
                 let k = k_fit(k.min(limit));
-                let Some(d) = dfl.as_mut() else { return vec![] };
-                if k == 0 || !m.spec_fits(k + 1) { return vec![]; }
-                d.draft(m, hist, k).unwrap_or_else(|e| { err = Some(e); vec![] })
+                let Some(d) = dfl.as_mut() else { return (vec![], vec![]) };
+                if k == 0 || !m.spec_fits(k + 1) { return (vec![], vec![]); }
+                d.draft(m, hist, k).unwrap_or_else(|e| { err = Some(e); (vec![], vec![]) })
             })
         };
         if let Some(e) = err { return Err(e); }

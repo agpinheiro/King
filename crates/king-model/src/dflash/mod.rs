@@ -48,6 +48,14 @@ const NSLOT: usize = 64;
 
 pub(crate) fn ck(e: king_cuda::Error) -> String { e.to_string() }
 
+/// (p1, margem) de um slot pelos 16 maiores logits crus em ordem decrescente (`Dflash::last_head`): p1 = 1 / sum_i
+/// exp(u_i - u_0), o softmax sobre os 16 (com a lista curta, os 16 maiores dela), e a margem u_0 - u_1. E o que a politica
+/// usa para escolher k por passo (`spec.rs`).
+pub fn conf_of(u: &[f32; TOPK]) -> (f32, f32) {
+    let s: f32 = u.iter().map(|&x| (x - u[0]).exp()).sum();
+    (1.0 / s, u[0] - u[1])
+}
+
 /// Configuracao: caminho dos pesos, int8 ou bf16, seletor ligado.
 #[derive(Clone, Debug)]
 pub struct Config {

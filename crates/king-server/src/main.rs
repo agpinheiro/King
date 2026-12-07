@@ -182,7 +182,11 @@ impl Engine<'_> {
         let prompt_ms = t0.elapsed().as_secs_f64() * 1e3;
         // o esforco que foi para o prompt (a 1a linha do system) e o orcamento: para conferir o que o cliente pediu
         let effort = r.prompt.text.split("Reasoning effort is set to ").nth(1).and_then(|t| t.split('.').next()).unwrap_or("?");
-        eprintln!("prompt {} tokens ({cached} do cache) em {prompt_ms:.1} ms; raciocinio {effort}, orcamento {:?}", p.len(), r.think_budget);
+        // e a amostragem efetiva (o padrao do servidor preenche o que o cliente nao mandou): a aceitacao do rascunho cai com T
+        let samp = if pp.temperature <= 0.0 { "greedy".to_string() } else {
+            format!("T {} top_k {} top_p {} min_p {}", pp.temperature, pp.top_k, pp.top_p, pp.min_p) };
+        eprintln!("prompt {} tokens ({cached} do cache) em {prompt_ms:.1} ms; raciocinio {effort}, orcamento {:?}; {samp}, penalidade {} (ultimos {})",
+                  p.len(), r.think_budget, pp.repeat_penalty, pp.repeat_last_n);
         if job.tx.send(Ev::Start { prompt: p.len(), cached, prompt_ms }).is_err() { self.cand = cand; return Ok(()); }
         let [think_on, think_off, tool_on, tool_off] = self.sp;
         let mut think = p.last() == Some(&think_on);

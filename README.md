@@ -153,6 +153,9 @@ $K --ppl texto.txt --ctx 4096
 | `KING_MODEL` | primeiro shard do GGUF; padrão do `--model` no `king`, no `king-server` e no `gemv_bench`, e o modelo dos testes |
 | `KING_GOLDEN` | diretório dos dumps do `tools/golden` (`ref64`, `dec160`, `dec8`, `ref600`) e do vocab do tokenizer (`tok/`), usado pelos testes |
 | `KING_GPU_LOCK` | caminho do lock dos scripts em `tools/` (padrão `logs/gpu.lock` na raiz do repo) |
+| `KING_DFLASH2` | pasta (ou `model.safetensors`) dos pesos do drafter DFlash2; liga o drafter de bloco (`dflash::Config::from_env`). Os pesos não declaram licença: ficam fora do repo |
+| `KING_DFLASH2_W=int8` / `bf16` | pesos do drafter: int8 por grupo de 128 colunas, quantizado na carga (padrão, 269 MiB) ou bf16 (521 MiB) |
+| `KING_DFLASH2_SEL=1` / `0` | seletor do DFlash2 (reticulado sobre os 16 candidatos por slot, +242,5 MiB de codebooks) ou só o top-1 da cabeça por slot |
 
 Sem `KING_MODEL` (ou com o arquivo ausente) os testes que precisam do modelo imprimem `SKIP: ...` e passam; o mesmo
 vale para `KING_GOLDEN` nos que comparam com o llama.cpp. O `king` e o `king-server` exigem `--model` ou `KING_MODEL`.
@@ -262,7 +265,7 @@ com `QR_MK=0`, ou com `QR_TBL=1`); e o HC da cabeça lenta, que o King Engine n�
 | `crates/king-quant` | dequant de referência na CPU (IQ4_XS, IQ4_NL, Q4_K, Q5_K, Q6_K, Q8_0, BF16, F16, F32) |
 | `crates/king-tok` | tokenizer BPE a partir do GGUF e formato de chat |
 | `crates/king-cuda` | FFI própria para o driver API (`nvcuda.dll` / `libcuda.so`) e `build.rs` que compila `kernels/*.cu` |
-| `crates/king-model` | forward: CUDA graph (`forward/fast.rs`) e King Engine (`forward/fast/s6.rs`) |
+| `crates/king-model` | forward: CUDA graph (`forward/fast.rs`) e King Engine (`forward/fast/s6.rs`); drafter DFlash2 (`dflash/`, [docs](docs/dflash2-aceitacao.md#11-implementacao-no-king)) |
 | `crates/king-server` | servidor HTTP (OpenAI e Anthropic) |
 | `tools/bwtest` | mede a banda (884 GB/s) e o custo de sincronização |
 | `tools/golden` | dump de tensores intermediários do llama.cpp, usado como referência |

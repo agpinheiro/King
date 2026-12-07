@@ -590,6 +590,127 @@ tokens do greedy normal (tudo aceito); "aleatório" usa tokens errados (toda rej
 - **Entrega intermediária possível:** rascunho por **n-gram / prompt lookup** no `king` e no `king-server` sobre essa
   verificação, sem custo de rascunho.
 
+### Fase 1: resultado (2026-12-07, branch `ke-spec`): **verificacao bit a bit, lookup paga em codigo, V(T) acima do portao**
+
+O que existe: `s6_run{2,3,4,6,8}` e `s6_run_long{,_q4_}{2,3,4,6,8}` (T colunas num lancamento cooperativo), `s6_accept`
+(a no device), `s6_commit(c)` (rollback), o lookup adaptX e a politica (`crates/king-model/src/spec.rs`), o laco no
+`king --spec` e no `king-server` (`KING_SPEC`).
+
+**Como as T colunas andam no kernel.** O lancamento e o do `s6_run`; a coluna 0 e o passo T = 1 de sempre e deixa o
+estado (conv, GDN, KV, PLE, QSA) como se so ela tivesse rodado. As colunas j >= 1 leem o estado da coluna 0 mais as
+entradas das colunas anteriores, guardadas em `pend` (`PD_CONV`, `PD_BD`, `PD_PLE`), e escrevem o KV nas posicoes
+pos + j. O `s6_commit(c)` roda depois, junto com o lancamento seguinte: refaz conv e delta rule das colunas 1..c a partir
+de `pend` e anda o anel da PLE. Rejeitar e so nao commitar: o KV das colunas rejeitadas fica la e e sobrescrito pela
+proxima escrita na mesma posicao. A excecao e o anel de 4 posicoes do QSA (k_raw da posicao p na entrada p & 3, de onde
+sai o pooling de cada 4 posicoes): as colunas rejeitadas escrevem por cima (mod 4) das entradas das ultimas aceitas e das
+de antes do bloco, e o pooling seguinte saia errado, o que mudava a selecao do QSA a ~200 tokens dali (so com QSA ativo,
+nv > 512, ou seja acima de ~2k de contexto). Correcao: `s6_ring` copia os 10 aneis (20 KiB) antes do lancamento; o
+commit devolve as entradas de antes do bloco e regrava as das colunas aceitas com o `s6_idx` sobre os acumuladores delas.
+
+**Bit a bit.** Cada coluna precisa dar os mesmos logits que o passo T = 1 na mesma posicao, senao o greedy diverge.
+- As somas por coluna seguem a ordem da coluna 0 (mesma arvore de reducao, mesmo `red` por linha).
+- `-fmad=false` no `s6.cu` (build.rs; `QR_S6_FMAD=1` volta ao padrao): o nvcc contraia `a*b+c` de jeitos diferentes
+  nas copias por coluna. As FMAs que importam ficaram escritas a mao (`__fmaf_rn`), entao a variante com `-fmad=true`
+  tambem saiu bit a bit; o flag fica por seguranca.
+- Isso mudou a numerica do T = 1 em relacao ao `main` `bd6411b`: os ids do greedy em `logs/moe/ids-main.json` divergem no
+  token 93. Golden 906/1000 (portao >= 905), PPL ctx 4096 2,3597 (warpeace-450k, 8188 tokens), igual ao `main`. A
+  referencia nova de ids e a do `ke-spec`.
+- `--vcheck` (`king --vcheck 2,3,4,6,8`): para cada bloco compara ids e as 2048 entradas da cabeca de cada coluna com o
+  passo T = 1. `QR_VREJ=1` erra de proposito o ultimo rascunho de cada bloco, `QR_VREJ=2` o primeiro (a = 0: todas as colunas
+  1..T-1 desfeitas, o pior caso do anel do QSA).
+  - Curto (pos < 2048), f16: T = 2, 3, 4, 6, 8, com e sem `QR_VREJ`: **0 ids e 0 entradas diferentes**, `bad_a = 0`.
+  - Longo (pos 2,6k a 2,7k, prompt de 2,6k tokens), f16 e q4_0, com e sem `QR_VREJ`, T = 2, 4, 8: **0 e 0**.
+  - Fundo (prompt de 29,1k tokens, q4_0, QSA ativo), `QR_VREJ` = 0, 1 e 2, T = 2, 3, 4, 8: **0 e 0**.
+- `king --spec` compara os N tokens do laco especulativo com o greedy T = 1: identicos em todos os workloads abaixo.
+
+**V(T) medido** (mediana, ms; curto = ctx 4096 f16, pos < 2048; longo = pos ~2,6k, q4_0 + QSA):
+
+| T | 1 | 2 | 3 | 4 | 6 | 8 |
+|---|---|---|---|---|---|---|
+| projetado 0b (piso) | 4,88 | 7,75 | 8,48 | 9,08 | 10,47 | — |
+| portao | | | | **9,5** | **11,0** | |
+| curto | 4,78 | 9,19 | 10,97 | 13,27 | 17,17 | 19,61 |
+| longo q4_0 | 5,59 | 10,34 | — | 14,92 | — | 23,04 |
+
+**Portao M1 nao bate**: V(4) 13,27 contra 9,5, V(6) 17,17 contra 11,0. Perfil (`QR_S6_PROF_VER`, V(2) = 9,0 ms dentro do
+lancamento contra 5,05 do T = 1, us por token somando GDN + atencao + cabeca):
+- espera do MoE anterior (E6): 675 contra 168 (+507). A uniao dos experts das colunas le 1,5–3x os pesos, e os jobs de
+  64 dims nos 64 donos viram degraus (desbalanco).
+- combine + hc_down por coluna: 509 contra 231 (+278). O HC (hyper-connections) e por coluna e nao divide leitura.
+- hc_up por linhas + a: 343 contra 115 (+228).
+- o resto (router por coluna, cabeca, li/lo) se espalha; nenhum trecho sozinho explica o excesso.
+- Tentei a cabeca em lote (as T colunas num passe so do INT4 + Q6_K): mais lenta que T cabecas seguidas, descartada.
+
+O piso do 0b nao tinha o MoE pela uniao real nem o HC por coluna; com eles o custo marginal e ~2,2 ms por coluna
+(curto), nao os ~0,7 projetados.
+
+**Custo no T = 1.** O kernel T = 1 e o mesmo template com NC = 1. Stack do `s6_run` 144 -> 160 bytes (sm86, REG 128
+igual), `s6_run_q4` 160 -> 176, `s6_run_long` 288 (igual), `s6_run_long_q4` 304 -> 320. A/B intercalado contra o `main`:
+4,72 -> 4,78 ms (+1,3 %). O resto vem das FMAs escritas a mao (exigidas pelo bit a bit).
+
+**Politica (adaptX, `spec.rs`).** Baldes do tamanho do casamento [1, 2, 3, 4, 6, 9, 16]; por balde, aceitacao por
+posicao com decaimento 0,97 (priors 2,0/1,4); k em {1, 2, 3, 5, 7} maximiza tokens/ms com o V(T) medido
+(`KING_SPEC_V` substitui; o laco atualiza V(T) online, media movel 0,9 do tempo de cada verificacao, e o k
+sobe sozinho quando a verificacao sai mais barata que a tabela). Sem k que pague, T = 1; sonda com k = 1 depois de 32 casamentos sem rascunho no balde,
+dobrando ate 512 a cada sonda errada. O indice do lookup so guarda os tamanhos dos baldes, com hash FNV sem SipHash: um
+prompt de 30k tokens indexa em ~5 ms (antes ~110 ms, que custavam 6 % no primeiro pedido).
+
+**t/s medido** (`king --spec`, greedy, mesmos tokens que o T = 1):
+
+| workload | prompt | KV, ctx | T = 1 | especulativo | speedup | passos de lookup | aceitos | tokens/passo |
+|---|---|---|---|---|---|---|---|---|
+| edicao de codigo (`edit`) | 1,4k | f16, 4096 | 202,8 | 251,0 | **1,24x** | 74 | 218/218 | 3,95 |
+| codigo Rust (`rust`) | 1,4k | f16, 4096 | 202,6 | 221,5 | 1,09x | 38 | 105/107 | 3,76 |
+| texto novo (`new`) | 50 | f16, 4096 | 207,8 | 206,9 | 1,00x | 5 | 2/6 | 1,40 |
+| edicao, prompt fundo (`deep-edit`) | 29,1k | q4_0, 32768 | 178,8 | 278,0 | **1,55x** | 36 | 215/215 | 6,97 |
+| explicar codigo (`deep-explain`) | 29,1k | q4_0, 32768 | 178,5 | 175,9 | 0,99x | 3 | 0/3 | 1,00 |
+| codigo novo (`deep-new`) | 29,1k | q4_0, 32768 | 177,8 | 176,9 | 1,00x | 12 | 14/21 | 2,17 |
+
+300 tokens (fundo) ou 400 (curto), greedy, t/s de decode. Os prompts fundos sao `s6.rs` + `spec.rs` (~78 KB) com um
+pedido de edicao, de explicacao ou de codigo novo (`logs/spec/prompts/`, fora do git). Onde o lookup nao acha nada a
+politica fica no T = 1: 0,99–1,01x, dentro do ruido entre rodadas. As linhas curtas sao de antes do V(T) online (k ate 5);
+as fundas, do binario final (k ate 7: no `deep-edit` o V online mede ~2 ms por coluna e o k = 7 passa a pagar).
+
+**Projetado contra medido.** Com o V(T) medido, o lookup so paga com aceitacao alta e casamentos longos (edicao de
+codigo: 3,9 a 7 tokens por passo, 100 %). Em texto novo ele quase nunca rascunha e a politica fica no T = 1. O 1,66x do 0b
+para codigo T = 6 supunha V(6) = 10,47; com 17,17 o mesmo fluxo da ~1,3x.
+
+**DFlash2 (k = 3).** Paga se (1 + E[a]) / (V(4) + 0,91) > 1 / V(1), ou seja E[a] > 1,96 de 3 no curto. A
+aceitacao medida do DFlash2 no IQ4_XS fica abaixo disso em prosa; ver o resultado combinado abaixo.
+
+Lookup sozinho, DFlash2 sozinho e os dois (`KING_SPEC_SRC`), mesmos tokens que o T = 1 em todos (speedup sobre o T = 1;
+entre parenteses aceitacao e tokens por passo do DFlash2):
+
+| workload | lookup | DFlash2 (politica) | DFlash2 forcado | os dois |
+|---|---|---|---|---|
+| `edit` (f16, 4096) | 1,23x | 1,08x | 1,09x | 1,21x |
+| `rust` (f16, 4096) | 1,09x | 1,02x | 0,94x | 1,06x |
+| `new` (f16, 4096) | ~1,00x | 1,00x | 0,88x | 0,98x |
+| `deep-edit` (q4_0, 32768) | **1,55x** | 0,99x (89 %, 3,67) | | 1,51x |
+| `deep-explain` | 0,99x | 0,96x (42 %, 2,25) | | 0,96x |
+| `deep-new` | 1,00x | 0,98x (72 %, 3,17) | | 0,97x |
+
+O rascunho do DFlash2 custa 1,5–1,6 ms e um passo rascunho + V(4) ~16,4 ms no curto (~17,5 no fundo): para pagar
+precisa de ~2 de 3 aceitos de forma sustentada. A aceitacao dele oscila entre 42 e 89 % por workload, e a politica so o
+arrisca em 4 a 6 passos de 300; cada sonda que falha custa mais do que as que acertam ganham. Forcado, perde ate 12 %.
+O gancho (captura dos estados do alvo a cada passo) custa ~0,5 % no T = 1. Conclusao: com o V(T) atual o DFlash2 nao
+paga neste modelo; o lookup sozinho e a fonte que vale, e e o que o `king-server` roda sem `KING_DFLASH2`. O DFlash2
+volta a ser interessante se V(4) cair para perto do projetado (9 ms): ai 2 aceitos de 3 ja dariam ~1,3x.
+
+**Sampling (`king-server`, temperatura > 0).** A verificacao amostra cada coluna como o passo T = 1 amostraria naquela posicao: a coluna j usa o j-esimo uniforme de uma copia do RNG e a penalidade sobre o historico mais `draft[..j]`. O rascunho j e aceito se a amostra da coluna j for igual a ele; no primeiro desencontro a amostra da coluna e emitida (o bonus) e o resto e descartado. O RNG anda um passo por token emitido, nunca por coluna descartada. Logo, com a mesma semente, a sequencia de amostras e exatamente a do T = 1 (cada token emitido e a amostra do T = 1 na mesma posicao, com o mesmo uniforme), e a lei e identica por construcao, sem a correcao de rejeicao do speculative sampling classico, que so e necessaria quando o rascunho e aceito com probabilidade p/q. O custo e aceitar menos que o otimo em temperatura alta: o rascunho so passa quando a amostra cai nele. Quando a coluna tem candidatos demais para o sorteio na GPU, ela e sorteada no host: mesma lei, mas nao necessariamente o mesmo bit. Verificado no `king-server` (f16, ctx 4096): greedy, `seed`, penalidades, `max_tokens` e orcamento de raciocinio dao os mesmos ids com `KING_SPEC=0` e `1`; `tools/server-check.py` verde (inclusive `special`) com `KING_SPEC=1`.
+
+**VRAM.** A verificacao custa 47 MiB de buffers em ctx 32768 (48 em 262144) mais 20 KiB do anel salvo; o lookup e so RAM. `king-server` padrao (q4_0, ctx 32768) com `KING_SPEC=1`: 3211 MiB livres (nvidia-smi, desktop ~880 MiB). Com `KING_DFLASH2`, +772 MiB (pesos int8, anel do gancho e a cabeca propria de 404 MiB): 2439 livres. **ctx 262144 com `KING_SPEC=1`: 1867 MiB livres, acima dos 1,5 GiB**; ali o DFlash2 se desliga sozinho na carga (sobrariam 1113).
+
+**Servidor, prompts fundos** (`king-server`, q4_0, ctx 32768, 300 tokens; greedy, `temperature` 0,8 com `seed`, e o mesmo pedido de novo pelo cache de prompt): ids **identicos** ao `KING_SPEC=0` nos 12 pedidos, com e sem DFlash2. `deep-edit` 1,45x / 1,63x / 1,64x (258–292 t/s contra 178), `deep-explain` 0,99–1,00x, `deep-new` 1,02–1,03x; o `edit` curto (1,4k, abaixo de 2048 com q4_0) fica no T = 1. `tools/server-check.py` com `KING_SPEC=1`: verde, inclusive `special`.
+
+**Contexto longo (M4).** As colunas do caminho longo rodam `attn_gqa` (flash-decoding) uma depois da outra, cada uma com
+uma copia propria do scratch (`Cfg::sx + (j - 1) zs`, zs = tamanho do scr), linhas IX e contador OCG por coluna, fase A
+com a variante KQ (rotacao de Hadamard + q4_0). Um bloco que cruzaria 2048 (pos < 2048 < pos + T) e recusado
+(`spec_fits`), e o passo vira T = 1. Prompts de ~29k tokens de codigo (s6.rs + spec.rs) com ctx 32768 e KV q4_0 estao na
+tabela acima. Foi nessa profundidade que o anel do QSA apareceu (acima): o `--vcheck` curto e o de 2,6k nunca rejeitavam o bastante com o QSA
+ativo; o `deep-explain` divergia no token 195 com o DFlash2 e o `deep-new` no 242. Com o `s6_ring`, os 9 pares
+(lookup, DFlash2, os dois) x (3 prompts fundos) saem identicos.
+
 ### Fase 2 — MTP n=1 greedy no `king` CLI (3–4 dias). **Primeiro marco útil.**
 
 - Carregar o `blk.40` do GGUF principal. Q5_K por linhas usa o leitor que já existe. Os tensores lidos por colunas

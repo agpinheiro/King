@@ -1347,6 +1347,145 @@ bit a bit; os ganhos de spec seguem do V(T)).
 
 **Invariantes:** 0 warnings novos; `cargo test --release --workspace` verde (com KING_MODEL); os avisos do nvcc em s6.cu sao os mesmos 200 de e2dc343.
 
+### Politica: k do DFlash2 pela confianca do drafter (2026-12-07, branch `ke-conf`): **+7 a +13 % em texto novo, 29k, greedy e T 0,8**
+
+Objetivo: mais tokens aceitos por verificacao do DFlash2 em codigo novo e raciocinio (~29k de contexto, KV q4_0) sem
+mudar a saida. A verificacao continua a mesma; so muda quantos rascunhos entram nela a cada passo.
+
+**O que a regra antiga fazia.** k em {1, 2, 3} pela media movel da aceitacao por posicao (esquecimento 0,9, prior 0,7),
+igual para todo passo, com sombra a cada 16. Ela nao ve que o drafter sabe quando esta seguro: o mesmo k vale para um
+slot com 99 % de top-1 e para um com 40 %.
+
+**O sinal.** A cabeca do drafter ja devolve os 16 maiores logits crus por slot (`Dflash::last_head`, sem sincronizacao a
+mais). p1 = softmax do top-1 sobre os 16 (`dflash::conf_of`). Traco de coleta (king-server, `KING_SPEC_COLLECT=1
+KING_SPEC_DK=7`: o drafter rascunha 7 em todo passo e o passo e sempre T = 1, entao cada slot fica resolvido contra o
+token que de fato saiu; 12 pedidos, 20,6k tokens, deep-new e deep-explain com raciocinio off/high, chat e deep-edit,
+T 0 e 0,8):
+
+| p1 | < 0,3 | 0,3-0,5 | 0,5-0,65 | 0,65-0,8 | 0,8-0,9 | 0,9-0,95 | 0,95-0,98 | 0,98-0,99 | >= 0,99 |
+|---|---|---|---|---|---|---|---|---|---|
+| P(aceita slot 1) | 0,14 | 0,35 | 0,52 | 0,66 | 0,75 | 0,84 | 0,90 | 0,97 | 1,00 |
+| P(aceita slot 2 \| slot 1) | 0,19 | 0,28 | 0,42 | 0,57 | 0,68 | 0,81 | 0,88 | 0,94 | 0,99 |
+
+- **Bem calibrado**, perto da diagonal.
+- **A mesma curva com T 0 e T 0,8.** A temperatura muda a frequencia de p1 alto, nao a aceitacao dado p1, entao nao
+  precisa de calibracao por temperatura.
+- O seletor esta desligado: o rascunho e o top-1 da cabeca e p1 e a confianca dele.
+
+**A regra (`spec.rs`, `plan_conf`; so host).**
+1. Rascunho de dk = 3, com p1 por slot. P(aceita) de cada slot sai de uma tabela [slot][balde de p1], com o prior acima e
+   peso 20. Ela aprende online com cada slot tentado (inclusive pelo contrafactual) e esquece a 0,995.
+2. k em {0} U KS que maximiza E_k - lambda * V(k + 1), com E_k = 1 + soma dos produtos das aceitacoes (Dinkelbach).
+   lambda e a media movel (0,02) dos tokens/ms realizados, contando o custo do rascunho.
+   - **k = 0 e uma saida valida**: se nenhum slot paga, o passo vira T = 1 sem pagar a verificacao.
+   - O lookup curto entra na mesma conta e ganha se render mais.
+3. **Portao.** Rascunhar custa ~1 ms mesmo quando k = 0. Ele so roda se o ganho medio do rascunho (media movel 0,1 de
+   melhor valor - valor do T = 1) pagar 0,75 do custo dele; senao, um rascunho a cada 8 passos para reavaliar.
+4. `KING_SPEC_CONF=0` volta a regra antiga. `KING_SPEC_DFORCE=1` continua verificando os dk rascunhos sempre.
+
+**Simulador** (`tools/spec/sim_conf.py` sobre o traco; V(T) fundo 5,65 / 8,97 / 10,75 / 12,51 ... 19,37, rascunho
+1,0 ms da cabeca da lista curta; t/s simulados):
+
+| caso | T = 1 | regra antiga | **confianca** | oraculo |
+|---|---|---|---|---|
+| deep-new off T0 | 189,9 | 210,1 (2,23/passo) | **228,9 (2,55)** | 266,6 |
+| deep-new high T0,8 | 176,6 | 189,3 (1,49) | **211,5 (2,10)** | 254,8 |
+| deep-explain high T0 | 180,3 | 192,9 (1,63) | **218,4 (2,34)** | 263,9 |
+| deep-explain off T0,8 | 177,0 | 173,2 (1,02) | **195,8 (1,96)** | 239,6 |
+| chat high T0 | 177,0 | 173,7 | 184,4 | 234,6 |
+| deep-edit off | 377,3 | 386,0 | 382,8 | 392,0 |
+
+- **Ganho sobre a regra antiga:** media geometrica de +10 % nos 12 casos (+12 % sem chat e deep-edit).
+- **Robustez:** deixando um prompt de fora da calibracao, +8,7 %.
+- **Margem:** o oraculo (k otimo por passo, sabendo a resposta) fica +34 % acima da regra antiga.
+
+**Medido** (king-server, main a70a5e3 + esta branch, q4_0, ctx 32768, 1500 tokens, semente 7 no T 0,8; t/s e
+tokens/passo):
+
+| caso | regra antiga | confianca | x |
+|---|---|---|---|
+| deep-new off T0 | 209,3 (2,30) | 223,6 (2,59) | **1,07** |
+| deep-new off T0,8 | 200,5 (1,98) | 220,3 (2,59) | **1,10** |
+| deep-new high T0 | 203,4 (1,74) | 218,3 (2,07) | **1,07** |
+| deep-new high T0,8 | 188,3 (1,55) | 200,5 (2,07) | **1,06** |
+| deep-explain off T0 | 180,1 (1,35) | 192,0 (1,73) | **1,07** |
+| deep-explain off T0,8 | 171,8 (1,07) | 186,3 (1,82) | **1,08** |
+| deep-explain high T0 | 194,8 (1,68) | 212,5 (2,35) | **1,09** |
+| deep-explain high T0,8 | 176,1 (1,26) | 198,6 (2,15) | **1,13** |
+| chat high T0 / T0,8 (3000 tokens) | 190,3 / 187,2 | 192,3 / 192,2 | 1,01 / 1,03 |
+| deep-edit off T0 / T0,8 | 374,4 / 367,9 | 374,9 / 365,6 | 1,00 / 0,99 |
+
+- **Ganho:** media geometrica de +8,4 % nos 8 casos de texto novo.
+- **Ids:** iguais aos do T = 1 em todos os greedy.
+- **Rodadas usadas.** A tabela so usa rodadas limpas:
+  - regra antiga: a 3a, mais os 2 primeiros pedidos da 1a e da 2a;
+  - confianca: a 1a, a 2a e os 4 primeiros pedidos da 3a.
+  - O resto ficou de fora (ver "Ruido do V(1)" abaixo). Brutos em `logs/conf/m-*.json|log`.
+
+`king --spec` (greedy, 600 tokens, 2 rodadas com a ordem trocada, x sobre o T = 1 do mesmo processo, tokens identicos
+ao T = 1 conferidos pelo proprio exemplo):
+
+| prompt | regra antiga | confianca |
+|---|---|---|
+| deep-new | 184,7 / 183,3 t/s (1,01x / 1,00x) | **207,1 / 207,8 (1,13x / 1,13x)** |
+| deep-explain | 178,4 / 176,1 (0,97x / 0,96x) | **197,0 / 197,5 (1,07x / 1,08x)** |
+| deep-edit | 362,3 / 362,6 (1,97x) | 362,9 / 364,0 (1,98x) |
+
+O custo medio do rascunho caiu de 1,2-1,3 ms para 1,0-1,1 ms: o portao corta os rascunhos que nao seriam verificados.
+
+**Ruido do V(1): um passo travado prendia a politica (corrigido).**
+- **O que acontece.** O V(T) online e uma media movel 0,1. Em algumas subidas do server um passo T = 1 levou ~570 ms (o
+  processo, uma vez nesse estado, fica com o passo T = 1 ~10 % mais lento ate o fim). O V(1) foi a 66 ms.
+- **O efeito na politica.** Com o V(1) inflado, todo rascunho parece pagar. A politica deixa de dar passos T = 1, e sem
+  eles a media nunca mais volta: 5 pedidos seguidos com "T=1 0 passos" e o DFlash2 a 44-57 %.
+- **Nao e da regra.** Aconteceu com as duas, ao acaso (2 das 3 subidas da regra antiga, 1 das 3 da nova), e os clocks
+  da GPU (1680-1830 MHz, limitados por potencia) eram os mesmos.
+- **Conserto.** `observe_v` passa a aceitar cada amostra limitada a 2x a media atual: um passo travado move a media
+  10 %, e nao 100x.
+
+**Achado: a saida amostrada nao e invariante a politica (pre-existente).**
+- **O caso.** `deep-new/high/T0,8` (semente 7) diverge do T = 1 no token 259 com a regra antiga (2a rodada), com a
+  nova e com `QR_VERIFY_EXACT=1`. A 1a rodada da regra antiga nao diverge. `deep-explain/high/T0,8` diverge no 459 em
+  algumas rodadas.
+- **O que ja foi descartado.**
+  - O greedy e bit a bit: `king --vcheck 2,3,4` no deep-new da 0 ids e 0 entradas da cabeca diferentes.
+  - Nao houve fallback para o host: 0 em todos os pedidos.
+- **Onde esta.** No caminho amostrado da verificacao (`GpuSampler::enqueue_ptr` por coluna x `decode_s6` com
+  `enqueue_sample`), em alguma posicao em que o sorteio cai na borda. Fica para quem mexer no sampler.
+- **Por que nao bloqueia esta mudanca.** A politica so escolhe o rascunho, e a regra antiga tambem diverge. Rascunhar
+  mais expoe mais posicoes.
+
+**Descartado**
+- **Aquecimento da regra antiga** (prior 0,75 e/ou sombra a cada 4 ou 8): 0,98-1,00x no sim.
+- **dk 5 ou 7 com a confianca:** o rascunho mais longo custa mais do que os slots 4+ rendem (aceitacao ja < 0,5 ali).
+- **Razao (1 + E) / (V + d) no lugar de lambda:** um pouco pior no sim.
+- **Portao a cada 1-4 passos:** igual ao de 8.
+- **Calibracao por temperatura:** a curva e a mesma.
+
+**Invariantes:** 0 warnings. `cargo test --release -p king-model --lib spec` tem 13 testes, 5 deles novos:
+- k por passo;
+- o portao fecha;
+- a calibracao aprende;
+- DFORCE mantem k;
+- outlier do V(1).
+
+A linha `prompt` do king-server agora mostra `greedy` ou `T/top_k/top_p/min_p` e a penalidade.
+
+**Reproducao**
+```sh
+# traco de coleta (dk = 7, todo passo T = 1) e simulador
+KING_SPEC_COLLECT=1 KING_SPEC_DK=7 KING_SPEC_TRACE=logs/conf/trace1.txt KING_GPU_LOCK=E:/DEV/King/logs/gpu.lock \
+  sh tools/gpulock.sh sh tools/spec/srv.sh target/release/king-server.exe collect1
+python tools/spec/sim_conf.py logs/conf/collect1.json --trace logs/conf/trace1.txt --cd 1.0
+# A/B no server (uma subida por regra, sob o lock) e relatorio
+KING_SPEC_CONF=0 KING_GPU_LOCK=E:/DEV/King/logs/gpu.lock sh tools/gpulock.sh sh tools/spec/srv.sh target/release/king-server.exe old 1500
+KING_SPEC_CONF=1 KING_GPU_LOCK=E:/DEV/King/logs/gpu.lock sh tools/gpulock.sh sh tools/spec/srv.sh target/release/king-server.exe new 1500
+python tools/spec/ab_report.py logs/conf/old logs/conf/new
+# CLI, greedy, tokens conferidos contra o T = 1
+KING_SPEC_CONF=1 KING_DFLASH2=E:/models/Qwen4-35B-A3B-Dflash2 KING_GPU_LOCK=E:/DEV/King/logs/gpu.lock sh tools/gpulock.sh \
+  target/release/examples/king --kv q4_0 --ctx 32768 -n 600 --spec --prompt E:/DEV/King/logs/at/prompts/deep-new.txt
+```
+
 ### Fase 2 — MTP n=1 greedy no `king` CLI (3–4 dias). **Primeiro marco útil.**
 
 - Carregar o `blk.40` do GGUF principal. Q5_K por linhas usa o leitor que já existe. Os tensores lidos por colunas

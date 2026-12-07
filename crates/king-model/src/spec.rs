@@ -444,8 +444,13 @@ impl Policy {
     /// O V(T) cresce com a profundidade (curto 13,3 ms em T = 4, ~15 com 29k de contexto); a tabela fixa subestimava.
     /// O V(1) tambem: a tabela diz 4,75 ms e o passo real no server fica em 5,5-5,9 (QSA, contexto), o que exigia ~85 %
     /// de aceitacao do DFlash2 para pagar em vez de ~72 %.
+    /// Cada amostra entra limitada a 2x a media atual: um passo travado (medido: um T = 1 de ~570 ms no king-server)
+    /// levava o V(1) a 66 ms, a politica passava a rascunhar todo passo e, sem T = 1, a media nunca mais voltava.
     pub fn observe_v(&mut self, t: usize, ms: f64) {
-        if (1..=KMAX + 1).contains(&t) && ms > 0.0 && ms < 1e3 { self.cost.0[t] = 0.9 * self.cost.0[t] + 0.1 * ms; }
+        if (1..=KMAX + 1).contains(&t) && ms > 0.0 {
+            let c = &mut self.cost.0[t];
+            *c = 0.9 * *c + 0.1 * ms.min(2.0 * *c);
+        }
     }
 
     /// Resumo para o log: "lookup p passos k/a; dflash ...; T=1 n".
@@ -693,5 +698,18 @@ mod tests {
             assert_eq!((pl.src, pl.draft.len()), (Src::Dflash, 3));
             p.learn(&pl, 0, 1.5);
         }
+    }
+
+    /// Um passo travado nao prende o V(1) la em cima (a amostra entra limitada a 2x a media).
+    #[test]
+    fn observe_v_outlier() {
+        let mut p = Policy::new(Cost::measured(), true, 3);
+        let v0 = p.cost.v(1);
+        p.observe_v(1, 570.0);
+        assert!((p.cost.v(1) - 1.1 * v0).abs() < 1e-9, "{}", p.cost.v(1));
+        for _ in 0..60 { p.observe_v(1, 5.6); }
+        assert!((p.cost.v(1) - 5.6).abs() < 0.01);
+        for _ in 0..30 { p.observe_v(4, 13.0); }
+        assert!((p.cost.v(4) - 13.0).abs() < 0.1);
     }
 }

@@ -18,7 +18,7 @@ use king_cuda::PinnedBuf;
 use king_gguf::{Gguf, Value as GV};
 use king_model::forward::{resident_bytes, GpuSample, Mode, Model, Snapshot};
 use king_tok::{StreamDecoder, Tokenizer};
-use sample::{penalty_ids, sample, Params, Rng, Stopper};
+use sample::{last_dist, penalty_ids, sample, Params, Rng, Stopper};
 use serde_json::json;
 use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -160,9 +160,13 @@ impl Engine<'_> {
         let mut hist = p.clone();
         let mut cand = std::mem::take(&mut self.cand);
         // sampling na GPU, salvo `KING_SAMPLE=host` (o caminho antigo, para comparar) ou sem o caminho rapido
-        let host = !self.m.is_fast() || std::env::var("KING_SAMPLE").is_ok_and(|v| v == "host");
-        let (mut samp_ms, mut nfb) = (0.0, 0usize);
+        // `KING_DUMP_PROBS=1` (estudo do draft por lookup, docs/lookup-aceitacao.md): sampling no host e, no `king_debug`,
+        // a distribuicao cortada de cada token sorteado
+        let dump = !greedy && std::env::var("KING_DUMP_PROBS").is_ok_and(|v| v == "1");
+        let host = dump || !self.m.is_fast() || std::env::var("KING_SAMPLE").is_ok_and(|v| v == "host");
+        let (mut samp_ms, mut nfb, mut probs) = (0.0, 0usize, Vec::new());
         if !greedy { next = self.pick(None, &hist, pp, &mut rng, &mut cand, host, &mut nfb)?; }
+        if dump { probs.push(last_dist(&cand, pp)); }
         let prompt_ms = t0.elapsed().as_secs_f64() * 1e3;
         // o esforco que foi para o prompt (a 1a linha do system) e o orcamento: para conferir o que o cliente pediu
         let effort = r.prompt.split("Reasoning effort is set to ").nth(1).and_then(|t| t.split('.').next()).unwrap_or("?");
@@ -211,6 +215,7 @@ impl Engine<'_> {
                 let tsm = Instant::now();
                 next = self.pick(None, &hist, pp, &mut rng, &mut cand, true, &mut nfb)?;
                 samp_ms += tsm.elapsed().as_secs_f64() * 1e3;
+                if dump { probs.push(last_dist(&cand, pp)); }
             } else { next = self.pick(Some(next), &hist, pp, &mut rng, &mut cand, false, &mut nfb)?; }
             steps.push(ts.elapsed().as_secs_f64() * 1e3);
         };
@@ -232,7 +237,8 @@ impl Engine<'_> {
             else { format!("sampling na GPU, {nfb} no host") };
         eprintln!("gerados {ntok} tokens ({nthink} de raciocinio) em {gen_ms:.0} ms ({:.1} t/s; passo mediano {step_ms:.3} ms; {samp}); fim {finish:?}",
             ntok as f64 / gen_ms * 1e3);
-        let debug = r.debug.then(|| json!({"prompt": r.prompt, "prompt_ids": p, "text": self.tok.decode(&ids), "ids": ids}));
+        let mut debug = r.debug.then(|| json!({"prompt": r.prompt, "prompt_ids": p, "text": self.tok.decode(&ids), "ids": ids}));
+        if let (Some(d), true) = (debug.as_mut(), dump) { d["probs"] = json!(probs); }
         let _ = job.tx.send(Ev::Done(Done { finish, ntok, prompt_ms, gen_ms, step_ms, debug }));
         Ok(())
     }

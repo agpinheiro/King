@@ -3,7 +3,9 @@
 //! "Implementacao no King"). Nao carrega o alvo: a cabeca e a `LocalTarget` (output.weight do GGUF numa copia propria).
 //!
 //! dflash_run --hooks DIR [--out FILE] [--k 7] [--w int8|bf16] [--sel 1|0] [--temp 0] [--limit N]
-//!            [--trace TURNO:P DIR] [--bench N] [--weights PATH] [--model GGUF]
+//!            [--trace TURNO:P DIR] [--bench N] [--weights PATH] [--model GGUF] [--head full|list]
+//!   --head list: a cabeca da lista curta (`LocalTarget::from_env`, como no laco especulativo), com os tokens do turno ate a
+//!   ancora como linhas quentes; full (padrao): o output.weight inteiro.
 //!   Por turno DIR/t<k>.hk: ingere o contexto d0 .. np - 1 e, para cada ancora P = np .. n - 2 (o token de P ja
 //!   gerado), ingere P - 1 e propoe k tokens. --out grava (u32) "DFR1", k, registros; cada registro: turno, P, n e
 //!   os 7 ids (0xffffffff alem de k).
@@ -39,6 +41,7 @@ fn main() -> Result<(), String> {
     let (mut trace, mut bench) = (None::<(usize, usize, String)>, 0usize);
     let mut weights = std::env::var("KING_DFLASH2").unwrap_or_else(|_| "E:/models/Qwen4-35B-A3B-Dflash2".into());
     let mut model = std::env::var("KING_MODEL").ok();
+    let mut list = false;
     while let Some(key) = a.next() {
         let mut v = || a.next().ok_or(format!("{key} precisa de valor"));
         match key.as_str() {
@@ -57,6 +60,7 @@ fn main() -> Result<(), String> {
             }
             "--weights" => weights = v()?,
             "--model" => model = Some(v()?),
+            "--head" => list = v()? == "list",
             _ => return Err(format!("argumento desconhecido: {key}")),
         }
     }
@@ -65,15 +69,15 @@ fn main() -> Result<(), String> {
     let _dev = Device::new().map_err(|e| e.to_string())?;
     let s = Stream::new().map_err(|e| e.to_string())?;
     let t0 = Instant::now();
-    let mut tg = LocalTarget::new(&model, &s)?;
+    let mut tg = if list { LocalTarget::from_env(&model, &s)? } else { LocalTarget::new(&model, &s)? };
     let ring = HookRing::new()?;
     let cfg = Config { path: weights, int8, selector: sel };
     let mut d = Dflash::load(&cfg, &s, &mut tg, ring.ptr())?;
     let v = d.vram();
-    eprintln!("drafter {} sel {} carregado em {:.1} s; VRAM: pesos {:.1} MiB, codebooks {:.1} MiB, anel KV {:.1} MiB, scratch {:.2} MiB; gancho {:.1} MiB; cabeca temporaria {:.1} MiB",
+    eprintln!("drafter {} sel {} carregado em {:.1} s; VRAM: pesos {:.1} MiB, codebooks {:.1} MiB, anel KV {:.1} MiB, scratch {:.2} MiB; gancho {:.1} MiB; cabeca {:.1} MiB ({} linhas)",
               if int8 { "int8" } else { "bf16" }, sel, t0.elapsed().as_secs_f64(),
               v[0] as f64 / 1048576.0, v[1] as f64 / 1048576.0, v[2] as f64 / 1048576.0, v[3] as f64 / 1048576.0,
-              king_model::dflash::HOOK_BYTES as f64 / 1048576.0, tg.vram() as f64 / 1048576.0);
+              king_model::dflash::HOOK_BYTES as f64 / 1048576.0, tg.vram() as f64 / 1048576.0, tg.rows().1);
     if trace.is_some() { d.set_trace(true)?; }
     let mut files: Vec<_> = std::fs::read_dir(&hooks).map_err(|e| format!("{hooks}: {e}"))?.flatten()
         .map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "hk")).collect();
@@ -88,6 +92,7 @@ fn main() -> Result<(), String> {
         d.truncate(&s, 0)?;
         // contexto antes da primeira ancora, em pedacos (o anel do gancho tem 2048 slots)
         let p0 = h.np.max(h.d0 + 1);
+        let mut hot = 0usize;
         let mut p = h.d0;
         while p < p0 - 1 {
             let e = (p + 512).min(p0 - 1);
@@ -99,6 +104,8 @@ fn main() -> Result<(), String> {
             let q = pa - 1;
             ring.write(&s, q, &h.hook[(q - h.d0) * HOOK_ROW..(q + 1 - h.d0) * HOOK_ROW])?;
             d.observe(&s, q, 1)?;
+            tg.add_hot(&s, &h.toks[hot..=pa])?;
+            hot = pa + 1;
             let ids = d.propose(&s, &mut tg, h.toks[pa], pa, k, temp)?;
             cost.0 += d.propose_ms() as f64;
             cost.1 += d.cost_ms() as f64;
@@ -143,8 +150,8 @@ fn main() -> Result<(), String> {
                   pr.total / c, pr.prep / c, pr.body / c, pr.head / c, pr.select / c, tot / c);
         d.set_profile(false);
     }
-    eprintln!("{na} ancoras em {:.1} s; propose medio {:.3} ms, com o observe de 1 posicao {:.3} ms", t1.elapsed().as_secs_f64(),
-              cost.0 / na.max(1) as f64, cost.1 / na.max(1) as f64);
+    eprintln!("{na} ancoras em {:.1} s; propose medio {:.3} ms, com o observe de 1 posicao {:.3} ms; cabeca com {} linhas no fim", t1.elapsed().as_secs_f64(),
+              cost.0 / na.max(1) as f64, cost.1 / na.max(1) as f64, tg.rows().0);
     if let Some(o) = out {
         let mut w = std::io::BufWriter::new(std::fs::File::create(&o).map_err(|e| format!("{o}: {e}"))?);
         let hdr = [u32::from_le_bytes(*b"DFR1"), k as u32, na as u32];

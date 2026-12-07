@@ -86,3 +86,47 @@ fn matches_reference_fixture() {
         }
     }
 }
+
+/// A cabeca da lista curta contra a cheia (so o GGUF, sem os pesos do drafter): com os 16 maiores de cada linha na lista
+/// o top-16 e o mesmo (ids e bits dos logits); sem o maior de uma linha, sai ele e o resto sobe; `add_hot` o devolve; e as
+/// linhas quentes, quando enchem, recomecam pelos tokens da chamada.
+#[test]
+fn short_list_head_matches_full() {
+    use king_cuda::DevBuf;
+    use king_model::dflash::TargetSide;
+    let Some(model) = king_model::test_model() else { return };
+    let _dev = Device::new().unwrap();
+    let s = Stream::new().unwrap();
+    let n = 3;
+    // x pseudo-aleatorio, escala de uma saida de RMSNorm
+    let mut st = 0x2545F491u32;
+    let x: Vec<f32> = (0..n * DM).map(|_| { st ^= st << 13; st ^= st >> 17; st ^= st << 5; (st as f32 / u32::MAX as f32 - 0.5) * 3.0 }).collect();
+    let (xb, ib, lb) = (DevBuf::new(n * DM * 4).unwrap(), DevBuf::new(n * 16 * 4).unwrap(), DevBuf::new(n * 16 * 4).unwrap());
+    s.copy_htod(&xb, &x).unwrap();
+    let top = |t: &mut LocalTarget| -> (Vec<i32>, Vec<u32>) {
+        t.head_top16(&s, xb.ptr, n, ib.ptr, lb.ptr).unwrap();
+        let (mut i, mut l) = (vec![0i32; n * 16], vec![0f32; n * 16]);
+        s.copy_dtoh_raw(&mut i, ib.ptr).unwrap();
+        s.copy_dtoh_raw(&mut l, lb.ptr).unwrap();
+        s.sync().unwrap();
+        (i, l.iter().map(|v| v.to_bits()).collect())
+    };
+    let (fi, fl) = top(&mut LocalTarget::new(&model, &s).unwrap());
+    // lista: os top-16 das 3 linhas + 5000 ids quaisquer (os pares), sem o top-1 da linha 0
+    let gone = fi[0] as u32;
+    let mut ids: Vec<u32> = fi.iter().map(|&i| i as u32).chain((0..10000).step_by(2)).filter(|&i| i != gone).collect();
+    ids.sort();
+    ids.dedup();
+    let mut t = LocalTarget::with_list(&model, &s, &ids, 2).unwrap();
+    let (si, sl) = top(&mut t);
+    assert_eq!((&si[16..], &sl[16..]), (&fi[16..], &fl[16..]), "linhas 1 e 2: o top-16 da lista e o da cheia");
+    assert_eq!((&si[..15], &sl[..15]), (&fi[1..16], &fl[1..16]), "linha 0 sem o top-1: os outros sobem");
+    assert!(si[15] != gone as i32);
+    t.add_hot(&s, &[gone, gone]).unwrap();
+    assert_eq!(t.rows(), (ids.len() + 1, ids.len()));
+    assert_eq!(top(&mut t), (fi.clone(), fl.clone()), "com o token quente: igual a cheia");
+    // 2 linhas quentes: mais 2 tokens novos enchem e esvaziam; ficam so os 2 da chamada
+    t.add_hot(&s, &[1, 3]).unwrap();
+    assert_eq!(t.rows(), (ids.len() + 2, ids.len()));
+    assert_eq!(top(&mut t).0[0], fi[1], "o token quente antigo saiu");
+}

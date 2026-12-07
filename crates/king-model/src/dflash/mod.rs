@@ -467,7 +467,8 @@ impl Dflash {
         };
         self.launch(s, self.f_sel, (k as u32, 1), 256, &mut [arg!(a)])?;
         s.record(&self.ev[4]).map_err(ck)?;
-        let words = if temp > 0.0 { O_U } else { O_CAND };
+        // tudo (1,6 KB): ids, candidatos, q e os logits crus da cabeca (`last_head`)
+        let words = O_LEN;
         let rb = unsafe { std::slice::from_raw_parts_mut(self.rb.as_ptr() as *mut i32, words) };
         s.copy_dtoh_raw(rb, ob).map_err(ck)?;
         s.sync().map_err(ck)?;
@@ -529,6 +530,21 @@ impl Dflash {
                 q[i] = f32::from_bits(rb[O_Q + e * TOPK + i] as u32);
             }
             (c, q, rb[O_CIDX + e] as usize)
+        }).collect()
+    }
+
+    /// Do ultimo `propose`: por slot, os 16 candidatos da cabeca e os logits crus deles, em ordem decrescente (com a
+    /// cabeca da lista curta, os 16 maiores da lista). Para a confianca do rascunho: margem `l[0] - l[1]`, ou o softmax
+    /// sobre os 16. Com o seletor desligado e temp 0 o id proposto no slot e `ids[0]`.
+    pub fn last_head(&self) -> Vec<([u32; TOPK], [f32; TOPK])> {
+        let rb = unsafe { std::slice::from_raw_parts(self.rb.as_ptr() as *const i32, O_LEN) };
+        (0..self.last_k).map(|e| {
+            let (mut c, mut l) = ([0u32; TOPK], [0f32; TOPK]);
+            for i in 0..TOPK {
+                c[i] = rb[O_CAND + e * TOPK + i] as u32;
+                l[i] = f32::from_bits(rb[O_U + e * TOPK + i] as u32);
+            }
+            (c, l)
         }).collect()
     }
 

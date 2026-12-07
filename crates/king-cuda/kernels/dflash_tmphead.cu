@@ -1,6 +1,6 @@
-// Cabeca TEMPORARIA do drafter DFlash2 (crates/king-model/src/dflash/target.rs::LocalTarget): enquanto o alvo nao
-// expoe a dele (top-16 + logits crus de N <= 8 linhas, com a triagem do King), o output.weight Q6_K inteiro em N
-// linhas, e o top-16 em dois passos. Isolado de proposito: sai quando a cabeca do alvo chegar.
+// Cabeca do drafter DFlash2 (crates/king-model/src/dflash/target.rs::LocalTarget): top-16 + logits crus de N <= 7
+// linhas sobre uma copia propria das linhas do output.weight Q6_K (todas, ou a lista curta: as mais frequentes + as do
+// contexto, com `map` = id de cada linha), e o top-16 em dois passos.
 //
 // Q6_K re-arrumado na carga (LocalTarget::repack_q6k), 1680 B por linha de 2048, os mesmos bits do GGUF:
 //   [0, 1024)    nibbles baixos: span s (512 colunas) em s * 256, lane L em + L * 8: dois u32; o u32 h (h = 0, 1) tem no
@@ -111,8 +111,9 @@ __device__ __forceinline__ void block_top16(float* v, int* id, float* ov, int* o
     }
 }
 
-// passo 1: grid (G, n), cada bloco o top-16 de um pedaco da linha. pv/pi [n][G][16]
-extern "C" __global__ void __launch_bounds__(256) tmp_topk_a(const float* __restrict__ lg, float* pv, int* pi, int V) {
+// passo 1: grid (G, n), cada bloco o top-16 de um pedaco da linha. pv/pi [n][G][16]. `map` (ou nulo = identidade): o id
+// do token de cada linha da cabeca (lista curta); o empate continua com o menor id de token.
+extern "C" __global__ void __launch_bounds__(256) tmp_topk_a(const float* __restrict__ lg, float* pv, int* pi, int V, const int* __restrict__ map) {
     const int n = blockIdx.y, b = blockIdx.x, G = gridDim.x, t = threadIdx.x;
     const int per = (V + G - 1) / G, lo = b * per, hi = min(V, lo + per);
     float v[4]; int id[4];
@@ -121,7 +122,7 @@ extern "C" __global__ void __launch_bounds__(256) tmp_topk_a(const float* __rest
         const int i = lo + t + 256 * c;
         const bool ok = i < hi;
         v[c] = ok ? lg[(size_t)n * V + i] : NEG_INF;
-        id[c] = ok ? i : 0x7fffffff;
+        id[c] = ok ? (map ? map[i] : i) : 0x7fffffff;
     }
     block_top16<4>(v, id, pv + ((size_t)n * G + b) * 16, pi + ((size_t)n * G + b) * 16);
 }

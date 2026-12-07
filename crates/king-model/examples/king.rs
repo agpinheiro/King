@@ -327,15 +327,28 @@ fn main() -> Result<(), String> {
         // QR_VDUMP=1: acumuladores das 8 primeiras posicoes, e no primeiro bloco de cada T a primeira regiao diferente por coluna
         let vdump = std::env::var("QR_VDUMP").is_ok_and(|v| v == "1");
         let mut accs = vec![];
+        // fidelidade (Fase 1e): o top-8 dos logits inteiros (cabeca cheia) de cada passo T = 1, contra os da coluna
+        let top8 = |l: &[f32]| -> Vec<(u32, f32)> {
+            let mut t: Vec<(u32, f32)> = Vec::with_capacity(9);
+            for (i, &v) in l.iter().enumerate() {
+                if t.len() < 8 || v > t[7].1 { let p = t.partition_point(|x| x.1 >= v); t.insert(p, (i as u32, v)); t.truncate(8); }
+            }
+            t
+        };
+        let mut tops = vec![];
         for i in 0..n {
             let t = Instant::now();
             let x = m.decode(fed[i])?;
             per.push(t.elapsed().as_secs_f64() * 1e3);
             hin.push(m.head_in(0)?);
+            tops.push(top8(&m.logits()?));
             if vdump && i < 8 { accs.push(m.acc_col(0)?); }
             out.push(x);
             fed.push(x);
         }
+        let exact = m.verify_exact();
+        // empate: abaixo disso de distancia entre o 1o e o 2o logit do T = 1, trocar o argmax e diferenca de arredondamento
+        let eps: f32 = std::env::var("QR_VEPS").ok().and_then(|v| v.parse().ok()).unwrap_or(0.05);
         let med = |v: &mut Vec<f64>| { v.sort_by(f64::total_cmp); v[v.len() / 2] };
         let v1 = med(&mut per);
         println!("T=1: {n} passos, mediana {v1:.3} ms ({:.1} t/s)", 1e3 / v1);
@@ -345,6 +358,9 @@ fn main() -> Result<(), String> {
             if first2 != first { return Err(format!("T={t}: o prompt deu {first2}, antes {first}")); }
             let (mut bad_id, mut bad_h, mut per) = (0usize, 0usize, vec![]);
             let mut first_bad = None;
+            // fidelidade: |dif| dos logits no top-8 do T = 1 (max por posicao), argmax dos logits inteiros, trocas e o gap delas
+            let (mut dmax, mut dsum, mut dn, mut np, mut full_bad) = (vec![], 0f64, 0usize, 0usize, 0usize);
+            let mut miss: Vec<(usize, f32, f32)> = vec![];   // (posicao, gap top1 - top2 do T = 1, gap T = 1 entre os dois ids)
             let mut i = 0;
             // QR_VREJ=1: o ultimo rascunho de cada bloco errado de proposito: a = T - 2 e o commit desfaz a coluna T - 1.
             // QR_VREJ=2: o primeiro: a = 0 e o commit desfaz as colunas 1 .. T - 1 (o anel do QSA passa por cima das aceitas)
@@ -357,14 +373,28 @@ fn main() -> Result<(), String> {
                 let (ids, a) = m.verify(&blk, None)?;
                 m.spec_commit(a)?;   // o commit roda junto com o proximo lancamento (entra no tempo dele)
                 per.push(tt.elapsed().as_secs_f64() * 1e3);
-                if a != [t - 1, t - 2, 0][rej] { bad_a += 1; }
                 let ids: Vec<u32> = ids.iter().map(|&x| x as u32).collect();
+                // sem bit a bit, a aceitacao para antes numa troca de argmax (contada abaixo, com o gap dela)
+                let ea = [t - 1, t - 2, 0][rej];
+                if a != ea && (exact || a > ea || ids[a] == out[i + a]) { bad_a += 1; }
                 for j in 0..=a {
                     if vdump && i == 0 { println!("  T={t} coluna {j}: {}", Model::acc_first_diff(&m.acc_col(j)?, &accs[j]).unwrap_or("igual".into())); }
                     let h = m.head_in(j)?;
                     let hb = h.iter().zip(&hin[i + j]).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
                     if ids[j] != out[i + j] { bad_id += 1; }
                     if hb > 0 { bad_h += 1; }
+                    let lv = m.logits_col(j)?;
+                    let tp = &tops[i + j];
+                    let mut mx = 0f32;
+                    for &(id, v) in tp { let d = (lv[id as usize] - v).abs(); mx = mx.max(d); dsum += d as f64; dn += 1; }
+                    dmax.push(mx); np += 1;
+                    let am = lv.iter().enumerate().fold((0usize, f32::MIN), |b, (k, &v)| if v > b.1 { (k, v) } else { b }).0 as u32;
+                    if am != tp[0].0 { full_bad += 1; }
+                    if ids[j] != out[i + j] {
+                        let g2 = tp[0].1 - tp[1].1;
+                        let gx = tp.iter().find(|x| x.0 == ids[j]).map_or(f32::INFINITY, |x| tp[0].1 - x.1);
+                        miss.push((i + j, g2, gx));
+                    }
                     if (hb > 0 || ids[j] != out[i + j]) && first_bad.is_none() { first_bad = Some((i + j, hb, ids[j], out[i + j])); }
                 }
                 i += a + 1;
@@ -373,10 +403,21 @@ fn main() -> Result<(), String> {
             println!("T={t}: {} lancamentos, V({t}) mediana {vt:.3} ms = {:.2} x T=1; ids diferentes {bad_id}, entradas da cabeca diferentes {bad_h} de {i}{}{}", per.len(), vt / v1,
                      if bad_a > 0 { format!("; aceitacao errada em {bad_a} blocos") } else { String::new() },
                      first_bad.map_or(String::new(), |(p, hb, a, b)| format!("; primeira na posicao {p} ({hb} de 2048 floats, id {a} contra {b})")));
-            res.push((t, vt, bad_id + bad_h + bad_a));
+            dmax.sort_by(f32::total_cmp);
+            let q = |f: f64| dmax.get(((dmax.len() as f64 - 1.0) * f).round() as usize).copied().unwrap_or(0.0);
+            let fora = miss.iter().filter(|x| x.2 >= eps).count();
+            println!("  fidelidade T={t}: {np} posicoes; argmax igual {}/{np} ({:.3}%), dos logits inteiros {}/{np}; |dif| no top-8 do T=1: media {:.4}, max por posicao p50 {:.4} p99 {:.4} max {:.4}",
+                     np - bad_id, 100.0 * (np - bad_id) as f64 / np.max(1) as f64, np - full_bad, dsum / dn.max(1) as f64, q(0.5), q(0.99), q(1.0));
+            if !miss.is_empty() {
+                let mut g: Vec<f32> = miss.iter().map(|x| x.2).collect(); g.sort_by(f32::total_cmp);
+                println!("  trocas de argmax: {} (gap no T=1 entre os dois ids: {}; {fora} com gap >= {eps}); primeiras: {}", miss.len(),
+                         g.iter().map(|v| format!("{v:.3}")).collect::<Vec<_>>().join(" "),
+                         miss.iter().take(8).map(|(p, g2, gx)| format!("pos {p} gap12 {g2:.3} gap {gx:.3}")).collect::<Vec<_>>().join(", "));
+            }
+            res.push((t, vt, if exact { bad_id + bad_h + bad_a } else { bad_a + fora }));
         }
         println!("V(T) ms: {}", res.iter().map(|(t, v, _)| format!("V({t}) {v:.3}")).collect::<Vec<_>>().join("  "));
-        if res.iter().any(|r| r.2 > 0) { return Err("verificacao diferente do passo T = 1".into()); }
+        if res.iter().any(|r| r.2 > 0) { return Err(if exact { "verificacao diferente do passo T = 1".into() } else { format!("verificacao: troca de argmax fora do empate (gap >= {eps}) ou aceitacao errada") }); }
         return Ok(());
     }
 
@@ -422,7 +463,22 @@ fn main() -> Result<(), String> {
                  p.len(), n as f64 / t1, t2, n as f64 / t2, t1 / t2);
         println!("{}", sp.pol.summary());
         if let Some(d) = &sp.dfl { println!("DFlash2: {} MiB de VRAM, {} MiB livres; custo medio {:.2} ms/rascunho", d.vram >> 20, d.free >> 20, sp.pol.d_cost); }
-        match d { None => println!("tokens identicos ao T = 1 ({n})"), Some(i) => return Err(format!("especulativo diferente do T = 1 no token {i}: {} contra {}", out[i], base[i])) }
+        match d {
+            None => println!("tokens identicos ao T = 1 ({n})"),
+            Some(i) if m.verify_exact() => return Err(format!("especulativo diferente do T = 1 no token {i}: {} contra {}", out[i], base[i])),
+            Some(i) => {
+                // sem bit a bit: a primeira divergencia tem de ser um empate. Os logits do T = 1 naquele passo (refeito ate la)
+                let same = base.iter().zip(&out).filter(|(a, b)| a == b).count();
+                let mut x = pre(&mut m, &mut sp)?;
+                for k in 0..i { x = m.decode(base[k])?; }
+                if x != base[i] { return Err(format!("T = 1 refeito deu {x} no token {i}, antes {}", base[i])); }
+                let l = m.logits()?;
+                let mut v: Vec<f32> = l.clone(); v.sort_by(|a, b| b.total_cmp(a));
+                let (g12, gx) = (v[0] - v[1], l[base[i] as usize] - l[out[i] as usize]);
+                println!("primeira divergencia no token {i} de {n} ({} contra {}): gap no T = 1 entre os dois {gx:.4} (1o - 2o {g12:.4}); {same}/{n} posicoes iguais ({:.1}%)",
+                         out[i], base[i], 100.0 * same as f64 / n as f64);
+            }
+        }
         return Ok(());
     }
 

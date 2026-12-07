@@ -345,8 +345,9 @@ impl<'g> Model<'g> {
         self.vram_mark("S6: modulo e scratch");
         let free = self.free_vram()?;
         let x8r = std::env::var("QR_S6_X8R").map_or(true, |v| v != "0");
-        let flags = x8r as i32 | (ev("QR_S6_X8C") as i32) << 1 | (ev("QR_S6_PERT") as i32) << 2 | ((q4 && kv0.rot) as i32) << 3 | (qsa as i32) << 4;
-        eprintln!("King Engine (S6): {} SMs ({NWK} donos + {} aux, {} com o shared expert); copias por colunas {} MiB; VRAM livre {} MiB; KV {:?}; flags {flags} (1 = linhas Q8_0 em int8, 2 = colunas, 4 = atrasos, 8 = rotacao, 16 = QSA); cabeca {}; verificacao {}",
+        let flags = x8r as i32 | (ev("QR_S6_X8C") as i32) << 1 | (ev("QR_S6_PERT") as i32) << 2 | ((q4 && kv0.rot) as i32) << 3 | (qsa as i32) << 4
+            | (std::env::var("QR_VERIFY_EXACT").is_ok_and(|v| v == "1") as i32) << 7;
+        eprintln!("King Engine (S6): {} SMs ({NWK} donos + {} aux, {} com o shared expert); copias por colunas {} MiB; VRAM livre {} MiB; KV {:?}; flags {flags} (1 = linhas Q8_0 em int8, 2 = colunas, 4 = atrasos, 8 = rotacao, 16 = QSA, 128 = verificacao bit a bit); cabeca {}; verificacao {}",
                   ly.nsm, ly.nsm - NWK, ly.nsh(), cols.iter().map(|b| b.bytes).sum::<usize>() >> 20, free >> 20, kv0.ty,
                   if hs.is_some() { "com triagem (planos de 4 + 1 bits, 337 MiB)" } else { "cheia" },
                   vb.as_ref().map_or("desligada (QR_S6_VER=0)".to_string(), |v| format!("de ate {NCMAX} colunas ({} MiB{})", (v.bytes() + (NCMAX - 1) * CW * 4) >> 20, if q4 { ", so acima de 2048 com KV q4_0" } else { "" })));
@@ -688,6 +689,22 @@ impl Model<'_> {
         self.s.sync().map_err(e)?;
         Ok(x)
     }
+
+    /// Depuracao (`king --vcheck`): os logits inteiros (cabeca cheia, Q6_K exato) da coluna `j` do ultimo lancamento,
+    /// sobre a entrada da cabeca que ficou no acumulador dela. Nao mexe no estado nem no commit pendente.
+    pub fn logits_col(&self, j: usize) -> Res<Vec<f32>> {
+        let k = self.fast.as_ref().and_then(|f| f.s6.get()).ok_or("logits_col: sem King Engine")?;
+        if j > 0 && k.vb.is_none() || j >= NCMAX { return Err(format!("logits_col: coluna {j}")); }
+        let h = k.hcol.replace(j);
+        self.head_stale.set(true);
+        let r = self.logits();
+        k.hcol.set(h);
+        self.head_stale.set(true);
+        r
+    }
+
+    /// Verificacao bit a bit (QR_VERIFY_EXACT=1): as colunas com as contas do passo T = 1; sem ela, o caminho rapido.
+    pub fn verify_exact(&self) -> bool { self.fast.as_ref().and_then(|f| f.s6.get()).is_some_and(|k| k.flags & 128 != 0) }
 
     /// Depuracao (`king --vcheck` com QR_VDUMP=1): a regiao de acumuladores inteira da coluna `j`, (NLAY + 1) x LW u32.
     pub fn acc_col(&self, j: usize) -> Res<Vec<u32>> {

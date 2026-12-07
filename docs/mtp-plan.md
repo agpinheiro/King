@@ -1151,6 +1151,111 @@ com sondas de k = 1).
 - V(1) da tabela e o curto (4,75); no fundo o T = 1 e ~5,6 e o `observe_v` so mede T >= 2, entao no fundo a
   politica superestima o que o T = 1 rende e fica um pouco conservadora. Medir o T = 1 online seria o proximo passo se o fundo pedir.
 
+### Fase 1e: verificacao em tensor cores (sem bit a bit) (2026-12-07, branch `ke-mma`): **V(4) fundo 13,29 -> 13,23 ms; o MoE nao e a alavanca**
+
+Objetivo: um caminho de verificacao rapido, sem exigir bit a bit nas colunas, dentro do lancamento S6, como padrao,
+com o caminho exato atras de `QR_VERIFY_EXACT=1`. Alvo: V(4) fundo (q4_0, ctx 32768, deep-edit 29k) de 13,37 para
+8 a 9 ms. **Nao foi alcancado.** O que entrou e bit a bit (a flag 128 existe e o `--vcheck`/`--spec` mudam de regra com
+ela, mas nenhum kernel relaxado entrou), e o diagnostico abaixo mostra que o MoE da verificacao, que ja roda em tensor
+cores desde a Fase 0b (`rowsm<23,NC,4>` e `downd<NC>`, mma.sync m16n8k32 s8/u8), nao e limitado por bytes.
+
+**Decisao e criterios (prontos para um kernel relaxado).** Sem bit a bit, a regra passa a ser:
+- `king --vcheck`: logits de cada coluna (`Model::logits_col`) contra o T = 1 em >= 2000 posicoes: |dif| no top-8 do
+  T = 1 (media, p50, p99, max), argmax nos logits inteiros, e cada troca de argmax com o gap top1 - top2 do T = 1; so e
+  erro uma troca com gap >= `QR_VEPS` (0,05) ou uma aceitacao que nao bate com os ids. Com a flag 128 volta o bit a bit.
+- `king --spec`: na primeira divergencia, o gap no T = 1 entre os dois tokens e a fracao de posicoes iguais (com a
+  flag 128, divergir continua sendo erro).
+- Golden >= 905/1000, PPL no ruido de 2,3597, `server-check.py` com `KING_SPEC=1`, lei do sampling (aceita se a amostra
+  da coluna == rascunho, RNG anda por token emitido) e rollback (`QR_VREJ` 0/1/2) como antes.
+
+**O que mudou (bit a bit)**
+- `s6.cu`: prefetch L2 das linhas de q da camada (NC > 1) no ponto do pref; fase A da atencao das NC colunas em paralelo
+  (q/k/v das NC colunas juntos em S, rms em bm[2j], escala e rope num passe, K/V q4_0 de cada coluna num warp); o q ja
+  processado (norm, rope, Hadamard) vai para a area de scores livre no caminho longo e o `attn_gqa_part` recebe `QP`
+  (pula rms/escala/rope/fwht por coluna).
+- `s6.rs`: flag 128 (`QR_VERIFY_EXACT=1`), `logits_col(j)`, `verify_exact()`. `king.rs`: fidelidade no `--vcheck` e a
+  divergencia no `--spec`.
+
+**Fidelidade** (bit a bit: todas as linhas com 0 ids diferentes, 0 entradas da cabeca diferentes, |dif| 0,0000 e
+argmax igual em 100 %, logo nenhuma troca de argmax para medir gap)
+
+| workload | T | posicoes | argmax igual | \|dif\| max |
+|---|---|---|---|---|
+| curto (f16, ctx 4096) | 2, 4, 8 | 2000 cada | 100 % | 0 |
+| fundo deep-edit (q4_0, ctx 32768, QSA) | 2, 4, 8 | 2000 cada | 100 % | 0 |
+| long2k (f16, ctx 8192) | 2, 4, 8 | 2000 cada | 100 % | 0 |
+| fundo, `QR_VREJ=1` / `2` | 4 | 597 cada | 100 % | 0 |
+| curto, `QR_VREJ=2` | 4 | 597 | 100 % | 0 |
+
+**V(T) antes/depois** (`--vcheck 2,3,4,6,8`, 240 passos, ms, media de 2 rodadas intercaladas; base = `main` 5be5519;
+GPU com o desktop em 1300-1440 MiB, nao a limpa de ~900)
+
+| | V(2) | V(3) | V(4) | V(6) | V(8) |
+|---|---|---|---|---|---|
+| fundo, base | 9,285 | 11,232 | 13,288 | 17,348 | 21,016 |
+| fundo, Fase 1e | 9,334 | 11,254 | 13,233 | 17,231 | 20,684 |
+| curto, base | 8,245 | 9,711 | 11,337 | 14,476 | 17,031 |
+| curto, Fase 1e | 8,341 | 9,784 | 11,150 | 14,246 | 16,710 |
+
+-0,4 a -1,9 % de T = 4 para cima, +0,2 a +1,2 % em T = 2/3 (a fase A em paralelo e o prefetch das linhas de q nao pagam
+com 2 colunas). `Cost::measured` ficou como estava: a diferenca esta no ruido do proprio laco (`observe_v`).
+
+**T = 1, A/B intercalado** (`--bench 300`, mediana us/token, 3 rodadas): fundo (deep-edit pelo prefill, q4_0) base
+5444 / 5437 / 5433, Fase 1e 5448 / 5431 / 5448; curto (ctx 1024) base 4774 / 4776 / 4784, Fase 1e 4816 / 4766 / 4770.
+Empate. Golden 906/1000; PPL 2,3597 (ctx 4096, 4 chunks), igual.
+
+**Especulativo, lookup** (`king --spec`, base e Fase 1e intercalados; tokens identicos ao T = 1 nos 6)
+
+| workload | base | Fase 1e | aceitos, tokens/passo (Fase 1e) |
+|---|---|---|---|
+| `edit` | 329,4 t/s (1,63x) | 332,5 (1,65x) | 99 %, 7,20 |
+| `rust` | 252,1 (1,25x) | 251,8 (1,26x) | 94 %, 6,13 |
+| `new` | 205,5 (1,02x) | 205,1 (1,00x) | 50 %, 1,86 |
+| `deep-edit` | 327,7 (1,85x) | 337,2 (1,85x) | 100 %, 7,43 |
+| `deep-explain` | 180,0 (1,04x) | 177,4 (1,01x) | 33 %, 1,86 |
+| `deep-new` | 191,8 (1,05x) | 190,9 (1,05x) | 57 %, 3,24 |
+
+DFlash2 sozinho, lookup + DFlash2 e o king-server (q4_0, ctx 131072) nao foram rodados: com o kernel bit a bit e V(T)
+no ruido, os numeros seriam os da Fase 1d / Politica; ficam para quando um MoE ou misturador novo entrar.
+
+**Perfil, V(4) fundo contra T = 1** (`QR_S6_PROF=1`, us por token, media dos donos): GDN +4400, atencao +2690. MoE:
+G 47,7 us/camada (T = 1: 18,5), D 35,8 (T = 1: 8,0), com uma uniao de ~21 experts. HC (combine, hc_down, hc_up,
+difusao) ~+1,7 ms; atencao QSA das 4 colunas (scores + softmax/V) 1540 contra 502 da atencao inteira do T = 1;
+cabeca +0,49 ms.
+
+**Diagnostico do MoE (o achado desta fase).** Com uma flag de diagnostico (revertida) todos os experts da uniao
+apontavam para o mesmo expert, entao os pesos de G e D vinham do L2 (ids errados, so para tempo). nsys, 20 lancamentos
+V(4) fundo: `s6_run_long_q4_4` **12022 -> 11289 us (-733 us, -6 %)**; no perfil G 48,0 -> 39,1 us/camada e D 35,5 ->
+25,1. O V(T) do relogio nao muda (13,29 -> 13,24), mas porque a cabeca com triagem ficou mais cara com o estado lixo
+(1035 linhas Q6_K reavaliadas por passo contra 1,6; `s6_hscr_v4` 797 -> 1514 us). Logo:
+- **Bytes de DRAM do MoE valem no maximo ~0,73 ms do V(4).** Mesmo de graca, G + D ficam em ~64 us/camada (2,6 ms por
+  lancamento) contra ~38 us do piso de banda da uniao: ~77 % do tempo do MoE e epilogo (escala por sub-bloco de 32 do
+  IQ4_XS / Q4_K, `iq4_lut`, d_x por coluna, FMAs por (linha, coluna)), troca pela smem, arvore de somas, barreiras e
+  a espera do D pelo G (`poll_g`), nao o mma nem a banda.
+- O mma.sync ja esta la; tirar o int8 por f16 nao muda a conta: o epilogo por sub-bloco e que e caro, e ele existe nos
+  dois. Um caminho relaxado que ganhe teria de **dobrar a escala no peso** (desquantizar w = d (ls - 32) lut[q] para
+  f16 uma vez e acumular em f32 a linha inteira, sem epilogo por sub-bloco) e ainda assim o teto e ~1 ms em V(4).
+- `cp.async` para a smem em G (a sugestao da Fase 1b) nao resolve o que sobra: na fase G so ha ~15 KB livres na smem
+  (hcb entre as tabelas e o X), menos que meia unidade (34,8 KB), e o que falta nao sao bytes em voo.
+
+**Invariantes:** 0 warnings; `cargo test --release --workspace` verde (com KING_MODEL); vcheck bit a bit acima;
+`--spec` identico ao T = 1 nos 6 workloads com lookup; golden 906/1000; PPL 2,3597. `server-check.py` com
+`KING_SPEC=1` nao foi rodado nesta fase (o servidor nao mudou e o kernel e bit a bit).
+
+**O que falhou (revertido)**
+- Prefetch L2 do hc (stage_l2): V(4) 13,37 -> 13,59.
+- Pular as reds das colunas extras (hack, so para medir): 13,72; o tempo das reds vira espera em outra barreira.
+- Empacotar 2 colunas num red u64 de ponto fixo: rejeitado sem medir (estouro de faixa corromperia tokens).
+- Fundir a atencao das colunas num passe: limitado pela smem (q8 de 8 KB por coluna).
+
+**Conclusao e proximo passo.** Nenhum trecho sozinho segura o V(4): o lancamento e uma cadeia de centenas de esperas
+de grade com trabalho por coluna em cada uma, e o que se tira de um trecho reaparece em espera no seguinte. Os ~4 ms entre
+o V(4) atual e o alvo de 8-9 ms estao espalhados: atencao das colunas (~1 ms acima de uma leitura do KV por coluna),
+HC (~1,7 ms), epilogo do MoE (~1 ms no maximo) e cabeca (~0,5 ms). O proximo passo util e reestruturar, nao ajustar:
+(1) MoE com a escala dobrada no peso em f16 (relaxado, atras da flag 128) para cortar o epilogo; (2) HC das NC colunas
+com menos reducoes de grade; (3) atencao QSA das colunas lendo o KV uma vez para as NC (hoje cada coluna faz o seu
+`ix_select` e o seu passe). Cada um com o criterio de fidelidade acima.
+
 ### Fase 2 — MTP n=1 greedy no `king` CLI (3–4 dias). **Primeiro marco útil.**
 
 - Carregar o `blk.40` do GGUF principal. Q5_K por linhas usa o leitor que já existe. Os tensores lidos por colunas

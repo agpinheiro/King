@@ -927,6 +927,117 @@ DFlash2 nao medido: V(4) no fundo segue acima de 10 ms (14,1).
 - **Gate:** V(4) 11,2 (curto) e 14,1 (fundo) contra 9,5. No curto faltam ~1,7 ms: o MoE (G + D ~3 ms em V(4), ~1,6
   acima do ideal de banda) e o misturador sao o que sobra fora da atencao.
 
+### Fase 1d: atencao das T colunas (2026-12-07, branch `ke-attn`): **V(4) fundo 14,25 -> 13,37 ms, T = 1 fundo -3,2 %**
+
+Objetivo: cortar o custo da atencao da verificacao no caminho longo (KV q4_0, pos > 2048, QSA top-512, rotacao de
+Hadamard), que na Fase 1c era ~54 us por coluna por camada de atencao e crescia linear em T. Resultado: no fundo
+(deep-edit, 29k) V(4) 14,25 -> 13,37 ms (-6,2 %) e V(8) 22,64 -> 21,12 (-6,7 %). O T = 1 fundo tambem cai, de 5,61 para
+5,43 ms (-3,2 %). O curto (f16) nao muda. Bit a bit igual ao T = 1 em tudo. A maior parte do ganho vem do V q4_0 em
+`uint4`, o experimento A da `ke-vt2`, que vale tambem no T = 1. As colunas numa chamada so tiram 0,15 a 0,45 ms a mais.
+
+**O que mudou (so `kernels/s6.cu`, so a atencao longa)**
+
+- **`attn_gqa_part` (KQ): V q4_0 num `uint4` por lane.** Antes, cada thread fazia 32 cargas de 1 byte (o byte dos
+  nibbles da sua dim, uma por posicao da rodada). Agora a lane b traz os 16 B do bloco q4_0 da posicao hv + 2b, junto
+  com a escala, num pedido por warp. No P*V a palavra certa vem por `__shfl`. O valor dequantizado e o mesmo, entao a
+  numerica nao muda. E o `logs/vt2/attn-expA.diff` da Fase 1c, sem mudanca. Vale para o T = 1 e para as colunas.
+- **`qsa_nc<NC>` + `attn_nc_part<KQ, NC>`:** substituem o laco de NC chamadas a `attn_gqa` no caminho longo da
+  verificacao. Cada coluna faz as mesmas contas do T = 1 (mesmo `ix_norm_rope`, `ix_pool`, expressao de score,
+  `ix_select` e `attn_gqa_part`/`attn_gqa_comb`, com a mesma fatia w da lista de celulas). O que passa a ser uma vez para
+  as NC colunas:
+  - uma espera do indexer por coluna, todas em paralelo (NC threads);
+  - um passe pelos pools do PK com NC produtos por pool, cada pool lido uma vez. Os pools que as proprias colunas
+    fecham saem de uma copia local do anel em smem (`S + 6208`); o SM 0 so grava anel e PK depois da barreira;
+  - uma barreira de grade `OCH + 40`, em vez de NC;
+  - as 8 NC esperas de q (OCG) em paralelo;
+  - uma barreira entre os 32 SMs da cabeca kv, em vez de NC.
+  A smem usada e so a cauda livre de `S` (5632..6472 floats) mais `xp`/`x64`, como no `attn_gqa`.
+- O perfil (`QR_S6_PROF_VER`) passa a separar a atencao longa da verificacao: "espera do grupo" = espera + fase A + EKV,
+  "scores" = QSA das NC colunas, "softmax + V" = parciais + juncoes.
+
+**V(T) antes/depois** (`king --vcheck 2,3,4,6,8`, 240 passos, ms, mediana de 2 a 4 rodadas intercaladas na GPU limpa,
+~1000 MiB; base = `main` bd9a199, so o `s6.cu` difere)
+
+| | V(2) | V(3) | V(4) | V(6) | V(8) | T = 1 |
+|---|---|---|---|---|---|---|
+| **fundo (deep-edit, q4_0, ctx 32768), base** | **9,80** | **11,93** | **14,25** | **18,74** | **22,64** | 5,63 |
+| fundo, so o V em `uint4` | 9,42 | 11,45 | 13,53 | 17,78 | 21,58 | 5,43 |
+| **fundo, Fase 1d** | **9,34** | **11,25** | **13,37** | **17,47** | **21,12** | 5,43 |
+| curto (f16, ctx 4096), base | 8,23 | 9,65 | 11,21 | 14,37 | 16,98 | 4,78 |
+| curto, Fase 1d | 8,23 | 9,64 | 11,26 | 14,37 | 17,02 | 4,78 |
+
+Rodadas no fundo, V(4): base 14,252 / 14,286 / 14,243 / 14,254; so `uint4` 13,499 / 13,558; Fase 1d 13,355 / 13,383 /
+13,455 / 13,345. V(8): base 22,44 / 22,68 / 22,63 / 22,64; Fase 1d 21,00 / 21,09 / 21,15 / 21,15. A meia profundidade
+(long2k, ~2,6k posicoes) a Fase 1d da V(4) 12,59 e V(8) 19,54. V(4)/T = 1 no fundo: 2,53 -> 2,46.
+
+**Perfil da atencao, V(4) fundo** (`QR_S6_PROF=1 QR_S6_PROF_VER=1`, us por lancamento, media dos 64 donos, as 10
+camadas de atencao)
+
+| trecho | base | Fase 1d |
+|---|---|---|
+| espera do grupo (base: so a espera; 1d: espera + fase A + EKV) | 11 | 200 |
+| QSA das 4 colunas (indexer, pools, scores, barreira, 4 selecoes) | (dentro da linha de baixo) | 759 |
+| parciais + juncoes das 4 colunas (base: `attn_gqa` inteiro x 4) | 2154 | 847 |
+| attn_output por colunas | 186 | 194 |
+| **atencao: espera + QSA + parciais + juncoes** | **2164** | **1806** |
+| camadas de atencao, total | 4838 | 4331 |
+| lancamento inteiro | 13765 | 12884 |
+
+Por coluna e por camada, a cadeia da atencao foi de ~54 us para ~45 us (QSA ~19, parciais + juncao ~21, fase A + espera
+~5). Os experimentos de remocao abaixo (feitos antes do V em `uint4`) separam o custo de cada coluna alem da primeira:
+`ix_select` ~10 us, `attn_gqa_part` ~19 us, `attn_gqa_comb` ~2 us por coluna por camada. O V em `uint4` tirou ~4 us de
+cada parcial (parciais + juncoes 998 -> 847 us por lancamento).
+
+**Especulativo antes/depois** (`king --spec`, politica da `ke-pol`, merge de main bf80e3e; duas rodadas intercaladas, t/s
+e o fator sobre o T = 1 da mesma rodada; tokens identicos ao T = 1 em todos)
+
+| workload | base | Fase 1d |
+|---|---|---|
+| deep-edit (q4_0, 29k) | 316,8 / 318,9 (1,78x) | **342,4 / 341,8 (1,86x)**, +7,6 % |
+| deep-explain | 175,4 / 175,4 (0,98x) | 182,3 / 182,4 (0,99x), +3,9 % |
+| deep-new | 186,6 / 187,5 (1,05x) | 194,0 / 194,3 (1,05x), +3,8 % |
+| edit (f16, 1,4k) | 329,5 / 330,2 (1,64x) | 330,0 / 330,2 (1,64x) |
+| rust | 253,0 / 252,9 (1,26x) | 254,0 / 253,0 (1,26x) |
+| new | 206,0 / 208,1 (1,02x) | 207,4 / 207,7 (1,02x) |
+
+No fundo o T = 1 mais rapido levanta os tres workloads (~+3,5 %), e o deep-edit, que verifica 6 a 7 tokens por passo,
+ganha o dobro disso. O curto nao passa pelo codigo novo e fica igual.
+
+**T = 1, A/B intercalado** (`--bench 300`, mediana em us): fundo (deep-edit, q4_0, `QR_BENCH_PF=1`) base 5607 / 5614,
+Fase 1d 5433 / 5420 (-3,2 %); nas rodadas do vcheck, base 5,582 / 5,615 / 5,637 / 5,645 ms, Fase 1d 5,407 / 5,450 /
+5,428 / 5,445. Curto (ctx 4096) base 4781 / 4797, Fase 1d 4777 (a segunda rodada, 5330, pegou interferencia na GPU: o
+`new` da mesma rodada caiu para 38,9 t/s). Nas rodadas do vcheck curto, base 4,787 / 4,775 ms, Fase 1d 4,776 / 4,784.
+O `s6_run_long` melhora; o `s6_run` (curto) nao muda.
+
+**Invariantes:**
+
+- vcheck 0 ids e 0 entradas da cabeca diferentes no fundo (QR_VREJ 0, 1, 2), no curto (0, 1, 2) e em long2k (0);
+- `--spec` identico ao T = 1 nos 6 workloads;
+- ids greedy T = 1 iguais a `logs/moe/ids-main.json` no curto e aos do `main` no fundo (300 tokens, deep-edit);
+- golden 906/1000; PPL ctx 4096 2,3597 (8188 tokens);
+- 0 warnings; `cargo test --release --workspace` verde.
+
+DFlash2 nao medido: V(4) no fundo segue acima de ~12 ms (13,4).
+
+**O que falhou, ou nao deu o que se esperava**
+
+- **Colunas numa chamada sem o V em `uint4`** (sobre 71b15a7): V(4) fundo 15,43 -> 14,83 ms (-4 %). Tirar as esperas e
+  barreiras por coluna (NC esperas do indexer, NC barreiras OCH + 40, NC x 8 esperas de q, NC barreiras de cabeca kv)
+  rende pouco, porque elas ja mediam perto de zero. Sobre o `uint4`, o que sobra e 13,53 -> 13,37 (V(4)) e 21,58 ->
+  21,12 (V(8)).
+- **Teto da atencao das colunas alem da primeira**, medido com experimentos de remocao (flags temporarias, numerica
+  errada de proposito, descartados). Com selecao so na coluna 0 (as outras copiam a lista dela), parciais so na
+  coluna 0 e juncao so na coluna 0, V(4) cai apenas 14,76 -> 14,22 ms (perfilado), embora a atencao perfilada caia de
+  ~1930 para ~1180 us. Mesmo uma atencao de graca para as colunas 1..3 tiraria so ~0,5 ms de V(4): a cadeia das
+  colunas extras ja se sobrepoe em parte aos outros SMs (aux e GDN). O que resta de V(4) no fundo esta fora da
+  atencao (MoE, misturador, cabeca).
+- **Selecao em uniao / K-V lidos uma vez para as T colunas:** as selecoes top-512 das colunas diferem (cada coluna tem
+  o seu q e mais um pool), e a fatia w de cada SM vem da lista ordenada da coluna. Uma selecao unica ou uma particao
+  comum muda a ordem das somas e quebra o bit a bit com o T = 1. Nao tentado. A `ke-vt2` ja tinha medido que as colunas
+  em pipeline nao ajudam (+0,3 ms).
+- Um `globaltimer` lido dentro das funcoes `__noinline__` saia ~0, e a causa nao foi confirmada. O perfil por trecho
+  usa os carimbos `ST()` do corpo, como o resto do S6.
+
 ### Politica: exploracao de k (2026-12-07, branch `ke-pol`): **contrafactual no lookup, k do DFlash2 adaptativo**
 
 O problema (visto na Fase 1c): com o V(T) mais barato o `edit` curto caiu de 294 para 272 t/s e passou a rascunhar

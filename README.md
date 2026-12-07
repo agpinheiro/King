@@ -98,8 +98,11 @@ Requisitos: RTX 3090 (`sm_86`; a RTX 5090, `sm_120`, compila e carrega, mas não
 Windows 11 com MSVC ou Linux com gcc. O `build.rs` chama o `nvcc` e gera os cubins. O King Engine é o padrão e usa um bloco
 cooperativo por SM do dispositivo, com no mínimo 65 SMs; numa placa com menos o `king` avisa e roda o CUDA graph.
 
-**Modelo suportado: só o `Qwen4-35B-A3B-UD-IQ4_XS`** (os dois shards do GGUF da Unsloth). O King não é um runner
-genérico de GGUF:
+**Modelo suportado: só o `Qwen4-35B-A3B-UD-IQ4_XS`** da Unsloth, os dois shards da pasta
+[`UD-IQ4_XS`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-IQ4_XS) de
+[unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (32 GB no total:
+`-00001-of-00002.gguf`, 20,5 GB, com os pesos; `-00002-of-00002.gguf`, 11,5 GB, com a tabela PLE, que fica no host).
+O King não é um runner genérico de GGUF:
 
 - **Arquitetura:** só `qwen4exp` (o Qwen4-35B-A3B); outros modelos não carregam.
 - **King Engine (o padrão, os números acima):** é escrito para o layout de tipos deste arquivo, tensor por tensor

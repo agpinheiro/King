@@ -579,7 +579,12 @@ hi<|im_end|>
         eos: tok.decode(&[eos]),
     });
     // KING_SPEC=1: decodificacao especulativa (f16 em qualquer posicao, q4_0 so acima de 2048; um bloco que cruzaria 2048 vira T = 1)
-    let spec = if std::env::var("KING_SPEC").is_ok_and(|v| v == "1") {
+    // Configuracao que nao sabe verificar T colunas (p. ex. QR_S6_NSM < 82 na 3090): avisa e fica no T = 1, nunca falha o pedido
+    let spec_ok = std::env::var("KING_SPEC").is_ok_and(|v| v == "1") && match m.verify_supported() {
+        Ok(()) => true,
+        Err(e) => { eprintln!("especulativo: desligado ({e}); decodificando com T = 1"); false }
+    };
+    let spec = if spec_ok {
         let dfl = Dfl::load(&mut m, &model)?;
         let sp = Spec::new(dfl)?;
         eprintln!("especulativo: fontes {:?}{}", sp.mode, if sp.dfl.is_some() { " (com DFlash2)" } else { "" });

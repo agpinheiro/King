@@ -481,6 +481,21 @@ impl<'g> Model<'g> {
         Ok(id[0] as u32)
     }
 
+    /// Confere na carga se esta configuracao sabe verificar T colunas (King Engine, x int8 nas linhas Q8_0, x f32 nas
+    /// colunas Q8_0, NSH aux no shared expert, cabeca com triagem, algum `s6_run{,_long}{T}`), para o chamador desligar a
+    /// especulacao em vez de falhar no primeiro `verify`. Os mesmos testes do `verify`, sem posicao.
+    pub fn verify_supported(&mut self) -> Res<()> {
+        let fw = self.fast.as_ref().ok_or("sem caminho rapido")?;
+        if fw.mk_level() != 2 { return Err("so com o King Engine".into()); }
+        if fw.s6.get().is_none() { let k = self.s6_build(fw)?; let _ = fw.s6.set(k); }
+        let k = fw.s6.get().unwrap();
+        if k.flags & 3 != 1 { return Err("precisa de QR_S6_X8R ligado e QR_S6_X8C desligado".into()); }
+        if k.ly.nsh() < NSH { return Err(format!("precisa de {NSH} aux no shared expert (82 SMs na 3090; QR_S6_NSM reduz)")); }
+        if k.hs.is_none() { return Err("precisa da cabeca com triagem (QR_HEAD=screen)".into()); }
+        if k.vb.is_none() || !k.fv.iter().chain(k.fvl.iter()).any(|f| f.is_some()) { return Err("sem kernels de verificacao".into()); }
+        Ok(())
+    }
+
     /// Verificacao de `toks.len()` colunas (NCS) num lancamento: a coluna j consome `toks[j]` na posicao `tokens.len() + j`
     /// e escolhe o id dela: o argmax dos logits (o id que o passo T = 1 daria ali) ou, com `samp`, o sorteio da GPU com
     /// `samp[j]` (o uniforme e a penalidade daquele token). Devolve (ids, a): `toks[1..]` sao rascunhos e `a` quantos

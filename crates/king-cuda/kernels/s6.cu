@@ -222,7 +222,10 @@ __device__ __forceinline__ float q6q(const u8* tile, int row, int p, const float
     return acc;
 }
 // q6q de NC colunas (x da coluna j em xu + j xs): o tile decodificado uma vez, as mesmas contas por coluna
-template <int NC> __device__ __forceinline__ void q6qn(const u8* tile, int row, int p, const float* xu, int xs, float* out) {
+// P: x no layout permutado LOP (grupos de 4 floats da metade n = 1 com o bit 1 trocado): as 4 quartas p de um warp leem
+// bancos distintos (sem P, 128 n + 16 cc cai em 2 grupos de bancos). Mesmos valores, mesma conta.
+#define LOP(i) ((i) ^ ((((i) >> 7) & 1) << 3))
+template <int NC, bool P = false> __device__ __forceinline__ void q6qn(const u8* tile, int row, int p, const float* xu, int xs, float* out) {
     const int n = p >> 1, cc = p & 1;
     const u32* A_ = (const u32*)(tile + (4 * n + cc) * 512 + row * 16); const u32* B_ = (const u32*)(tile + (4 * n + 2 + cc) * 512 + row * 16);
     const u32* h_ = (const u32*)(tile + (8 + p) * 512 + row * 16); const u32* sc = (const u32*)(tile + 12 * 512 + row * 16);
@@ -243,7 +246,7 @@ template <int NC> __device__ __forceinline__ void q6qn(const u8* tile, int row, 
 #pragma unroll
         for (int j = 0; j < NC; j++)
 #pragma unroll
-            for (int k = 0; k < 4; k++) a[j][k] = dot4a(q[k], ld4(xu + j * xs + 128 * n + 32 * k + 16 * cc + 4 * w), B0 + 32.f, a[j][k]);
+            for (int k = 0; k < 4; k++) a[j][k] = dot4a(q[k], ld4(xu + j * xs + (P ? LOP(128 * n + 32 * k + 16 * cc + 4 * w) : 128 * n + 32 * k + 16 * cc + 4 * w)), B0 + 32.f, a[j][k]);
     }
 #pragma unroll
     for (int j = 0; j < NC; j++) {
@@ -1271,6 +1274,7 @@ __device__ __forceinline__ void s6_body(const Cfg& C) {
     // imagens int8 de x das colunas (layout do xi8) ficam na regiao do hc_up, em X + j ZS: o hc_up da proxima mistura so
     // entra la depois que o misturador as consumiu.
     [[maybe_unused]] constexpr size_t CW = (size_t)(NLAY + 1) * LW; [[maybe_unused]] constexpr int ZS = 2720;
+    [[maybe_unused]] constexpr int XC = 4 * 36;   // NC > 1: la da coluna j no combine em x64 + j XC + 36 s (sem conflito de banco entre os s)
     float* Rx = (float*)(smem + SMEM); [[maybe_unused]] u8* X = hcb + HCD;
     [[maybe_unused]] auto RL = [&](int j) { return j ? Rx + (j - 1) * 136 : Rl; };
     [[maybe_unused]] auto SCj = [&](int j) { return j ? Rx + (j - 1) * 136 + 128 : sc; };
@@ -1390,7 +1394,7 @@ __device__ __forceinline__ void s6_body(const Cfg& C) {
                         const float y = (L || mix) ? unfx(__ldcg((const u64*)(mix ? Aj + OY : Aj - LW + OZ) + eb * 32 + lane)) : 0.f;
                         for (int s = 0; s < 4; s++) {
                             const float r = (L || mix) ? FMA(y, sj[WC + s], Rj[s * 32 + lane]) : Rj[s * 32 + lane];
-                            Rj[s * 32 + lane] = r; x64[j * 128 + s * 32 + lane] = r * g4[s];
+                            Rj[s * 32 + lane] = r; x64[j * XC + s * 36 + lane] = r * g4[s];
                             if (!mix && L) { if (C.dbg && !j) C.dbg[(size_t)(L - 1) * 8192 + s * 2048 + eb * 32 + lane] = r; if (head) C.R[j * 8192 + s * 2048 + eb * 32 + lane] = r; }
                         }
                     }
@@ -1404,7 +1408,7 @@ __device__ __forceinline__ void s6_body(const Cfg& C) {
                             const u32 c[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
 #pragma unroll
                             for (int j = 0; j < NC; j++) {
-                                const float* xj = x64 + j * 128 + (pc & 3) * 32;
+                                const float* xj = x64 + j * XC + (pc & 3) * 36;
                                 float acc = 0.f;
 #pragma unroll
                                 for (int i = 0; i < 8; i++) acc = dot4a(c[i] ^ 0x80808080u, ld4(xj + 4 * i), B0 + 128.f, acc);
@@ -1512,20 +1516,20 @@ __device__ __forceinline__ void s6_body(const Cfg& C) {
 #pragma unroll
                             for (int s = 0; s < 4; s++) { const float rs = rsqrtf(unfq(pr[jj][s]) * (1.f / 2048.f) + 1e-6f); if (tid == s) sj[RS + s] = rs; li = FMA(rs, unfx(pv[jj][s]), li); }
                             li *= 0.25f;
-                            if (tid < 256) xp[j * 256 + tid] = silu(li); else sj[WC + tid - 256] = 2.f * sig(li);
+                            if (tid < 256) xp[j * 256 + LOP(tid)] = silu(li); else sj[WC + tid - 256] = 2.f * sig(li);
                         }
                     }
                 }
                 __syncthreads(); if (!mix) ST(23);
                 {
                     float v[NC];
-                    q6qn<NC>(hcb + HCD + (tid >> 7) * T14, (tid >> 2) & 31, tid & 3, xp, 256, v);
+                    q6qn<NC, true>(hcb + HCD + (tid >> 7) * T14, (tid >> 2) & 31, tid & 3, xp, 256, v);
 #pragma unroll
-                    for (int j = 0; j < NC; j++) { float w = v[j]; w += __shfl_xor_sync(0xffffffffu, w, 1); w += __shfl_xor_sync(0xffffffffu, w, 2); if (!(tid & 3)) x64[j * 128 + (tid >> 2)] = w; }
+                    for (int j = 0; j < NC; j++) { float w = v[j]; w += __shfl_xor_sync(0xffffffffu, w, 1); w += __shfl_xor_sync(0xffffffffu, w, 2); if (!(tid & 3)) { const int r_ = tid >> 2; x64[j * 128 + (r_ & 3) * 32 + (r_ >> 2)] = w; } }
                 }
                 __syncthreads();
                 if (tid < 32 * NC) { const int j = wid; const float* Rj = RL(j); const float* sj = SCj(j); float a = 0.f;
-                    for (int s = 0; s < 4; s++) a = FMA(Rj[s * 32 + lane] * g4[s] * sj[RS + s], sig(x64[j * 128 + lane * 4 + s]), a);
+                    for (int s = 0; s < 4; s++) a = FMA(Rj[s * 32 + lane] * g4[s] * sj[RS + s], sig(x64[j * 128 + s * 32 + lane]), a);
                     ((float*)(A_ + j * CW + OA + mix * 2048))[eb * 32 + lane] = 0.25f * a; }
                 __syncthreads();
               } else {
@@ -1580,12 +1584,13 @@ __device__ __forceinline__ void s6_body(const Cfg& C) {
                 for (int o = 1; o < 8; o <<= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
                 const float d = am / 127.f, id = d ? 1.f / d : 0.f;
                 u8* xj = X + j * ZS;
-                int qs = 0;
+                int qs = 0; u32 pk = 0;   // os 4 int8 da thread numa store so
                 for (int k = 0; k < 4; k++) {
                     const int i = tid * 4 + k, q = (int)roundf(v[k] * id);
                     if (!j) xp[i] = v[k];
-                    ((signed char*)xj)[(i >> 8) * 272 + (i & 255)] = (signed char)q; qs += q;
+                    pk |= (u32)(q & 0xff) << (8 * k); qs += q;
                 }
+                *(u32*)(xj + (tid >> 6) * 272 + ((tid * 4) & 255)) = pk;
                 for (int o = 1; o < 8; o <<= 1) qs += __shfl_xor_sync(0xffffffffu, qs, o);
                 if ((lane & 7) == 0) { float* xs = (float*)xj + 544 + (tid >> 6) * 17 + 2 * ((tid >> 3) & 7); xs[0] = d; xs[1] = d * (float)qs; }
               }

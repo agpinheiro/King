@@ -9,6 +9,8 @@
 //!             [--reasoning off|low|high|xhigh]  (esforco quando o pedido nao diz; o pedido ainda manda) [--env ARQ]
 //! Tudo isso tambem vem de um `.env` (KING_MODEL, KING_CTX, KING_KV, KING_HOST, KING_PORT, KING_ALIAS, KING_REASONING e
 //! qualquer QR_*); veja `.env.example`. Prioridade: flag > ambiente > arquivo.
+//! KING_SPEC=1: decodificacao especulativa (`king_model::spec_df`; lookup e, com KING_DFLASH2, o DFlash2), os mesmos
+//! tokens que sem ela, greedy ou amostrado. Desligada por padrao: num prompt sem repeticao ela custa ~2 %.
 mod api;
 mod sample;
 mod ui;
@@ -17,6 +19,8 @@ use api::{chunk, error_json, Done, Ev, Finish, Info, Out, Req};
 use king_cuda::PinnedBuf;
 use king_gguf::{Gguf, Value as GV};
 use king_model::forward::{resident_bytes, GpuSample, Mode, Model, Snapshot};
+use king_model::spec::Plan;
+use king_model::spec_df::{Dfl, Spec};
 use king_tok::{StreamDecoder, Tokenizer};
 use sample::{last_dist, penalty_ids, sample, Params, Rng, Stopper};
 use serde_json::json;
@@ -74,7 +78,13 @@ struct Engine<'g> {
     stops: Vec<u32>,
     /// `<think>`, `</think>`, `<tool_call>`, `</tool_call>`.
     sp: [u32; 4],
+    /// Decodificacao especulativa (KING_SPEC=1): lookup e, com KING_DFLASH2, o DFlash2.
+    spec: Option<Spec>,
 }
+
+/// O resto de um bloco verificado: os ids das colunas 0 ..= a (`i` = o proximo a sair) e, se o sorteio da coluna a caiu
+/// no host (candidatos demais para a GPU), `fb` = a (o id dela sai do host depois do commit).
+struct SpecBlk { ids: Vec<u32>, i: usize, fb: Option<usize> }
 
 impl Engine<'_> {
     /// Quantos tokens do inicio de `p` ja estao no estado: o estado vivo (ultimo prompt + o que foi gerado) ou o retrato do
@@ -131,6 +141,7 @@ impl Engine<'_> {
         if p.is_empty() || p.len() >= self.ctx { return Err(format!("prompt de {} tokens nao cabe no contexto de {}", p.len(), self.ctx)); }
         if std::env::var("KING_NO_CACHE").is_ok_and(|v| v == "1") { self.m.reset()?; }
         let cached = self.reuse(&p)?;
+        if let Some(sp) = self.spec.as_mut() { sp.rewind(&self.m, cached)?; }
         // com progresso, um `Ev::Progress` por bloco do prefill; se o cliente saiu, o prefill para ali e o estado vivo fica
         // com o prefixo ja processado (que o proximo pedido aproveita)
         let mut gone = false;
@@ -178,6 +189,11 @@ impl Engine<'_> {
         let (mut lead, mut tool, mut had_tool) = ([true, true], None::<String>, false);
         let (mut dec, mut stop) = (StreamDecoder::default(), Stopper::new(r.stop.clone()));
         let (t1, mut ntok, mut nthink, mut steps, mut ids) = (Instant::now(), 0usize, 0usize, Vec::new(), Vec::new());
+        // especulativo: o bloco em curso e o indice de `next` nele (None = `next` veio de um passo T = 1). Parar ou trocar
+        // `next` no meio do bloco = `spec_commit(indice)`: o estado fica o de quem so viu os tokens ate ele.
+        let (mut blk, mut cur, mut vs) = (None::<SpecBlk>, None::<usize>, 0usize);
+        let mark = self.spec.as_ref().map(|sp| sp.pol.mark());
+        let spec_on = self.spec.is_some() && !host;
         // texto novo de um canal; o comeco de cada canal perde o espaco inicial. `at` = (tokens gerados, ms)
         let push = |emit: &mut Vec<Ev>, lead: &mut bool, think: bool, text: String, at: (usize, f64)| {
             let t = if *lead { text.trim_start() } else { &text };
@@ -188,7 +204,10 @@ impl Engine<'_> {
         let finish = loop {
             // o raciocinio fecha no orcamento (`thinking_budget_tokens`) ou a pedido da UI: o token sorteado, que o modelo
             // ainda nao viu, vira `</think>`
-            if think && next != think_off && (r.think_budget.is_some_and(|b| nthink >= b) || end_think(&job.id)) { next = think_off; }
+            if think && next != think_off && (r.think_budget.is_some_and(|b| nthink >= b) || end_think(&job.id)) {
+                next = think_off;
+                if let Some(c) = cur.take() { self.m.spec_commit(c)?; blk = None; }
+            }
             if think { nthink += 1; }
             ntok += 1;
             ids.push(next);
@@ -206,10 +225,73 @@ impl Engine<'_> {
                 else if think { push(&mut emit, &mut lead[0], true, text, at); }
                 else { let (o, h) = stop.push(&text); push(&mut emit, &mut lead[1], false, o, at); hit = h; }
             }
-            for e in emit { if job.tx.send(e).is_err() { eprintln!("cliente saiu depois de {ntok} tokens"); self.cand = cand; return Ok(()); } }
+            for e in emit {
+                if job.tx.send(e).is_err() {
+                    eprintln!("cliente saiu depois de {ntok} tokens");
+                    if let Some(c) = cur { self.m.spec_commit(c)?; }
+                    self.cand = cand;
+                    return Ok(());
+                }
+            }
             if let Some(s) = hit { break Finish::StopSeq(s); }
-            if ntok >= r.max_tokens.unwrap_or(usize::MAX) || self.m.tokens.len() >= self.ctx { break Finish::Length; }
+            // posicoes ja processadas = hist sem `next` (com uma verificacao pendente, `tokens` tem o bloco inteiro)
+            if ntok >= r.max_tokens.unwrap_or(usize::MAX) || hist.len() - 1 >= self.ctx { break Finish::Length; }
+            if let Some(b) = blk.as_mut() {
+                if b.i < b.ids.len() {
+                    // o proximo id do bloco: o sorteio dele ja foi feito na coluna, o gerador anda como no T = 1
+                    (next, cur) = (b.ids[b.i], Some(b.i));
+                    b.i += 1;
+                    if pp.temperature > 0.0 { rng.f64(); }
+                    continue;
+                }
+                let b = blk.take().unwrap();
+                cur = None;
+                if let Some(a) = b.fb {
+                    // o sorteio da coluna a no host: commit, cabeca cheia da coluna a (sem penalidade) e o mesmo gerador
+                    self.m.spec_commit(a)?;
+                    self.m.logits_into(f32s(&mut self.lg))?;
+                    nfb += 1;
+                    next = sample(f32s(&mut self.lg), &hist, pp, &mut rng, &mut cand);
+                    continue;
+                }
+                self.m.spec_commit(b.ids.len() - 1)?;
+            }
             let ts = Instant::now();
+            let room = r.max_tokens.map_or(usize::MAX, |x| x - ntok).saturating_sub(1).min(self.ctx.saturating_sub(hist.len()));
+            let plan = match self.spec.as_mut() { Some(sp) if spec_on => sp.plan(&self.m, &hist, room)?, _ => Plan::none() };
+            if !plan.draft.is_empty() {
+                let sp = self.spec.as_mut().unwrap();
+                let blk_t: Vec<u32> = [&[next][..], &plan.draft[..]].concat();
+                let (out, a) = if greedy { sp.verify(&mut self.m, &blk_t, None)? } else {
+                    // coluna j: penalidade sobre hist + d1 .. dj e o j-esimo uniforme de uma copia do gerador
+                    let mut rr = rng.clone();
+                    let pens: Vec<Vec<u32>> = (0..blk_t.len()).map(|j| penalty_ids(&[&hist[..], &plan.draft[..j]].concat(), pp)).collect();
+                    let gs: Vec<GpuSample> = pens.iter().map(|ids| GpuSample { temperature: pp.temperature, top_k: pp.top_k, top_p: pp.top_p, min_p: pp.min_p,
+                        penalty: pp.repeat_penalty, pen_ids: ids, u: if pp.temperature > 0.0 { rr.f64() } else { 0.0 } }).collect();
+                    sp.verify(&mut self.m, &blk_t, Some(&gs))?
+                };
+                sp.learn(&plan, a);
+                vs += 1;
+                let fb = (out[a] < 0).then_some(a);
+                let ids_ok: Vec<u32> = out[..a + fb.is_none() as usize].iter().map(|&x| x as u32).collect();
+                blk = Some(SpecBlk { ids: ids_ok, i: 0, fb });
+                steps.push(ts.elapsed().as_secs_f64() * 1e3);
+                // o primeiro id sai pelo comeco do bloco acima (ou o do host, se a = 0 caiu no host)
+                let b = blk.as_mut().unwrap();
+                if b.i < b.ids.len() {
+                    (next, cur) = (b.ids[0], Some(0));
+                    b.i = 1;
+                    if pp.temperature > 0.0 { rng.f64(); }
+                } else {
+                    blk = None;
+                    self.m.spec_commit(0)?;
+                    self.m.logits_into(f32s(&mut self.lg))?;
+                    nfb += 1;
+                    next = sample(f32s(&mut self.lg), &hist, pp, &mut rng, &mut cand);
+                }
+                continue;
+            }
+            if let Some(sp) = self.spec.as_mut().filter(|_| spec_on) { sp.learn(&plan, 0); }
             if greedy { next = self.m.decode(next)?; }
             else if host {
                 self.m.decode(next)?;
@@ -221,6 +303,10 @@ impl Engine<'_> {
             steps.push(ts.elapsed().as_secs_f64() * 1e3);
         };
         self.cand = cand;
+        if let Some(c) = cur { self.m.spec_commit(c)?; }
+        if let (Some(sp), Some(m0)) = (self.spec.as_ref(), mark.as_ref()) {
+            eprintln!("especulativo: {vs} verificacoes; {}", sp.pol.summary_since(m0));
+        }
         if !matches!(finish, Finish::StopSeq(_)) {
             let mut emit = vec![];
             let (tail, at) = (dec.finish(), (ntok, t1.elapsed().as_secs_f64() * 1e3));
@@ -492,7 +578,14 @@ hi<|im_end|>
         bos: meta("tokenizer.ggml.bos_token_id").and_then(GV::as_u64).map_or(String::new(), |b| tok.decode(&[b as u32])),
         eos: tok.decode(&[eos]),
     });
-    let mut eng = Engine { m, tok, snap, lg, cand: Vec::new(), ctx, stops, sp };
+    // KING_SPEC=1: decodificacao especulativa (f16 e q4_0, curto e longo; um bloco que cruzaria 2048 vira T = 1)
+    let spec = if std::env::var("KING_SPEC").is_ok_and(|v| v == "1") {
+        let dfl = Dfl::load(&mut m, &model)?;
+        let sp = Spec::new(dfl)?;
+        eprintln!("especulativo: fontes {:?}{}", sp.mode, if sp.dfl.is_some() { " (com DFlash2)" } else { "" });
+        Some(sp)
+    } else { None };
+    let mut eng = Engine { m, tok, snap, lg, cand: Vec::new(), ctx, stops, sp, spec };
 
     let server = Server::http(format!("{host}:{port}")).map_err(|e| format!("{host}:{port}: {e}"))?;
     eprintln!("ouvindo em http://{host}:{port} (modelo `{}`; a UI esta em /)", info.alias);

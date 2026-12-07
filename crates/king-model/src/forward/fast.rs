@@ -12,6 +12,7 @@ use std::time::Instant;
 pub(super) mod s6;
 pub(super) mod prefill;
 pub(super) mod samp;
+pub(super) mod hook;
 
 /// Matriz repacked: `rows x cols` (ou `n` experts de `rows x cols` consecutivos).
 struct FMat { buf: DevBuf, ty: GgmlType, rows: usize, cols: usize }

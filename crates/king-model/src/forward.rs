@@ -117,6 +117,8 @@ pub struct Model<'g> {
     pf_t: Cell<usize>,
     /// O retrato do estado (`save_state`, ~63 MiB) fica na RAM pinned em vez da VRAM (`QR_SNAP_HOST=1`).
     snap_host: Cell<bool>,
+    /// Gancho do DFlash2 (`enable_hook`, fast/hook.rs): None = desligado.
+    hook: Option<fast::hook::HookK>,
 }
 
 /// Estado recorrente salvo por `Model::save_state` (GDN, historico da PLE, anel do QSA) e os tokens daquele ponto.
@@ -157,7 +159,7 @@ impl<'g> Model<'g> {
             resident: None,
             head_hc: Some(Self::load_hc_head(g, &s)?), head_out: None,
             gdn: (0..N_LAYER).map(|_| None).collect(), kv: (0..N_LAYER).map(|_| None).collect(),
-            tokens: vec![], b: Bufs::new()?, max_ctx, hp, dev, s, min_free: Cell::new(usize::MAX), fast: None, timing: Default::default(), head_stale: Cell::new(false), topk: Default::default(), router: std::rc::Rc::new(Cell::new([0.0; N_EXPERT])),
+            tokens: vec![], b: Bufs::new()?, max_ctx, hp, dev, s, min_free: Cell::new(usize::MAX), fast: None, timing: Default::default(), head_stale: Cell::new(false), hook: None, topk: Default::default(), router: std::rc::Rc::new(Cell::new([0.0; N_EXPERT])),
             vmark: Cell::new(None),
             pf_t: Cell::new(std::env::var("QR_PREFILL_T").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1024).clamp(1, 1024)),
             snap_host: Cell::new(std::env::var("QR_SNAP_HOST").is_ok_and(|v| v == "1")),

@@ -7,8 +7,9 @@
 //! - a ingestao (`Dflash::observe`) e preguicosa: so antes de um `propose`, das posicoes ainda nao vistas (no maximo as
 //!   ultimas RING - 8: as colunas rejeitadas de uma verificacao ja sobrescreveram os 7 slots seguintes do anel);
 //! - o rascunho e sempre greedy (seletor desligado: top-1 da cabeca por slot), inclusive com amostragem no alvo;
-//! - a cabeca e o embedding do drafter sao os do `dflash::target::LocalTarget`: `output.weight` Q6_K numa copia propria
-//!   (417 MiB; a do King tem outro layout) e a linha Q5_K do `token_embd` desquantizada no host;
+//! - a cabeca e o embedding do drafter sao os do `dflash::target::LocalTarget`: a lista curta do `output.weight` Q6_K
+//!   numa copia propria (as linhas mais frequentes + as dos tokens do contexto, `add_hot` antes de cada propose;
+//!   `KING_DFLASH2_HEAD=full` volta a cabeca cheia de 417 MiB) e a linha Q5_K do `token_embd` desquantizada no host;
 //! - so liga se sobrar >= 1,5 GiB livre depois de carregar; senao descarrega e segue sem ele.
 use crate::dflash::target::LocalTarget;
 use crate::dflash::{Config, Dflash, HookRing, RING};
@@ -44,6 +45,8 @@ pub struct Dfl {
     obs: usize,
     /// quantas o ultimo propose ingeriu (para ratear o custo)
     nobs: usize,
+    /// tokens < hot ja passaram pelo `add_hot` da cabeca
+    hot: usize,
     /// VRAM que a carga consumiu (bytes) e a livre depois
     pub vram: usize,
     pub free: usize,
@@ -59,7 +62,7 @@ impl Dfl {
         cfg.selector = false;
         let free0 = m.free_vram()?;
         let ring = HookRing::new()?;
-        let mut tgt = LocalTarget::new(gguf, &m.s)?;
+        let mut tgt = LocalTarget::from_env(gguf, &m.s)?;
         let mut d = Dflash::load(&cfg, &m.s, &mut tgt, ring.ptr())?;
         d.set_selector(false);
         m.s.sync().map_err(|e| e.to_string())?;
@@ -70,14 +73,17 @@ impl Dfl {
             return Ok(None);
         }
         m.enable_hook(ring.ptr())?;
-        eprintln!("DFlash2: {} ({}), {} MiB de VRAM (drafter + anel do gancho + cabeca propria {} MiB), {} MiB livres",
-                  cfg.path, if cfg.int8 { "int8" } else { "bf16" }, vram >> 20, tgt.vram() >> 20, free >> 20);
-        Ok(Some(Dfl { d, tgt, _ring: ring, obs: 0, nobs: 0, vram, free }))
+        let (rows, nst) = tgt.rows();
+        eprintln!("DFlash2: {} ({}), {} MiB de VRAM (drafter + anel do gancho + cabeca propria {} MiB: {}), {} MiB livres",
+                  cfg.path, if cfg.int8 { "int8" } else { "bf16" }, vram >> 20, tgt.vram() >> 20,
+                  if rows == tgt.vocab() && nst == rows { "cheia".to_string() } else { format!("lista curta de {nst} linhas + quentes") }, free >> 20);
+        Ok(Some(Dfl { d, tgt, _ring: ring, obs: 0, nobs: 0, hot: 0, vram, free }))
     }
 
     /// O alvo voltou a ter so `n_pos` posicoes (reset, cache de prompt): o contexto do drafter tambem.
     pub fn rewind(&mut self, m: &Model, n_pos: usize) -> Res<()> {
         if self.obs > n_pos { self.d.truncate(&m.s, n_pos)?; self.obs = n_pos; }
+        self.hot = self.hot.min(n_pos);
         Ok(())
     }
 
@@ -88,6 +94,9 @@ impl Dfl {
         let from = self.obs.max(pos.saturating_sub(RING - 8));
         self.d.observe(&m.s, from, pos - from)?;
         (self.nobs, self.obs) = (pos - from, pos);
+        // os tokens novos do contexto entram na cabeca (lista curta); o propose sincroniza antes do proximo add_hot
+        self.tgt.add_hot(&m.s, &hist[self.hot.min(pos + 1)..=pos])?;
+        self.hot = pos + 1;
         self.d.propose(&m.s, &mut self.tgt, hist[pos], pos, k, 0.0)
     }
 

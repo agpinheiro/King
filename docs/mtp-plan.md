@@ -1256,6 +1256,97 @@ HC (~1,7 ms), epilogo do MoE (~1 ms no maximo) e cabeca (~0,5 ms). O proximo pas
 com menos reducoes de grade; (3) atencao QSA das colunas lendo o KV uma vez para as NC (hoje cada coluna faz o seu
 `ix_select` e o seu passe). Cada um com o criterio de fidelidade acima.
 
+### Fase 1f: HC das colunas sem conflito de banco (2026-12-07, branch `ke-vt3`): **V(4) fundo 13,20 -> 12,51 ms, curto 11,14 -> 10,47; alvo de 10,5 no fundo nao atingido**
+
+Objetivo: V(4) fundo (q4_0, ctx 32768, deep-edit 29k) de 13,23 para <= 10,5 ms (idealmente ~9), com a verificacao livre
+de bit a bit no modo padrao e `QR_VERIFY_EXACT=1` (flag 128) mantendo o exato. Ordem combinada: HC com menos reducoes de
+grade, escalas do MoE, cabeca/QSA e, se 10,5 nao couber no lancamento unico, uma estimativa de tirar a verificacao dele.
+**O que entrou e bit a bit** (commit 891d361, so NC > 1; o T = 1 tem SASS identico ao de `main`) e nenhum kernel relaxado
+virou padrao: o unico que ganhou tempo errou demais nos logits (abaixo).
+
+**O achado: o HC das NC colunas era limitado por conflito de banco na smem, nao por reducoes de grade.** Perfil V(4) fundo
+(`QR_S6_PROF=1 QR_S6_PROF_VER=1`, us por lancamento, media dos donos) contra o T = 1: o HC custava ~+1,7 ms e o tempo nao
+estava nas esperas E1/E2 (que sao dos aux, esperando os donos), mas no proprio trabalho por coluna:
+- combine + hc_down: cada coluna lia o seu x em `x64 + j*4*32 + (pc & 3)*32`, as NC colunas no mesmo banco (passo de 128
+  floats): 4 enderecos distintos por banco num warp, conflito de 4 vias. Passo por coluna agora `XC = 4*36` e por stream 36.
+- hc_up (`q6qn`): as leituras de lo nos deslocamentos 0, 16, 128 e 144 floats caiam em conflito de 2 vias; lo e gravado e
+  lido com o indice permutado `LOP(i) = i ^ (((i >> 7) & 1) << 3)` (`q6qn<NC, true>`).
+- gate em `x64` transposto (`j*128 + (r & 3)*32 + (r >> 2)`), lido sem conflito no estagio `a`; difusao das imagens int8
+  com as 4 bytes num store de 32 bits.
+
+| trecho (us por lancamento, V(4) fundo) | antes | depois |
+|---|---|---|
+| combine + hc_down (misturador) | 772 | 505 |
+| combine + hc_down (ffn) | 528 | 275 |
+| hc_up + a (misturador) | 288 | 221 |
+| difusao (misturador) | 154 | 132 |
+| total dentro do lancamento | 12786 | 11949 |
+
+**V(T) antes/depois** (`--vcheck 2,3,4,6,8`, 240 passos, ms, media de 2 rodadas intercaladas; base = `main` e2dc343;
+desktop em 1311 MiB)
+
+| | V(2) | V(3) | V(4) | V(6) | V(8) |
+|---|---|---|---|---|---|
+| fundo, base | 9,252 | 11,161 | 13,202 | 17,127 | 20,517 |
+| fundo, Fase 1f | 8,969 | 10,749 | 12,505 | 16,169 | 19,367 |
+| curto, base | 8,347 | 9,731 | 11,136 | 14,185 | 16,794 |
+| curto, Fase 1f | 8,008 | 9,278 | 10,465 | 13,176 | 15,484 |
+
+-3,1 % em V(2) a -5,6 % em V(8) no fundo, -4,1 a -7,8 % no curto; o ganho cresce com T porque o conflito era por coluna.
+
+**T = 1:** o SASS de `s6_run`, `s6_run_long`, `s6_run_q4` e `s6_run_long_q4` compilado de e2dc343 e de 891d361 com os
+flags do build.rs (`-O3 -lineinfo -fmad=false`, sm_86) e identico instrucao a instrucao (20824 / 27760 / 23048 / 31448
+linhas). Mesmos ids e mesmo tempo por construcao. Golden 906/1000 e PPL 2,3597 (ctx 4096, 4 chunks), iguais; T = 1 no vcheck exato 5,442 ms fundo, 4,829 ms curto.
+
+**Fidelidade:** o kernel e bit a bit. Em todas as rodadas do A/B (240 posicoes por T, fundo e curto) e com
+`QR_VERIFY_EXACT=1` (fundo q4_0 deep-edit e curto f16, T = 2, 4, 8, 600 posicoes cada) os ids, as entradas da cabeca e os logits sao iguais aos do T = 1 (|dif| 0,0000, argmax
+100 %).
+
+**Especulativo, lookup** (`king --spec`, base e Fase 1f intercalados, q4_0, ctx 32768, 300 tokens)
+
+| workload | base | Fase 1f | aceitos, tokens/passo (Fase 1f) |
+|---|---|---|---|
+| `deep-edit` | 340,6 t/s (1,87x) | 359,7 (1,99x) | 100 %, 7,64 |
+| `deep-explain` | 179,6 (0,99x) | 180,2 (1,01x) | 39 %, 2,00 |
+| `deep-new` | 192,0 (1,05x) | 196,1 (1,07x) | 57 %, 3,21 |
+
+Tokens identicos ao T = 1 nos 3. O `deep-edit` passa de 1,99x; os de baixa aceitacao quase nao mudam, porque passam a
+maior parte dos tokens no T = 1.
+
+**O que falhou (revertido)**
+- **HC da camada seguinte encaixado no MoE** (hc_up da proxima camada estagiado na smem logo depois do G): V(4) 12,533 ->
+  12,498, no ruido. A espera E6 cai 80 us, mas o D sobe 116: a smem e as leituras que sairam do caminho critico do HC
+  entram no do MoE.
+- **MoE com acumulacao inteira (relaxado, atras da flag 128)**: `rowsm<23,NC,4,true>` acumulando `(ls - 32) * c` em
+  inteiro por sub-bloco e uma escala de x por 256 valores (amax entre um par de warps) na difusao do misturador, em vez
+  da escala por 32. V(4) 12,533 -> 12,448 (-85 us; G 1911 -> 1817 us por lancamento). Fidelidade inaceitavel: |dif| no
+  top-8 do T = 1 com media 0,34, p99 2,85 e max 3,30 logits. Cortar ~25 % das instrucoes do epilogo do G compra ~5 % do
+  G; a escala de x por 256 e que custa a precisao. O diff ficou em `logs/vt3/rx1-moe-int.diff`.
+- A dica do estudo do llamAmpere (verificar o GDN com o estado em registradores atravessando as T colunas) ja esta no
+  King: o delta rule le o estado uma vez, passa as NC colunas em registradores e grava so a coluna 0. Os "+4,4 ms do GDN"
+  da Fase 1e eram a soma de todos os trechos das 30 camadas GDN (HC e MoE incluidos), nao a regra delta.
+
+**Onde o tempo esta agora** (V(4) fundo, 11949 us dentro do lancamento): MoE G + D 3343 us (28 %), HC ~1850 de trabalho mais
+~300 de esperas E1/E2, misturador (linhas q/k, v/z, gate) ~1730, atencao das 4 colunas (scores + softmax/V) 1519, cabeca 837, router + top-k
+~515, espera E6 ~470. Nenhum desses cai muito sem mudar a forma do lancamento: o MoE ja esta em tensor cores e a parte
+cara e o epilogo por sub-bloco de 32 (Fase 1e); a atencao QSA de cada coluna ja le o KV uma vez por coluna.
+
+**Estimativa: verificacao fora do lancamento unico (nao implementado).** Kernels mma separados por camada, como no
+QEngine, para o MoE das T colunas:
+- a uniao de ~21 experts por camada e ~36 MB de pesos (~1,7 MB por expert); a ~900 GB/s sao ~40 us por camada, ~1,7 ms
+  por lancamento contra os ~3,3 ms de G + D de hoje: ganho bruto de ~1,2 a 1,6 ms;
+- custo: ~80 lancamentos a mais por verificacao (2 por camada) com drenagem de grade de ~5 a 8 us cada, ~0,4 a 0,6 ms, e
+  a perda da sobreposicao entre trechos que o lancamento unico tem hoje (aux e donos em fases diferentes);
+- saldo provavel ~0,5 ms (V(4) fundo ~12,0 ms), longe dos 10,5. Chegar la exigiria tirar tambem atencao e misturador
+  do lancamento, ou seja, um runner de verificacao separado; com o T = 1 a 5,4 ms e o V(4) a 2,3x, o retorno sobre o
+  `deep-edit` (ja a 1,85x) seria pequeno e o dos workloads de baixa aceitacao, nulo.
+
+**Deixado de fora:** a camada PLE com NC > 1 rele os ~41 MB de pesos PLE uma vez por coluna (~50 us por coluna);
+juntar as colunas em pares cortaria ~0,1 ms em V(4) e ~0,25 ms em V(8). DFlash2 e king-server nao foram rodados (kernel
+bit a bit; os ganhos de spec seguem do V(T)).
+
+**Invariantes:** 0 warnings novos; `cargo test --release --workspace` verde (com KING_MODEL); os avisos do nvcc em s6.cu sao os mesmos 200 de e2dc343.
+
 ### Fase 2 — MTP n=1 greedy no `king` CLI (3–4 dias). **Primeiro marco útil.**
 
 - Carregar o `blk.40` do GGUF principal. Q5_K por linhas usa o leitor que já existe. Os tensores lidos por colunas

@@ -927,6 +927,119 @@ DFlash2 nao medido: V(4) no fundo segue acima de 10 ms (14,1).
 - **Gate:** V(4) 11,2 (curto) e 14,1 (fundo) contra 9,5. No curto faltam ~1,7 ms: o MoE (G + D ~3 ms em V(4), ~1,6
   acima do ideal de banda) e o misturador sao o que sobra fora da atencao.
 
+### Politica: exploracao de k (2026-12-07, branch `ke-pol`): **contrafactual no lookup, k do DFlash2 adaptativo**
+
+O problema (visto na Fase 1c): com o V(T) mais barato o `edit` curto caiu de 294 para 272 t/s e passou a rascunhar
+3,95 tokens por passo (contra 6,77) com 100 % de aceitacao. O `Policy::learn` so atualizava `tried[b][j]` para
+j <= min(a + 1, k): com o prior 0,7 e V(3)/V(4) baratos, k = 2 ou 3 ganhava primeiro e as posicoes 4..7 nunca saiam
+do prior, entao o k longo nunca era testado. E com k = 0 nada aprendia (dai a sonda de k = 1). Deixar a verificacao
+mais rapida piorava a politica.
+
+**Conserto (`spec.rs`, so host).**
+- **Contrafactual em todo passo com casamento.** O lookup sempre tem a continuacao inteira (ate KMAX = 7 tokens) do
+  casamento. A politica guarda essa continuacao em todo `plan` em que o lookup casa, rascunhe ela k = 0, 2 ou 7, e no(s)
+  `plan` seguinte(s) a resolve contra os tokens que de fato sairam: aceitas as posicoes ate o primeiro desencontro,
+  tentada essa, ou todas se todos os tokens chegaram (pode levar varios passos: fica pendente ate fechar). Como o token
+  emitido nao depende de k (greedy; no sampling o RNG anda por token emitido, Fase 1: resultado), isso e **exatamente**
+  o que o verify teria aceitado com o rascunho inteiro: nao e estimativa otimista. Um `hist` que nao continua o da
+  proposta (outro pedido no king-server, cache de prompt) descarta as pendentes.
+- **Sem sonda no lookup**: ela existia porque k = 0 nao aprendia; agora aprende.
+- **Prior 0,5 (antes 0,7).** Com a tabela da Fase 1c o prior 0,7 ja pagava k = 2 sem evidencia (2,19 / V(3) >
+  1 / V(1)) e a primeira rodada rascunhava a toa em cada balde novo (`deep-explain` 0,99 -> 0,96x, `new` 1,01 ->
+  0,98x). Com 0,5 a politica so rascunha com evidencia, e a evidencia vem de graca pelo contrafactual.
+- `Cost::measured` passou para o V(T) curto da Fase 1c (o `observe_v` so corrige os T usados: um V(8) velho e caro
+  tambem segurava o k embaixo).
+- Mantidos: esquecimento 0,97 (agora por observacao resolvida no balde; 0,95 a 0,99 dao o mesmo no sim), baldes, KS.
+
+**DFlash2.** A conta de decisao estava certa: paga se (1 + E[a | k]) / (V(k + 1) + custo) > 1 / V(1). Com aceitacao
+por posicao p (plana), V(T) da Fase 1c e 1,5 ms de rascunho:
+
+| p | fundo k = 1 | k = 2 | k = 3 | curto k = 1 | k = 2 | k = 3 |
+|---|---|---|---|---|---|---|
+| 0,70 | 0,85x | 0,91x | 0,90x | 0,83x | 0,93x | 0,95x |
+| 0,75 | 0,87x | 0,97x | 0,98x | 0,85x | 0,99x | 1,02x |
+| 0,80 | 0,90x | 1,02x | **1,05x** | 0,88x | 1,04x | **1,11x** |
+| 0,85 | 0,92x | 1,07x | **1,14x** | 0,90x | 1,10x | **1,19x** |
+| 0,88 | 0,94x | 1,11x | **1,19x** | 0,92x | 1,13x | **1,25x** |
+| 0,90 | 0,95x | 1,13x | **1,23x** | 0,93x | 1,16x | **1,29x** |
+
+(x sobre o T = 1 por passo do DFlash2; fundo: V(1) 5,60, V(2) 9,75, V(3) 11,93, V(4) 14,21 ms; curto: 4,75, 8,23,
+9,65, 11,19.)
+
+- **k = 2 nunca paga mais que k = 3 onde algum dos dois paga**: os dois empatam com o T = 1 em p ~0,76-0,77 (fundo)
+  e acima disso k = 3 ganha (k = 2 so seria melhor se p3 fosse baixo: precisa de P(3 aceitos) < 0,17 (1 + E[a | 2])
+  no fundo, ~0,45 com p ~0,88). Com os 78 % / 3,33 tokens por passo do campo (p ~0,88), k = 3 rende 1,19x por passo de DFlash2 no fundo:
+  o DFlash2 pagava nos passos em que entrou (ressalva: 78 % e a aceitacao nos passos escolhidos, e a media movel
+  escolhe os trechos bons). O uso em 212 de 16k passos nao se explica so pelo ponto de empate; e a mesma armadilha:
+  a media movel so andava nos passos do DFlash2; duas ou tres recusas o desligavam, e a volta dependia de sondas a
+  cada 32 a 512 passos, cada uma movendo 10 % da media (e cada sonda com a <= 1 dobrava o intervalo).
+- Mudanca: o rascunho do DFlash2 e sempre de 3 (o custo dele quase nao depende de k: as 5 camadas leem os pesos uma
+  vez para o bloco), a verificacao so dos k que pagam mais (k em {1, 2, 3} pela aceitacao por posicao, prior 0,7,
+  esquecimento 0,9, o da media movel de antes), e as posicoes alem de k resolvidas pelo mesmo contrafactual. A sonda
+  verifica so k = 1 (custa ~V(2) + 1,5 ms em vez de V(4) + 1,5) e mesmo assim aprende as 3 posicoes; o intervalo
+  dobra a cada sonda e volta a 32 quando ele paga. Com um rascunho do lookup curto (casamento < `dflash_min`) na mao,
+  o DFlash2 so entra se render mais que ele (antes entrava sempre que pagava).
+
+**Simulador** (`tools/lookup/sim.py --k`, os 36 fluxos de `docs/lookup-aceitacao.md`, V(T) da Fase 1c, estado
+persistente entre turnos como no king-server; x sobre o T = 1):
+
+| | antes (so verificadas, sonda) | credito so quando a = k | contrafactual (o novo) |
+|---|---|---|---|
+| soma, V(T) curto | 1,134x | 1,146x | **1,153x** |
+| soma, V(T) fundo | 1,090x | 1,116x | **1,123x** |
+| `a_arquivo` greedy_off, fundo | 1,53x (3,92 tokens/passo) | 1,89x | 1,88x (7,48) |
+| `b_edit` greedy_off, curto | 1,14x | 1,22x | 1,23x |
+| `e_agente` samp_off, curto | 1,33x | 1,38x | 1,43x |
+| `f_renomeia` samp_on, fundo | 1,15x | 1,19x | 1,24x |
+| `c_novo` / `d_explica` (texto novo) | 1,00-1,05x | igual | igual (+-0,01) |
+
+O contrafactual ganha do credito so quando a = k porque tambem aprende nos passos sem rascunho (k = 0, a maioria fora
+dos trechos copiados), sem pagar sondas. O prior (0,5 a 0,7) e o esquecimento (0,95 a 0,99) nao mudam a soma no sim
+(fluxos longos); o prior importa nos pedidos curtos.
+
+**Medido** (`king --spec`, A/B intercalado, um lock por workload e binario; base = `main` bd9a199; tokens identicos ao
+T = 1 em todos):
+
+| workload | antes: t/s (x T = 1) | passos, aceitos, tokens/passo | depois: t/s (x T = 1) | passos, aceitos, tokens/passo |
+|---|---|---|---|---|
+| `edit` (f16, 4096) | 268,1 (1,37x) / 273,4 (1,35x) | 74, 218/218, 3,95 | **325,5 (1,65x) / 330,1 (1,63x)** | 46, 278/282, **7,04** |
+| `rust` | 226,0 (1,14x) / 228,0 (1,13x) | 38, 105/107, 3,76 | **249,4 (1,26x) / 252,8 (1,25x)** | 30, 154/164, **6,13** |
+| `new` | 203,9 (1,03x) / 207,0 (1,02x) | 5, 2/6, 1,40 | 206,1 (1,00x) / 207,6 (1,00x) | 7, 6/12, 1,86 |
+| `deep-edit` (q4_0, 32768) | 294,0 (1,65x) / 294,6 (1,66x) | 36, 215/215, 6,97 | **315,6 (1,78x) / 317,7 (1,79x)** | 38, 237/237, 7,24 |
+| `deep-explain` | 174,8 (0,99x) / 175,3 (0,99x) | 3, 0/3, 1,00 | 174,4 (0,98x) / 174,3 (0,98x) | 7, 6/18, 1,86 |
+| `deep-new` | 176,1 (0,99x) / 175,7 (0,99x) | 13, 14/23, 2,08 | **189,4 (1,07x) / 186,3 (1,05x)** | 31-32, 74-75/116-123, 3,3-3,4 |
+
+Duas rodadas intercaladas (a segunda com a ordem dos binarios trocada). T = 1: 195-208 t/s no curto, 177-178 no fundo.
+GPU antes de cada rodada: 998-1046 MiB (o desktop do usuario com mais janelas abertas que os ~890 de referencia; igual
+para os dois binarios). O ganho no `edit` vem de ~7 tokens por passo em vez de 3,95 e de 76 passos T = 1 em vez de 108 (o
+k longo entra mais cedo); no `deep-new`, de o lookup passar a rascunhar onde o contrafactual mostra que paga (3,4
+tokens por passo a 60 %). `deep-explain` paga ~0,5 % (7 rascunhos a 33 %) e `new` empata dentro do ruido. Uma
+primeira versao com o prior 0,7 rascunhava a toa nos baldes novos: `deep-explain` 0,96x, `new` 0,98x (`edit` 1,65x,
+`rust` 1,25x, `deep-edit` 1,80x, `deep-new` 1,06x); foi o que levou ao prior 0,5.
+
+**Com o DFlash2** (`KING_DFLASH2=E:/models/Qwen4-35B-A3B-Dflash2 KING_SPEC_SRC=both`, uma rodada intercalada):
+
+| workload | antes | depois |
+|---|---|---|
+| `deep-edit` | 283,6 (1,59x); lookup 36 passos 211/211, DFlash2 1 passo 3/3 | **317,6 (1,78x)**; lookup 38 passos 237/237, DFlash2 0 |
+| `deep-explain` | 168,2 (0,95x); lookup 3 0/3, DFlash2 4 passos 5/12 | 168,9 (0,95x); lookup 7 6/17, DFlash2 5 passos 4/7 |
+| `deep-new` | 171,7 (0,97x); lookup 11 9/17, DFlash2 6 passos 13/18 | **181,2 (1,02x)**; lookup 30 73/121, DFlash2 2 passos 1/2 |
+
+Tokens identicos ao T = 1 nos 6. Em 300 tokens o DFlash2 entra 2 a 6 vezes (quase so sondas, k = 1 agora), entao estes
+prompts nao medem o k adaptativo dele; o que muda e que o lookup, agora bem estimado, ganha dele quando rende mais.
+Os 0,95x do `deep-explain` com o DFlash2 sao do gancho e da ingestao nas sondas, iguais antes e depois.
+
+**Invariantes:** 0 warnings; `cargo test --release --workspace` verde (5 testes novos da politica no `spec.rs`:
+k chega a 7 numa copia, credito das posicoes alem de k conferido numero a numero, pendentes descartadas num historico
+novo, k do DFlash2 = 2 com p3 baixo e 3 com p alto, sonda com k = 1 a cada 32, DFlash2 aprendendo as 3 posicoes so
+com sondas de k = 1).
+
+**O que falta**
+- O k adaptativo do DFlash2 nao foi medido em campo: precisa de um pedido longo com raciocinio (o do usuario: 17k
+  tokens, xhigh) no king-server com `KING_DFLASH2`, contando passos do DFlash2 antes/depois.
+- V(1) da tabela e o curto (4,75); no fundo o T = 1 e ~5,6 e o `observe_v` so mede T >= 2, entao no fundo a
+  politica superestima o que o T = 1 rende e fica um pouco conservadora. Medir o T = 1 online seria o proximo passo se o fundo pedir.
+
 ### Fase 2 — MTP n=1 greedy no `king` CLI (3–4 dias). **Primeiro marco útil.**
 
 - Carregar o `blk.40` do GGUF principal. Q5_K por linhas usa o leitor que já existe. Os tensores lidos por colunas

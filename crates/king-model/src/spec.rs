@@ -21,25 +21,46 @@ pub trait Drafter {
     fn draft(&mut self, hist: &[u32], k: usize) -> Vec<u32>;
 }
 
-/// Maior sufixo procurado (tools/lookup/sim.py: NMAX).
-const NMAX: usize = 32;
+/// Tamanhos de sufixo indexados: os limites dos baldes da politica (`BUCKETS`). O casamento informado e o maior deles
+/// que casa, o que da o mesmo balde que o casamento exato; indexar so esses 7 em vez de 1..=32 deixa o indice de um
+/// prompt de 29k tokens em poucos ms (antes ~100 ms no primeiro passo).
+const LENS: [usize; 7] = BUCKETS;
+const NMAX: usize = LENS[LENS.len() - 1];
 
-/// Lookup por n-gramas (prompt lookup) sobre o historico: o maior sufixo (ate 32 tokens) que ja apareceu antes e os
-/// tokens que seguiram a ocorrencia mais recente. Incremental: `sync` indexa so o que entrou desde a ultima vez.
+/// Hash sem mistura para chaves que ja sao hashes (FNV); o `SipHash` padrao custava mais que o resto do indice.
+#[derive(Default, Clone, Copy)]
+struct IdHash(u64);
+impl std::hash::Hasher for IdHash {
+    fn finish(&self) -> u64 { self.0 }
+    fn write(&mut self, b: &[u8]) { for &x in b { self.0 = (self.0 ^ x as u64).wrapping_mul(0x100000001b3); } }
+    fn write_u64(&mut self, x: u64) { self.0 = x; }
+}
+type IdMap = HashMap<u64, u32, std::hash::BuildHasherDefault<IdHash>>;
+
+/// Lookup por n-gramas (prompt lookup) sobre o historico: o maior sufixo (dos tamanhos de `LENS`) que ja apareceu antes
+/// e os tokens que seguiram a ocorrencia mais recente. Incremental: `sync` indexa so o que entrou desde a ultima vez.
 #[derive(Default)]
 pub struct Lookup {
     ctx: Vec<u32>,
-    /// (n, hash do n-grama que termina em e) -> e (fim exclusivo da ocorrencia mais recente)
-    last: HashMap<(u8, u64), u32>,
+    /// chave(n, hash do n-grama que termina em e) -> e (fim exclusivo da ocorrencia mais recente)
+    last: IdMap,
     /// ate onde `last` tem os n-gramas (ocorrencias com fim < ind)
     ind: usize,
 }
 
-fn h64(t: &[u32]) -> u64 {
-    // FNV-1a de 64 bits; colisao e conferida comparando os tokens
+/// FNV-1a de 64 bits do n-grama que termina em `t.len()`, lido de tras para frente: o hash de n + 1 estende o de n, e
+/// `key` separa os tamanhos. Colisao e conferida comparando os tokens.
+fn keys(t: &[u32], mut f: impl FnMut(usize, u64) -> bool) {
     let mut h = 0xcbf29ce484222325u64;
-    for &x in t { h = (h ^ x as u64).wrapping_mul(0x100000001b3); }
-    h
+    let mut li = 0;
+    for n in 1..=NMAX.min(t.len()) {
+        h = (h ^ t[t.len() - n] as u64).wrapping_mul(0x100000001b3);
+        if n == LENS[li] {
+            if !f(n, h ^ (n as u64).wrapping_mul(0x9e3779b97f4a7c15)) { return; }
+            li += 1;
+            if li == LENS.len() { return; }
+        }
+    }
 }
 
 impl Lookup {
@@ -49,10 +70,12 @@ impl Lookup {
     fn sync(&mut self, hist: &[u32]) {
         if hist.len() < self.ctx.len() || hist[..self.ctx.len()] != self.ctx[..] { *self = Self::default(); }
         self.ctx.extend_from_slice(&hist[self.ctx.len()..]);
+        self.last.reserve(self.ctx.len().saturating_sub(self.ind) * LENS.len());
         // indexa as ocorrencias com fim e < len (o sufixo atual, fim = len, nao conta: ele e a consulta)
         while self.ind < self.ctx.len() {
             let e = self.ind;
-            for n in 1..=NMAX.min(e) { self.last.insert((n as u8, h64(&self.ctx[e - n..e])), e as u32); }
+            let last = &mut self.last;
+            keys(&self.ctx[..e], |_, k| { last.insert(k, e as u32); true });
             self.ind += 1;
         }
     }
@@ -63,9 +86,12 @@ impl Lookup {
         // a consulta e o sufixo que termina em l; o indice tem as ocorrencias que terminam antes de l
         self.sync(&hist[..l.saturating_sub(1)]);
         if self.ctx.len() < l { self.ctx.push(hist[l - 1]); }
-        for n in (1..=NMAX.min(l.saturating_sub(1))).rev() {
+        let mut hits = [(0usize, 0u64); LENS.len()];
+        let mut m = 0;
+        keys(&hist[..l], |n, k| { if n < l { hits[m] = (n, k); m += 1; } true });
+        for &(n, k) in hits[..m].iter().rev() {
             let suf = &hist[l - n..l];
-            if let Some(&e) = self.last.get(&(n as u8, h64(suf))) {
+            if let Some(&e) = self.last.get(&k) {
                 let e = e as usize;
                 if e >= n && e < l && self.ctx[e - n..e] == *suf {
                     let cont = hist[e..(e + KMAX).min(l)].to_vec();
@@ -126,6 +152,8 @@ pub struct Policy {
     tried: [[f64; KMAX + 1]; BUCKETS.len()],
     accd: [[f64; KMAX + 1]; BUCKETS.len()],
     skip: [u32; BUCKETS.len()],
+    /// casamentos sem rascunho ate a proxima sonda, por balde (32 ..= 512)
+    probe: [u32; BUCKETS.len()],
     lk: Lookup,
     /// DFlash2: k, media movel dos aceitos por passo, custo medio (ms), passos desde a ultima tentativa
     pub dk: usize,
@@ -141,7 +169,7 @@ pub struct Policy {
 
 impl Policy {
     pub fn new(cost: Cost, dflash: bool, dk: usize) -> Self {
-        Policy { cost, tried: [[2.0; KMAX + 1]; BUCKETS.len()], accd: [[1.4; KMAX + 1]; BUCKETS.len()], skip: [0; BUCKETS.len()], lk: Lookup::new(),
+        Policy { cost, tried: [[2.0; KMAX + 1]; BUCKETS.len()], accd: [[1.4; KMAX + 1]; BUCKETS.len()], skip: [0; BUCKETS.len()], probe: [32; BUCKETS.len()], lk: Lookup::new(),
                  dk: k_fit(dk.clamp(1, KMAX)), dflash, dflash_min: std::env::var("KING_SPEC_DMIN").ok().and_then(|v| v.parse().ok()).unwrap_or(6),
                  d_acc: 1.5, d_cost: 1.4, d_skip: 0, stats: [[0; 4]; 2], t1_steps: 0 }
     }
@@ -159,8 +187,9 @@ impl Policy {
             if KS.contains(&j) && e / self.cost.v(j + 1) > best { best = e / self.cost.v(j + 1); k = j; }
         }
         self.skip[b] = if k == 0 { self.skip[b] + 1 } else { 0 };
-        // sonda: o V(T) medido e mais caro que o projetado no sim.py (k = 2 depois de 16): k = 1 depois de 32
-        if self.skip[b] >= 32 { k = 1; self.skip[b] = 0; }
+        // sonda: o V(T) medido e mais caro que o projetado no sim.py (k = 2 depois de 16): k = 1 depois de `probe[b]`
+        // casamentos sem rascunho; sonda errada dobra o intervalo (ate 512), certa volta a 32 (`learn`)
+        if self.skip[b] >= self.probe[b] { k = 1; self.skip[b] = 0; }
         (cont[..k].to_vec(), n, b)
     }
 
@@ -191,6 +220,7 @@ impl Policy {
                 let b = p.bucket;
                 for x in self.tried[b].iter_mut().chain(self.accd[b].iter_mut()) { *x *= 0.97; }
                 for j in 1..=(a + 1).min(k) { self.tried[b][j] += 1.0; self.accd[b][j] += (j <= a) as u8 as f64; }
+                self.probe[b] = if a > 0 { 32 } else { (self.probe[b] * 2).min(512) };
                 let s = &mut self.stats[0]; s[0] += 1; s[1] += k as u64; s[2] += a as u64; s[3] += a as u64 + 1;
             }
             Src::Dflash => {
@@ -225,6 +255,21 @@ mod tests {
         let (n, c) = l.find(&h2);
         assert_eq!((n, c), (4, vec![7, 1, 2, 3, 5]));
         assert_eq!(l.find(&[8]), (0, vec![]));
+    }
+
+    #[test]
+    fn lookup_long_history() {
+        // 30k tokens pseudoaleatorios com um trecho de 40 repetido no fim: casa no balde de 16 e continua o trecho
+        let mut x = 12345u64;
+        let mut h: Vec<u32> = (0..30000).map(|_| { x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (x >> 40) as u32 % 5000 }).collect();
+        let seg = h[1000..1040].to_vec();
+        h.extend_from_slice(&seg[..20]);
+        let t = std::time::Instant::now();
+        let mut l = Lookup::new();
+        let (n, c) = l.find(&h);
+        eprintln!("indice de {} tokens em {:.1} ms", h.len(), t.elapsed().as_secs_f64() * 1e3);
+        assert_eq!(n, 16);
+        assert_eq!(c, seg[20..27].to_vec());
     }
 
     #[test]

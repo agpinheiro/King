@@ -98,6 +98,21 @@ Requisitos: RTX 3090 (`sm_86`; a RTX 5090, `sm_120`, compila e carrega, mas não
 Windows 11 com MSVC ou Linux com gcc. O `build.rs` chama o `nvcc` e gera os cubins. O King Engine é o padrão e usa um bloco
 cooperativo por SM do dispositivo, com no mínimo 65 SMs; numa placa com menos o `king` avisa e roda o CUDA graph.
 
+**Modelo suportado: só o `Qwen4-35B-A3B-UD-IQ4_XS`** da Unsloth, os dois shards da pasta
+[`UD-IQ4_XS`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-IQ4_XS) de
+[unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (32 GB no total:
+`-00001-of-00002.gguf`, 20,5 GB, com os pesos; `-00002-of-00002.gguf`, 11,5 GB, com a tabela PLE, que fica no host).
+O King não é um runner genérico de GGUF:
+
+- **Arquitetura:** só `qwen4exp` (o Qwen4-35B-A3B); outros modelos não carregam.
+- **King Engine (o padrão, os números acima):** é escrito para o layout de tipos deste arquivo, tensor por tensor
+  (`output.weight` e `hc_up` em Q6_K, `attn_qkv_gate` em Q5_K, q/k/v e `ssm_beta_alpha` em Q8_0, experts gate/up em
+  IQ4_XS e down em Q4_K...). Com qualquer outra quantização, inclusive outro "IQ4_XS" ou o `UD-Q4_K_XL`, que escolhem
+  outros tipos por camada, o King Engine recusa no primeiro token com `S6: <tensor> <tipo>, esperado <tipo>`.
+- **CUDA graph (`QR_MK=0`, ~25 % mais lento):** aceita os tipos que o `king-quant` conhece (F32, F16, BF16, Q8_0,
+  Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS), mas só foi testado com este arquivo. Q2_K/Q3_K, IQ1/IQ2/IQ3, Q4_0/Q5_0 e MXFP4
+  não rodam em nenhum caminho.
+
 - **Windows:** CUDA 13.2 no caminho padrão e as build tools do MSVC (o `build.rs` acha o `cl.exe` pelo `vswhere`).
 - **Linux** (testado no WSL2, Ubuntu 22.04): driver da NVIDIA, `gcc`, CUDA 13.2 em `/usr/local/cuda` (ou `QR_NVCC`
   apontando para o `nvcc`) e o Rust pelo rustup (`curl -sSf https://sh.rustup.rs | sh -s -- -y`). O link usa o

@@ -337,7 +337,10 @@ impl<'g> Model<'g> {
         } else { None };
         let (fi, fpool) = (m.function("s6_idx").map_err(e)?, m.function("s6_idx_pool").map_err(e)?);
         let (facc, fcom, fring) = (m.function("s6_accept").map_err(e)?, m.function("s6_commit").map_err(e)?, m.function("s6_ring").map_err(e)?);
-        let hs = match hsb { Some(b) => Some(head::build(s, &m, lp[NLAY].mw, fw.head_out.rows / 4, ly, b)?), None => None };
+        let hs = match hsb {
+            Some(b) => { let mut h = head::build(s, &m, lp[NLAY].mw, fw.head_out.rows / 4, ly, b)?; if ver { h.ver(&m, fw.head_out.rows / 4, ly)?; } Some(h) }
+            None => None,
+        };
         s.sync().map_err(e)?;
         self.vram_mark("S6: modulo e scratch");
         let free = self.free_vram()?;
@@ -556,10 +559,12 @@ impl<'g> Model<'g> {
         // SAFETY: s6_run{n}(Cfg) recebe a struct por valor; smem dinamica de ver_smem(n), ajustada no s6_build.
         unsafe { s.launch_cooperative(*f, Launch { grid: (k.ly.nsm as u32, 1, 1), block: (NT as u32, 1, 1), smem: ver_smem(n) }, &mut [arg!(c)]).map_err(e)?; }
         let (acc0, lg0) = (c.acc, c.logits);
+        // a cabeca das n colunas num lancamento (o plano de 4 bits lido uma vez); sem ele, uma por coluna
+        let hv = h.launch_v(s, k.ly, n, v.vocab, &c)?;
         for j in 0..n {
             // cabeca e indexer QSA da coluna j: a mesma Cfg com os acumuladores (e os logits) da coluna, na posicao pos + j
             (c.acc, c.logits, c.pos) = (acc0 + (j * CW * 4) as u64, lg0 + (j * v.vocab * 4) as u64, (pos + j) as u32);
-            h.launch(s, k.ly, 1, &mut c)?;
+            if !hv { h.launch(s, k.ly, 1, &mut c)?; }
             if k.qsa && !long {   // como no passo T = 1: no caminho longo o indexer roda dentro do s6_run_long (qsa_layer)
                 // SAFETY: s6_idx(Cfg) / s6_idx_pool(Cfg), a mesma struct por valor.
                 unsafe { s.launch(k.fi, Launch { grid: (160, 1, 1), block: (256, 1, 1), smem: 0 }, &mut [arg!(c)]).map_err(e)?; }

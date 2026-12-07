@@ -58,9 +58,10 @@ struct VerBufs { rn: DevBuf, embn: DevBuf, sx: DevBuf, lg: DevBuf, tk: DevBuf, r
 /// s6.cu: PD_LEN (floats dos pendentes da verificacao)
 const PD_LEN: usize = NLAY * NCMAX * (8192 + 64) + NCMAX * 8192;
 impl VerBufs {
-    fn new(s: &Stream, vocab: usize) -> Res<Self> {
+    /// `scr_len`: floats do scr do S6; no caminho longo cada coluna j >= 1 tem um scr inteiro em sx + (j - 1) scr_len
+    fn new(s: &Stream, vocab: usize, scr_len: usize) -> Res<Self> {
         let n = NCMAX;
-        let v = Self { rn: f32buf(n * R_LEN)?, embn: f32buf(n * N_EMBD)?, sx: f32buf((n - 1) * (1024 + 16 * S6_MAX_POS))?, lg: f32buf(n * vocab)?,
+        let v = Self { rn: f32buf(n * R_LEN)?, embn: f32buf(n * N_EMBD)?, sx: f32buf((n - 1) * (1024 + 16 * S6_MAX_POS).max(scr_len))?, lg: f32buf(n * vocab)?,
                        tk: DevBuf::new(n * 4).map_err(e)?, rows: DevBuf::new(n * EROW).map_err(e)?, pv: f32buf(n * ARGMAX_G as usize)?,
                        pi: DevBuf::new(n * ARGMAX_G as usize * 4).map_err(e)?, cnt: DevBuf::new(n * 4).map_err(e)?, out: DevBuf::new(n * 4).map_err(e)?,
                        pend: f32buf(PD_LEN)?, dtk: DevBuf::new(n * 4).map_err(e)?, na: DevBuf::new(8).map_err(e)?, vocab };
@@ -165,7 +166,7 @@ pub(super) struct S6 { _m: Module, f: Function, fl: Function, fi: Function, fpoo
                       hs: Option<HeadScr>,
                       epoch: Cell<u32>, flags: i32, eps: f32, max_ctx: u32, nht: u32, ly: Layout,
                       /// Verificacao de NC colunas: `s6_run{NC}` por NC (2, 3, 4, 6, 8; None com KV q4_0) e os buffers dela
-                      fv: [Option<Function>; NCMAX + 1], vb: Option<VerBufs>, facc: Function, fcom: Function,
+                      fv: [Option<Function>; NCMAX + 1], fvl: [Option<Function>; NCMAX + 1], scr_len: usize, vb: Option<VerBufs>, facc: Function, fcom: Function,
                       /// Verificacao sem commit: (posicao da coluna 0, colunas, rascunhos aceitos pelo s6_accept)
                       pend: Cell<Option<(usize, usize, usize)>>,
                       /// Coluna cujos acumuladores tem a entrada da cabeca do ultimo token consumido (0 depois do passo T = 1)
@@ -303,9 +304,10 @@ impl<'g> Model<'g> {
         let d_lp = upload(s, &lp).map_err(e)?;
         let kv0 = self.kv.iter().flatten().next().ok_or("S6: sem KV")?;
         let q4 = kv0.ty == KvType::Q4_0;   // s6_run*_q4: KV q4_0 (kvq4.cuh); F_ROT = 8 liga a rotacao de Hadamard
-        // verificacao de NC colunas (so KV f16, por ora): uma regiao de acumuladores por coluna
-        let ver = !q4 && std::env::var("QR_S6_VER").map_or(true, |v| v != "0");
-        let (acc, scr, dbg) = (DevBuf::new(if ver { NCMAX } else { 1 } * (NLAY + 1) * LW * 4).map_err(e)?, f32buf(SCR_IX + if qsa { IXR + IXH + kv_ctx / 4 + 64 } else { 0 })?, f32buf(NLAY * R_LEN)?);
+        // verificacao de NC colunas: uma regiao de acumuladores por coluna; caminho curto so com KV f16, o longo com f16 e q4_0
+        let ver = std::env::var("QR_S6_VER").map_or(true, |v| v != "0");
+        let scr_len = SCR_IX + if qsa { IXR + IXH + kv_ctx / 4 + 64 } else { 0 };
+        let (acc, scr, dbg) = (DevBuf::new(if ver { NCMAX } else { 1 } * (NLAY + 1) * LW * 4).map_err(e)?, f32buf(scr_len)?, f32buf(NLAY * R_LEN)?);
         // err: [0] = erro do kernel, [1], [2] = triagem da cabeca (head4.cuh), [3] = sequencia do ple_embd que o bloco 0 deixou em `emb` (linhas PLE pela area pinned)
         let (ctr0, err) = (DevBuf::new(64).map_err(e)?, DevBuf::new(32).map_err(e)?);
         let tl = if ev("QR_S6_PROF") { Some(DevBuf::new(ly.nsm * (NLAY + 1) * NST * 4).map_err(e)?) } else { None };
@@ -314,10 +316,14 @@ impl<'g> Model<'g> {
         let (f, fl) = if q4 { (m.function("s6_run_q4").map_err(e)?, m.function("s6_run_long_q4").map_err(e)?) }
                       else { (m.function("s6_run").map_err(e)?, m.function("s6_run_long").map_err(e)?) };
         for g in [&f, &fl] { g.set_max_dynamic_smem(SMEM as u32).map_err(e)?; }
-        let mut fv: [Option<Function>; NCMAX + 1] = Default::default();
+        let (mut fv, mut fvl): ([Option<Function>; NCMAX + 1], [Option<Function>; NCMAX + 1]) = Default::default();
         let vb = if ver {
-            for n in NCS { let g = m.function(&format!("s6_run{n}")).map_err(e)?; g.set_max_dynamic_smem(ver_smem(n)).map_err(e)?; fv[n] = Some(g); }
-            Some(VerBufs::new(s, self.b.logits.bytes / 4)?)
+            for n in NCS {
+                if !q4 { let g = m.function(&format!("s6_run{n}")).map_err(e)?; g.set_max_dynamic_smem(ver_smem(n)).map_err(e)?; fv[n] = Some(g); }
+                let g = m.function(&if q4 { format!("s6_run_long_q4_{n}") } else { format!("s6_run_long{n}") }).map_err(e)?;
+                g.set_max_dynamic_smem(ver_smem(n)).map_err(e)?; fvl[n] = Some(g);
+            }
+            Some(VerBufs::new(s, self.b.logits.bytes / 4, scr_len)?)
         } else { None };
         let (fi, fpool) = (m.function("s6_idx").map_err(e)?, m.function("s6_idx_pool").map_err(e)?);
         let (facc, fcom) = (m.function("s6_accept").map_err(e)?, m.function("s6_commit").map_err(e)?);
@@ -330,10 +336,10 @@ impl<'g> Model<'g> {
         eprintln!("King Engine (S6): {} SMs ({NWK} donos + {} aux, {} com o shared expert); copias por colunas {} MiB; VRAM livre {} MiB; KV {:?}; flags {flags} (1 = linhas Q8_0 em int8, 2 = colunas, 4 = atrasos, 8 = rotacao, 16 = QSA); cabeca {}; verificacao {}",
                   ly.nsm, ly.nsm - NWK, ly.nsh(), cols.iter().map(|b| b.bytes).sum::<usize>() >> 20, free >> 20, kv0.ty,
                   if hs.is_some() { "com triagem (planos de 4 + 1 bits, 337 MiB)" } else { "cheia" },
-                  vb.as_ref().map_or("desligada (KV q4_0)".to_string(), |v| format!("de ate {NCMAX} colunas ({} MiB)", (v.bytes() + (NCMAX - 1) * CW * 4) >> 20)));
+                  vb.as_ref().map_or("desligada (QR_S6_VER=0)".to_string(), |v| format!("de ate {NCMAX} colunas ({} MiB{})", (v.bytes() + (NCMAX - 1) * CW * 4) >> 20, if q4 { ", so acima de 2048 com KV q4_0" } else { "" })));
         if free < MIN_FREE { return Err(format!("S6: sobram {} MiB de VRAM (tinha {} antes das copias por colunas); o minimo e 1536", free >> 20, free0 >> 20)); }
         Ok(S6 { _m: m, f, fl, fi, fpool, qsa, ix, lp: d_lp, acc, ctr0, err, scr, dbg, tl, _cols: cols, hs, epoch: Cell::new(0), flags, eps,
-                max_ctx: self.kv.iter().flatten().next().map_or(0, |k| k.max_ctx) as u32, nht: (fw.head_out.rows / 4) as u32, ly, fv, vb, facc, fcom, pend: Cell::new(None), hcol: Cell::new(0),
+                max_ctx: self.kv.iter().flatten().next().map_or(0, |k| k.max_ctx) as u32, nht: (fw.head_out.rows / 4) as u32, ly, fv, fvl, scr_len, vb, facc, fcom, pend: Cell::new(None), hcol: Cell::new(0),
                 prof: RefCell::new((vec![0f64; 6 * NST + ly.nsm], 0)) })
     }
 
@@ -480,9 +486,13 @@ impl<'g> Model<'g> {
         if fw.pending() { return Err("King Engine com um graph pendente do caminho rapido".into()); }
         if fw.s6.get().is_none() { let k = self.s6_build(fw)?; let _ = fw.s6.set(k); }
         let k = fw.s6.get().unwrap();
-        let f = k.fv.get(n).and_then(|f| f.as_ref()).ok_or(format!("verificacao de {n} colunas: s6_run{n} indisponivel (NC em {NCS:?}, KV f16)"))?;
+        // caminho longo (pos >= S6_MAX_POS: attn_gqa + QSA por coluna) ou curto (pos + n <= S6_MAX_POS, KV f16); nunca cruzando
+        let long = pos >= S6_MAX_POS;
+        if !long && pos + n > S6_MAX_POS { return Err(format!("verificacao de {pos} a {}: cruza S6_MAX_POS {S6_MAX_POS} (passo T = 1 ate la)", pos + n)); }
+        if pos + n > k.max_ctx as usize { return Err(format!("verificacao ate a posicao {} passa do contexto {}", pos + n, k.max_ctx)); }
+        let f = if long { &k.fvl } else { &k.fv }.get(n).and_then(|f| f.as_ref())
+            .ok_or(format!("verificacao de {n} colunas: s6_run{}{n} indisponivel (NC em {NCS:?}; o caminho curto so com KV f16)", if long { "_long" } else { "" }))?;
         let v = k.vb.as_ref().unwrap();
-        if pos + n > S6_MAX_POS { return Err(format!("verificacao ate a posicao {}: o caminho longo ainda e T = 1 (S6_MAX_POS {S6_MAX_POS})", pos + n)); }
         if k.flags & 3 != 1 || k.ly.nsh() < NSH { return Err(format!("verificacao: precisa de QR_S6_X8R ligado, QR_S6_X8C desligado e {NSH} aux no shared expert")); }
         let h = k.hs.as_ref().ok_or("verificacao: precisa da cabeca com triagem (QR_HEAD=screen)")?;
         let mut emb = Vec::with_capacity(n * N_EMBD);
@@ -510,7 +520,7 @@ impl<'g> Model<'g> {
         let mut c = Cfg { lp: k.lp.ptr, acc: k.acc.ptr, ctr0: k.ctr0.ptr, err: k.err.ptr, r: v.rn.ptr, logits: v.lg.ptr, scr: k.scr.ptr, dbg: 0, tl: k.tl.as_ref().map_or(0, |p| p.ptr),
                           emb: v.embn.ptr, pk: p.key_w.ptr, pv: p.val_w.ptr, pnk: p.nk.ptr, pnq: p.nq.ptr, pnc: p.nc.ptr, pcw: p.conv_w.ptr, phist: p.hist.ptr,
                           pos: pos as u32, max_ctx: k.max_ctx, epoch: k.epoch.get(), nht: k.nht, flags: k.flags | HeadScr::flags(1), ple_il: self.ple_il as i32, eps: k.eps, peps: p.eps,
-                          nsm: k.ly.nsm as i32, pseq: fw.pseq.get(), prow: 0, pflag: fw.stage.dev_ptr + OFF_PSEQ as u64, sx: v.sx.ptr, zs: 0, pend: v.pend.ptr };
+                          nsm: k.ly.nsm as i32, pseq: fw.pseq.get(), prow: 0, pflag: fw.stage.dev_ptr + OFF_PSEQ as u64, sx: v.sx.ptr, zs: if long { k.scr_len as i32 } else { 0 }, pend: v.pend.ptr };
         // SAFETY: s6_run{n}(Cfg) recebe a struct por valor; smem dinamica de ver_smem(n), ajustada no s6_build.
         unsafe { s.launch_cooperative(*f, Launch { grid: (k.ly.nsm as u32, 1, 1), block: (NT as u32, 1, 1), smem: ver_smem(n) }, &mut [arg!(c)]).map_err(e)?; }
         let (acc0, lg0) = (c.acc, c.logits);
@@ -518,7 +528,7 @@ impl<'g> Model<'g> {
             // cabeca e indexer QSA da coluna j: a mesma Cfg com os acumuladores (e os logits) da coluna, na posicao pos + j
             (c.acc, c.logits, c.pos) = (acc0 + (j * CW * 4) as u64, lg0 + (j * v.vocab * 4) as u64, (pos + j) as u32);
             h.launch(s, k.ly, 1, &mut c)?;
-            if k.qsa {
+            if k.qsa && !long {   // como no passo T = 1: no caminho longo o indexer roda dentro do s6_run_long (qsa_layer)
                 // SAFETY: s6_idx(Cfg) / s6_idx_pool(Cfg), a mesma struct por valor.
                 unsafe { s.launch(k.fi, Launch { grid: (160, 1, 1), block: (256, 1, 1), smem: 0 }, &mut [arg!(c)]).map_err(e)?; }
                 if (pos + j) & 3 == 3 { unsafe { s.launch(k.fpool, Launch { grid: (10, 1, 1), block: (32, 1, 1), smem: 0 }, &mut [arg!(c)]).map_err(e)?; } }
@@ -593,12 +603,14 @@ impl<'g> Model<'g> {
         Ok(())
     }
 
-    /// Uma verificacao de `t` colunas cabe aqui: King Engine com as variantes NC (KV f16) e pos + t <= S6_MAX_POS (o caminho
-    /// longo ainda e T = 1). Falso = o chamador faz o passo normal.
+    /// Uma verificacao de `t` colunas cabe aqui: King Engine com a variante NC do caminho (curto: pos + t <= S6_MAX_POS, so KV
+    /// f16; longo: pos >= S6_MAX_POS, f16 ou q4_0) e dentro do contexto. Falso = o chamador faz o passo normal.
     pub fn spec_fits(&self, t: usize) -> bool {
         let Some(fw) = self.fast.as_ref() else { return false };
-        if fw.mk_level() != 2 || self.tokens.len() + t > S6_MAX_POS { return false; }
-        fw.s6.get().is_none_or(|k| k.vb.is_some() && k.fv.get(t).is_some_and(|f| f.is_some()))
+        let pos = self.tokens.len();
+        if fw.mk_level() != 2 || (pos < S6_MAX_POS && pos + t > S6_MAX_POS) { return false; }
+        let Some(k) = fw.s6.get() else { return pos + t <= S6_MAX_POS };
+        pos + t <= k.max_ctx as usize && k.vb.is_some() && if pos >= S6_MAX_POS { &k.fvl } else { &k.fv }.get(t).is_some_and(|f| f.is_some())
     }
 
     /// Ha uma verificacao sem commit (o estado ainda nao e o de `tokens`).

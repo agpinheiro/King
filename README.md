@@ -134,6 +134,8 @@ $K --bench 300 --ctx 4096 --prompt prompt.txt
 
 # perplexidade sobre um arquivo de texto
 $K --ppl texto.txt --ctx 4096
+$K --vcheck 2,3,4,6,8 -n 240 --ctx 4096              # verificacao de T colunas contra o T = 1: bits iguais e V(T)
+$K --spec --prompt prompt.txt -n 400 --kv q4_0 --ctx 32768   # decodificacao especulativa (lookup) contra o greedy T = 1
 ```
 
 | variável | efeito |
@@ -150,6 +152,11 @@ $K --ppl texto.txt --ctx 4096
 | `QR_PLE_WARM=1` / `0` | sempre / nunca leva a tabela PLE inteira (10,7 GiB) para o cache de páginas numa thread na carga; sem a variável, só com RAM disponível ≥ 2× a tabela |
 | `QR_PLE_PRE=1` | o King Engine volta a montar o `ple_embd` no host antes do lançamento (em vez das 16 linhas cruas com o kernel já rodando), para A/B |
 | `QR_CUDA_ARCHS` | arquiteturas compiladas, padrão `86,120` (3090 e 5090); `86` compila na metade do tempo |
+| `QR_S6_VER=0` | desliga a verificacao de T colunas (decodificacao especulativa): sem as regioes por coluna (~60 MiB a menos) |
+| `QR_S6_FMAD=1` | (build) compila o `s6.cu` com a contracao em FMA do nvcc; o padrao e `-fmad=false`, com os FMA da conta escritos a mao, para cada coluna sair bit a bit igual ao passo T = 1 |
+| `KING_SPEC_V="v1,v2,v3,v4,v6,v8"` | tabela de custo V(T) em ms que a politica do lookup usa (padrao: a medida na 3090) |
+| `KING_SPEC_DMIN=n` | casamento minimo do lookup para preferir ele ao DFlash2 (padrao 6) |
+| `QR_VREJ=1` / `QR_VDUMP=1` / `QR_S6_PROF_VER=1` | `king --vcheck`: rejeita o ultimo rascunho de cada bloco (testa o rollback) / despeja os acumuladores / perfil da verificacao |
 | `KING_MODEL` | primeiro shard do GGUF; padrão do `--model` no `king`, no `king-server` e no `gemv_bench`, e o modelo dos testes |
 | `KING_GOLDEN` | diretório dos dumps do `tools/golden` (`ref64`, `dec160`, `dec8`, `ref600`) e do vocab do tokenizer (`tok/`), usado pelos testes |
 | `KING_GPU_LOCK` | caminho do lock dos scripts em `tools/` (padrão `logs/gpu.lock` na raiz do repo) |

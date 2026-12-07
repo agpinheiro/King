@@ -83,7 +83,7 @@ struct Cfg {
     // grava err[3] = pseq; os outros esperam por isso. Com prow == 0 o ple_embd vem de emb, escrito pelo host.
     u32 pseq; const u8* prow; const u32* pflag;
     // Verificacao de NC colunas (s6_runN, docs/mtp-plan.md): sx = scratch das colunas j >= 1 (k/v novos [NC - 1][1024],
-    // scores [NC - 1][16][MAXP]); zs sem uso (alinhamento)
+    // scores [NC - 1][16][MAXP]); no caminho longo, um scr inteiro por coluna j >= 1 em sx + (j - 1) zs (floats)
     float* sx; int zs;
     // pendentes da verificacao (s6_commit): o s6_runN deixa o estado (S e conv do GDN, historico da PLE) depois da coluna 0
     // e guarda aqui as entradas das colunas 1 .. NC - 1; o s6_commit aplica as aceitas. Layout: PD_CONV / PD_BD / PD_PLE.
@@ -941,7 +941,7 @@ __device__ __noinline__ void attn_gqa(u32* A_, const LP* lp, float* scr, int* er
 // KQ: KV q4_0 (kvq4.cuh), mais duas (s6_run_q4 / s6_run_long_q4); a f16 compila como antes.
 template <bool LG, bool KQ, int NC = 1>
 __device__ __forceinline__ void s6_body(const Cfg& C) {
-    static_assert(NC == 1 || (!LG && !KQ), "NC > 1: caminho curto com KV f16 (por ora)");
+    static_assert(NC == 1 || LG || !KQ, "NC > 1: caminho curto so com KV f16; o longo com f16 ou q4_0");
     extern __shared__ __align__(16) u8 smem[];
     u8* hcb = smem; float* xp = (float*)(smem + HCB); float* x64 = xp + 2048; u8* xi8 = (u8*)(x64 + 2176);
     float* lo = (float*)(xi8 + 2720); float* ms = lo + 272; u32* tls = (u32*)(ms + 1152); u8* xq8 = (u8*)(tls + (NLAY + 1) * NST);
@@ -981,13 +981,14 @@ __device__ __forceinline__ void s6_body(const Cfg& C) {
     // depois da smem do s6_run, R (128) e sc (RS, WC: 8) do dono em Rx + (j - 1) 136; a coluna 0 fica em Rl / sc. As
     // imagens int8 de x das colunas (layout do xi8) ficam na regiao do hc_up, em X + j ZS: o hc_up da proxima mistura so
     // entra la depois que o misturador as consumiu.
-    constexpr size_t CW = (size_t)(NLAY + 1) * LW; constexpr int ZS = 2720;
-    float* Rx = (float*)(smem + SMEM); u8* X = hcb + HCD;
-    auto RL = [&](int j) { return j ? Rx + (j - 1) * 136 : Rl; };
-    auto SCj = [&](int j) { return j ? Rx + (j - 1) * 136 + 128 : sc; };
+    [[maybe_unused]] constexpr size_t CW = (size_t)(NLAY + 1) * LW; [[maybe_unused]] constexpr int ZS = 2720;
+    float* Rx = (float*)(smem + SMEM); [[maybe_unused]] u8* X = hcb + HCD;
+    [[maybe_unused]] auto RL = [&](int j) { return j ? Rx + (j - 1) * 136 : Rl; };
+    [[maybe_unused]] auto SCj = [&](int j) { return j ? Rx + (j - 1) * 136 + 128 : sc; };
     // zera os acumuladores e contadores (por camada, usados uma vez por token), carrega o residuo e alinha a grade
     for (int i = sm * NT + tid; i < NC * (NLAY + 1) * LZ; i += nsm * NT) C.acc[(size_t)(i / LZ) * LW + i % LZ] = 0;   // NC > 1: uma regiao por coluna
     if (LG && (C.flags & F_QSA)) for (int i = sm * NT + tid; i < (NLAY / 4) * 2048; i += nsm * NT) ((u32*)(C.scr + SCR_HG))[i] = 0u;   // QSA: HG
+    if constexpr (LG && NC > 1) { if (C.flags & F_QSA) for (int j = 1; j < NC; j++) for (int i = sm * NT + tid; i < (NLAY / 4) * 2048; i += nsm * NT) ((u32*)(C.sx + (size_t)(j - 1) * C.zs + SCR_HG))[i] = 0u; }
     if (tl) for (int i = tid; i < (NLAY + 1) * NST; i += NT) tls[i] = 0;
     if (wk && tid < 128) Rl[tid] = __ldcg(C.R + (tid >> 5) * 2048 + eb * 32 + lane);
     if (tid < 32) sc[tid] = 1.f;
@@ -1537,17 +1538,29 @@ __device__ __forceinline__ void s6_body(const Cfg& C) {
 #pragma unroll
                         for (int j = 0; j < NC; j++) red_s64((u64*)(A_ + j * CW + OY) + t * 32 + lane, fx(v[j] * rs[j])); }
                     __syncthreads(); stage(L, 1, 1);   // scratch consumido: hc_up do MoE
-                } else {   // ---------------- atencao, NC colunas (caminho curto, KV f16): a coluna j esta na posicao pos + j
+                } else {   // ---------------- atencao, NC colunas: a coluna j esta na posicao pos + j
+                    // curto (KV f16): scores / softmax / P*V das n + j posicoes aqui; longo (f16 ou q4_0): o attn_gqa (e o QSA) de
+                    // cada coluna em sequencia, com a regiao de acumuladores da coluna e um scr por coluna (SJ: sx + (j - 1) zs)
                     const int kvh = g >> 3;
+                    auto SJ = [&](int j) { return j ? C.sx + (size_t)(j - 1) * (LG ? (size_t)C.zs : (size_t)1024) : C.scr; };
                     cp_wait_all();
                     rowsm<8, NC, 4>(qw, nullptr, 4, 4, X, ZS, la, x64, 128, (float*)hcb);                                          // q
                     rowsm<8, NC, 16>(mw + (size_t)(8192 + eb * 16) * T8, nullptr, 1, 1, X, ZS, la + 64, x64 + 64, 128, (float*)hcb);   // k/v novos
                     for (int i = tid; i < 80 * NC; i += NT) { const int j = i / 80, r = i % 80; const float v = (j ? x64 + (j - 1) * 128 : la)[r];
-                        if (r < 64) ((float*)(A_ + j * CW + OGQ) + g * 264)[c * 64 + r] = v; else (j ? C.sx + (j - 1) * 1024 : C.scr)[eb * 16 + r - 64] = v; }
+                        if (r < 64) ((float*)(A_ + j * CW + OGQ) + g * 264)[c * 64 + r] = v; else SJ(j)[eb * 16 + r - 64] = v; }
                     arrive(A_ + OCG + g * 8, true); arrive(A_ + OC + 16 * EKV, true);
+                    if constexpr (LG) { for (int j = 1; j < NC; j++) arrive(A_ + j * CW + OCG + g * 8, true); }   // o attn_gqa da coluna j espera o q no contador dela
                     ST(6);
                     rowsm<8, NC, 4>(mw + (size_t)(g * 512 + 256 + c * 64) * T8, nullptr, 4, 4, X, ZS, gate, x64 + 896, 64, (float*)hcb);   // gate
                     stage(L, 1, 2);
+                    if constexpr (LG) { if (C.flags & F_QSA) {   // QSA: as 10 linhas do indexer de cada coluna (a da coluna em xp), para o scr dela
+                        const u8* iw = PTR(const u8*, pad[0]);
+                        for (int j = 0; j < NC; j++) {
+                            if (j) { __syncthreads(); for (int i = tid; i < 512; i += NT) ((float4*)xp)[i] = __ldcg((const float4*)(A_ + j * CW + OA) + i); __syncthreads(); }
+                            float* IX = SJ(j) + SCR_IX;
+                            for (int r = wid; r < IXR / NWK; r += NWP) { const int row = eb * (IXR / NWK) + r; const float v = ix_row(iw + (size_t)row * 4096, xp, lane); if (lane == 0) IX[row] = v; }
+                            arrive(A_ + j * CW + OCH + 32, true);
+                        } } }
                     ST(7); wait(A_ + OCG + g * 8, 4); wait(A_ + OC + 16 * EKV, NWK); ST(8);
                     // scratch (imagens consumidas): q da coluna j em S + 256 j, k novo em 2048 + 256 j, v novo (minhas 64) em
                     // 4096 + 64 j, gate em 4608 + 64 j, x do attn_output em 5120 + 64 j
@@ -1556,9 +1569,10 @@ __device__ __forceinline__ void s6_body(const Cfg& C) {
                     float gq = 1.f, gk = 1.f;
                     if (tid < 256) { gq = __ldcg(PTR(const float*, cw) + tid); gk = __ldcg(PTR(const float*, dt) + tid); }
                     __half* K16 = PTR(__half*, st) + (size_t)kvh * C.max_ctx * 256; __half* V16 = PTR(__half*, cst) + (size_t)kvh * C.max_ctx * 256;
+                    const bool rot = KQ && (C.flags & F_ROT);
                     for (int j = 0; j < NC; j++) {   // fase A: norm, rope na posicao pos + j e a celula nova no cache
                         const u32 pj = pos + j;
-                        const float* KN = (j ? C.sx + (j - 1) * 1024 : C.scr) + kvh * 256; const float* VN = (j ? C.sx + (j - 1) * 1024 : C.scr) + 512 + kvh * 256;
+                        const float* KN = SJ(j) + kvh * 256; const float* VN = SJ(j) + 512 + kvh * 256;
                         const float* GQj = (const float*)(A_ + j * CW + OGQ) + g * 264;
                         __syncthreads();
                         if (tid < 256) { qn[tid] = __ldcg(GQj + tid); x64[tid] = __ldcg(KN + tid); }
@@ -1574,14 +1588,47 @@ __device__ __forceinline__ void s6_body(const Cfg& C) {
                             qn[tid] = q0 * cs - q1 * sn; qn[tid + 32] = q0 * sn + q1 * cs; x64[tid] = k0 * cs - k1 * sn; x64[tid + 32] = k0 * sn + k1 * cs;
                         }
                         __syncthreads();
-                        if (tid < 256) { const __half kh = __float2half(x64[tid]); x64[tid] = __half2float(kh);
-                            if (c == 0 && (g & 7) == 0) { K16[(size_t)pj * 256 + tid] = kh; V16[(size_t)pj * 256 + tid] = __float2half(__ldcg(VN + tid)); } }
+                        if constexpr (!KQ) { if (tid < 256) { const __half kh = __float2half(x64[tid]); x64[tid] = __half2float(kh);
+                            if (c == 0 && (g & 7) == 0) { K16[(size_t)pj * 256 + tid] = kh; V16[(size_t)pj * 256 + tid] = __float2half(__ldcg(VN + tid)); } } }
+                        else {   // q4_0: como no passo T = 1 (K no warp 0, as minhas 64 dims de V no warp 2, rodados e quantizados)
+                            void *KB = PTR(void*, st), *VB = PTR(void*, cst);
+                            if (wid == 0) { float r[8];
+#pragma unroll
+                                for (int i = 0; i < 8; i++) r[i] = x64[lane * 8 + i];
+                                if (rot) fwht_warp<8>(r, lane);
+                                const bool w = c == 0 && (g & 7) == 0;
+                                q4_warp<8>(r, lane, w ? kv_nib(KB, C.max_ctx, kvh, pj) : nullptr, kv_sc(KB, C.max_ctx, kvh, pj));
+#pragma unroll
+                                for (int i = 0; i < 8; i++) x64[lane * 8 + i] = r[i]; }
+                            else if (wid == 2) { float r[2] = {__ldcg(VN + c * 64 + 2 * lane), __ldcg(VN + c * 64 + 2 * lane + 1)};
+                                if (rot) fwht_warp<2>(r, lane);
+                                const bool w = (g & 7) == 0;
+                                q4_warp<2>(r, lane, w ? kv_nib(VB, C.max_ctx, kvh, pj) + 32 * c : nullptr, kv_sc(VB, C.max_ctx, kvh, pj) + 2 * c); }
+                        }
                         __syncthreads();
                         if (tid < 256) { S[j * 256 + tid] = qn[tid]; S[2048 + j * 256 + tid] = x64[tid]; }
                         if (tid < 64) S[4096 + j * 64 + tid] = x64[256 + tid];
                     }
                     // as celulas pos .. pos + NC - 2 que as colunas seguintes leem do cache: grade inteira (contador EKV da coluna 1)
                     arrive(A_ + CW + OC + 16 * EKV, true); wait(A_ + CW + OC + 16 * EKV, NWK);
+                    if constexpr (LG) {
+                    for (int j = 0; j < NC; j++) {   // longo: flash-decoding (e QSA) da coluna j sobre as n + j posicoes; saida em pa
+                        __syncthreads();
+                        if (tid < 256) x64[tid] = S[2048 + j * 256 + tid];   // k novo da coluna (o que o cache guarda)
+                        __syncthreads();
+                        attn_gqa<KQ>(A_ + j * CW, lp, SJ(j), C.err, C.max_ctx, L, n + j, g, c, xp, x64, bm, rot, C.flags & F_QSA);
+                        const float* pa = x64 + 320;
+                        __syncthreads();
+                        if (rot) {   // desfaz a rotacao de V nas minhas 64 dims, como no passo T = 1
+                            if (tid < 64) { float o = 0.f; for (int w = 0; w < NWP; w++) o += pa[w * 64 + tid]; x64[tid] = o; }
+                            __syncthreads();
+                            if (wid == 0) { float r[2] = {x64[2 * lane], x64[2 * lane + 1]}; fwht_warp<2>(r, lane); x64[2 * lane] = r[0]; x64[2 * lane + 1] = r[1]; }
+                            __syncthreads();
+                            if (tid < 64) S[5120 + j * 64 + tid] = x64[tid] * sig(S[4608 + j * 64 + tid]);
+                        } else if (tid < 64) { float o = 0.f; for (int w = 0; w < NWP; w++) o += pa[w * 64 + tid]; S[5120 + j * 64 + tid] = o * sig(S[4608 + j * 64 + tid]); }
+                        __syncthreads();
+                    }
+                    } else {
                     for (int j = 0; j < NC; j++) {   // fase B: scores das n + j posicoes
                         const int nj = n + j, pj = (int)pos + j;
                         float* G3 = j ? C.sx + (NC - 1) * 1024 + ((j - 1) * 16 + g) * MAXP : C.scr + 1024 + g * MAXP;
@@ -1641,6 +1688,7 @@ __device__ __forceinline__ void s6_body(const Cfg& C) {
                         __syncthreads();
                         if (tid < 64) { float o = 0.f; for (int w = 0; w < NWP; w++) o += pa[w * 64 + tid]; S[5120 + j * 64 + tid] = o * sig(S[4608 + j * 64 + tid]); }
                         __syncthreads();
+                    }
                     }
                     ST(10);
                     for (int t = wid; t < 64; t += NWP) { float v[NC]; c8pn<NC>(oc, t, lane, S + 5120, 64, v);
@@ -1794,6 +1842,17 @@ extern "C" __global__ void __launch_bounds__(NT, 1) s6_run3(Cfg C) { s6_body<fal
 extern "C" __global__ void __launch_bounds__(NT, 1) s6_run4(Cfg C) { s6_body<false, false, 4>(C); }
 extern "C" __global__ void __launch_bounds__(NT, 1) s6_run6(Cfg C) { s6_body<false, false, 6>(C); }
 extern "C" __global__ void __launch_bounds__(NT, 1) s6_run8(Cfg C) { s6_body<false, false, 8>(C); }
+// caminho longo (pos >= MAXP), KV f16 e q4_0
+extern "C" __global__ void __launch_bounds__(NT, 1) s6_run_long2(Cfg C) { s6_body<true, false, 2>(C); }
+extern "C" __global__ void __launch_bounds__(NT, 1) s6_run_long3(Cfg C) { s6_body<true, false, 3>(C); }
+extern "C" __global__ void __launch_bounds__(NT, 1) s6_run_long4(Cfg C) { s6_body<true, false, 4>(C); }
+extern "C" __global__ void __launch_bounds__(NT, 1) s6_run_long6(Cfg C) { s6_body<true, false, 6>(C); }
+extern "C" __global__ void __launch_bounds__(NT, 1) s6_run_long8(Cfg C) { s6_body<true, false, 8>(C); }
+extern "C" __global__ void __launch_bounds__(NT, 1) s6_run_long_q4_2(Cfg C) { s6_body<true, true, 2>(C); }
+extern "C" __global__ void __launch_bounds__(NT, 1) s6_run_long_q4_3(Cfg C) { s6_body<true, true, 3>(C); }
+extern "C" __global__ void __launch_bounds__(NT, 1) s6_run_long_q4_4(Cfg C) { s6_body<true, true, 4>(C); }
+extern "C" __global__ void __launch_bounds__(NT, 1) s6_run_long_q4_6(Cfg C) { s6_body<true, true, 6>(C); }
+extern "C" __global__ void __launch_bounds__(NT, 1) s6_run_long_q4_8(Cfg C) { s6_body<true, true, 8>(C); }
 
 // ---------------- Rollback da verificacao (docs/mtp-plan.md, Fase 1: resultado)
 // s6_accept: o passo greedy aceita os rascunhos enquanto o argmax da coluna j (ids[j]) for o token da coluna j + 1

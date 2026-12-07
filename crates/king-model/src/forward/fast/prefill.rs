@@ -156,6 +156,7 @@ impl<'g> Model<'g> {
     /// estado (progresso); um erro do sink para ali, com o estado inteiro ate `n`.
     pub fn prefill(&mut self, toks: &[u32], from: Option<usize>, sink: &mut dyn FnMut(usize, &[f32]) -> Res<()>) -> Res<(u32, PrefillStats)> {
         if toks.is_empty() { return Err("prefill vazio".into()); }
+        self.spec_settle()?;
         let t0 = Instant::now();
         self.head_stale.set(false);   // os logits que ficam sao os do prefill (cabeca cheia)
         let fw = self.fast.as_ref().ok_or("prefill so no caminho rapido")?;

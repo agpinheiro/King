@@ -36,9 +36,22 @@ __device__ __forceinline__ float hhi(u32 w) { return __half2float(__ushort_as_ha
 // byte k de w (sem sinal) como float, mais 2^23
 __device__ __forceinline__ float ub(u32 w, int k) { return __uint_as_float(__byte_perm(w, 0x4B000000u, 0x7440 | k)); }
 // 4 bytes de w contra 4 floats de x; `bias` = 2^23 + deslocamento dos bytes
+// KING_FMA (s6.cu, compilado com -fmad=false): os FMA escritos a mao, iguais em toda instancia do King Engine; sem ele a
+// expressao de sempre, que o nvcc contrai como quiser (gemv_fast.cu, prefill).
+#ifdef KING_FMA
+#define FMA __fmaf_rn
+__device__ __forceinline__ float dot4(u32 w, float4 x, float bias) {
+    return FMA(ub(w, 3) - bias, x.w, FMA(ub(w, 2) - bias, x.z, FMA(ub(w, 1) - bias, x.y, (ub(w, 0) - bias) * x.x)));
+}
+// acc + dot4: a soma fora da cadeia de FMA (a cadeia de 4 de cada dot4 e independente das outras: ILP nos lacos de 8 / 16;
+// com o acumulador dentro dela o laco virava uma cadeia serial de 32 FMA e o T = 1 perdia ~2 %)
+__device__ __forceinline__ float dot4a(u32 w, float4 x, float bias, float acc) { return acc + dot4(w, x, bias); }
+#else
 __device__ __forceinline__ float dot4(u32 w, float4 x, float bias) {
     return (ub(w, 0) - bias) * x.x + (ub(w, 1) - bias) * x.y + (ub(w, 2) - bias) * x.z + (ub(w, 3) - bias) * x.w;
 }
+__device__ __forceinline__ float dot4a(u32 w, float4 x, float bias, float acc) { return acc + dot4(w, x, bias); }
+#endif
 __device__ __forceinline__ float4 ld4(const float* p) { return *(const float4*)p; }
 __device__ __forceinline__ int sbyte(const u32* w, int i) { return (int)(signed char)((w[i >> 2] >> ((i & 3) * 8)) & 0xffu); }
 
@@ -70,7 +83,11 @@ template <int TY> __device__ __forceinline__ float unit_dot(const u32* c, u32 t0
 
 template <> __device__ __forceinline__ float unit_dot<0>(const u32* c, u32, u32, const float* xu, const float*) {
     float4 x = ld4(xu);
+#ifdef KING_FMA
+    return FMA(__uint_as_float(c[3]), x.w, FMA(__uint_as_float(c[2]), x.z, FMA(__uint_as_float(c[1]), x.y, __uint_as_float(c[0]) * x.x)));
+#else
     return __uint_as_float(c[0]) * x.x + __uint_as_float(c[1]) * x.y + __uint_as_float(c[2]) * x.z + __uint_as_float(c[3]) * x.w;
+#endif
 }
 
 template <> __device__ __forceinline__ float unit_dot<8>(const u32* c, u32 t0, u32, const float* xu, const float*) {
@@ -79,8 +96,12 @@ template <> __device__ __forceinline__ float unit_dot<8>(const u32* c, u32 t0, u
     for (int b = 0; b < 2; b++) {
         float a = 0.f;
 #pragma unroll
-        for (int i = 0; i < 8; i++) a += dot4(c[b * 8 + i] ^ 0x80808080u, ld4(xu + b * 32 + i * 4), B0 + 128.f);
+        for (int i = 0; i < 8; i++) a = dot4a(c[b * 8 + i] ^ 0x80808080u, ld4(xu + b * 32 + i * 4), B0 + 128.f, a);
+#ifdef KING_FMA
+        acc = FMA(b ? hhi(t0) : hlo(t0), a, acc);
+#else
         acc += (b ? hhi(t0) : hlo(t0)) * a;
+#endif
     }
     return acc;
 }
@@ -106,8 +127,8 @@ template <bool Q5> __device__ __forceinline__ float dot_q45(const u32* c, const 
                     lo |= ((b >> (2 * g)) & 0x01010101u) << 4;
                     hi |= ((b >> (2 * g + 1)) & 0x01010101u) << 4;
                 }
-                a1 += dot4(lo, ld4(xu + 64 * g + 16 * h + 4 * w), B0);
-                a2 += dot4(hi, ld4(xu + 64 * g + 32 + 16 * h + 4 * w), B0);
+                a1 = dot4a(lo, ld4(xu + 64 * g + 16 * h + 4 * w), B0, a1);
+                a2 = dot4a(hi, ld4(xu + 64 * g + 32 + 16 * h + 4 * w), B0, a2);
             }
         acc += d * s1 * a1 - mn * m1 * xsum[2 * g];
         acc += d * s2 * a2 - mn * m2 * xsum[2 * g + 1];
@@ -135,10 +156,14 @@ template <> __device__ __forceinline__ float unit_dot<14>(const u32* c, u32 t0, 
                 q[2] = ((A >> 4) & 0x0F0F0F0Fu) | (((h >> 4) & 0x03030303u) << 4);
                 q[3] = ((Bq >> 4) & 0x0F0F0F0Fu) | (((h >> 6) & 0x03030303u) << 4);
 #pragma unroll
-                for (int k = 0; k < 4; k++) a[k] += dot4(q[k], ld4(xu + 128 * n + 32 * k + 16 * cc + 4 * w), B0 + 32.f);
+                for (int k = 0; k < 4; k++) a[k] = dot4a(q[k], ld4(xu + 128 * n + 32 * k + 16 * cc + 4 * w), B0 + 32.f, a[k]);
             }
 #pragma unroll
+#ifdef KING_FMA
+            for (int k = 0; k < 4; k++) acc = FMA(d * (float)sbyte(sc, 8 * n + cc + 2 * k), a[k], acc);
+#else
             for (int k = 0; k < 4; k++) acc += d * (float)sbyte(sc, 8 * n + cc + 2 * k) * a[k];
+#endif
         }
     return acc;
 }
@@ -182,7 +207,11 @@ template <> __device__ __forceinline__ float unit_dot8<8>(const u32* c, u32 t0, 
             s = DP(c[b * 8 + i * 4], v.x, s); s = DP(c[b * 8 + i * 4 + 1], v.y, s);
             s = DP(c[b * 8 + i * 4 + 2], v.z, s); s = DP(c[b * 8 + i * 4 + 3], v.w, s);
         }
+#ifdef KING_FMA
+        acc = FMA((b ? hhi(t0) : hlo(t0)) * ds[2 * b], (float)s, acc);
+#else
         acc += (b ? hhi(t0) : hlo(t0)) * ds[2 * b] * (float)s;
+#endif
     }
     return acc;
 }
@@ -214,8 +243,13 @@ template <bool Q5> __device__ __forceinline__ float dot8_q45(const u32* c, const
                 i2 = dp4a_us(hi, ph[w], i2);
             }
         }
+#ifdef KING_FMA
+        acc += FMA(d * s1 * ds[4 * g], (float)i1, -(mn * m1 * ds[4 * g + 1]));
+        acc += FMA(d * s2 * ds[4 * g + 2], (float)i2, -(mn * m2 * ds[4 * g + 3]));
+#else
         acc += d * s1 * ds[4 * g] * (float)i1 - mn * m1 * ds[4 * g + 1];
         acc += d * s2 * ds[4 * g + 2] * (float)i2 - mn * m2 * ds[4 * g + 3];
+#endif
     }
     return acc;
 }
@@ -243,7 +277,11 @@ template <> __device__ __forceinline__ float unit_dot8<14>(const u32* c, u32 t0,
                 }
             }
 #pragma unroll
+#ifdef KING_FMA
+            for (int k = 0; k < 4; k++) acc = FMA(d * (float)sbyte(sc, 8 * n + cc + 2 * k) * ds[2 * (4 * n + k)], (float)a[k], acc);
+#else
             for (int k = 0; k < 4; k++) acc += d * (float)sbyte(sc, 8 * n + cc + 2 * k) * ds[2 * (4 * n + k)] * (float)a[k];
+#endif
         }
     return acc;
 }
@@ -264,7 +302,11 @@ template <> __device__ __forceinline__ float unit_dot8<23>(const u32* c, u32 t0,
             s = __dp4a((int)(v.x ^ 0x80808080u), pl[w], s);
             s = __dp4a((int)(v.y ^ 0x80808080u), ph[w], s);
         }
+#ifdef KING_FMA
+        acc = FMA(d * (float)(ls - 32) * ds[2 * ib], (float)s, acc);
+#else
         acc += d * (float)(ls - 32) * ds[2 * ib] * (float)s;
+#endif
     }
     return acc;
 }

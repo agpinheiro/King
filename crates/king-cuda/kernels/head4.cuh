@@ -57,14 +57,14 @@ __device__ __forceinline__ void half_scr(const u32* h, const u32* b4, const u32*
                 for (int kq = 0; kq < 4; kq++) k[kq] = (k[kq] << 1) | hs_spread((hb >> (4 * kq)) & 15u);
             }
 #pragma unroll
-            for (int kq = 0; kq < 4; kq++) a[kq] += dot4(k[kq], ld4(xu + 128 * n + 32 * kq + 16 * cc + 4 * w), B5 ? B0 + 16.f : B0 + 8.f);
+            for (int kq = 0; kq < 4; kq++) a[kq] = dot4a(k[kq], ld4(xu + 128 * n + 32 * kq + 16 * cc + 4 * w), B5 ? B0 + 16.f : B0 + 8.f, a[kq]);
         }
 #pragma unroll
         for (int kq = 0; kq < 4; kq++) {
             const int sb = 8 * n + cc + 2 * kq;
             const float v = d * (float)sbyte(sc, sb);
-            acc += v * (B5 ? 2.f * a[kq] + 0.5f * xs[sb] : 4.f * a[kq] + 1.5f * xs[sb]);
-            bnd += fabsf(v) * xl[sb];
+            acc = FMA(v, B5 ? FMA(2.f, a[kq], 0.5f * xs[sb]) : FMA(4.f, a[kq], 1.5f * xs[sb]), acc);
+            bnd = FMA(fabsf(v), xl[sb], bnd);
         }
     }
 }
@@ -82,14 +82,14 @@ __device__ __forceinline__ void unit_ref(const u32* sc, const u32* bt, float d, 
                 const int g = (n * 2 + cc) * 4 + w;
                 const u32 h = bt[g >> 1] >> ((g & 1) * 16);
 #pragma unroll
-                for (int kq = 0; kq < 4; kq++) a[kq] += dot4(hs_spread((h >> (4 * kq)) & 15u), ld4(xu + 128 * n + 32 * kq + 16 * cc + 4 * w), B0);
+                for (int kq = 0; kq < 4; kq++) a[kq] = dot4a(hs_spread((h >> (4 * kq)) & 15u), ld4(xu + 128 * n + 32 * kq + 16 * cc + 4 * w), B0, a[kq]);
             }
 #pragma unroll
             for (int kq = 0; kq < 4; kq++) {
                 const int sb = 8 * n + cc + 2 * kq;
                 const float v = d * (float)sbyte(sc, sb);
-                acc += v * (2.f * a[kq] - xs[sb]);
-                bnd += fabsf(v) * xl[sb];
+                acc = FMA(v, FMA(2.f, a[kq], -xs[sb]), acc);
+                bnd = FMA(fabsf(v), xl[sb], bnd);
             }
         }
     s = acc; b = 0.5f * bnd;

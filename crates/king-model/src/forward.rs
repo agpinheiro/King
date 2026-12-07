@@ -487,6 +487,7 @@ impl<'g> Model<'g> {
     /// Nova sequencia: zera estados GDN, historico do PLE e a lista de tokens (o KV e lido so ate a posicao atual).
     pub fn reset(&mut self) -> Res<()> {
         if self.fast.as_ref().is_some_and(|f| f.pending()) { return Err("reset com a camada 0 do proximo token ja lancada (decode_chain sem seguimento)".into()); }
+        self.spec_drop();
         for st in self.gdn.iter().flatten() { self.s.memset(&st.conv, 0).map_err(e)?; self.s.memset(&st.s, 0).map_err(e)?; }
         self.ple.reset(&self.s)?;
         self.tokens.clear();
@@ -524,6 +525,7 @@ impl<'g> Model<'g> {
     /// Guarda o estado recorrente e `tokens` em `snap` (aloca na primeira vez, ~63 MiB). O KV nao e copiado: e indexado por
     /// posicao, e voltar a um prefixo so precisa truncar `tokens` (`restore_state`).
     pub fn save_state(&self, snap: &mut Option<Snapshot>) -> Res<()> {
+        if self.spec_pending() { return Err("save_state com verificacao pendente (spec_commit antes)".into()); }
         let rg = self.state_regions();
         let total: usize = rg.iter().map(|r| r.1).sum();
         let host = self.snap_host.get();
@@ -550,6 +552,7 @@ impl<'g> Model<'g> {
     /// fica la e e sobrescrito).
     pub fn restore_state(&mut self, snap: &Snapshot) -> Res<()> {
         if self.fast.as_ref().is_some_and(|f| f.pending()) { return Err("restore_state com decode_chain pendente".into()); }
+        self.spec_drop();
         let rg = self.state_regions();
         if rg.iter().map(|r| r.1).sum::<usize>() != snap.buf.bytes() { return Err("restore_state: snapshot de outro layout".into()); }
         let mut off = 0;

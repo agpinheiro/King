@@ -49,17 +49,22 @@ impl GpuSampler {
     /// candidatos demais para a GPU, o host sorteia sobre os logits ja penalizados) fica em `tok` (i32). `posp` vai para o
     /// argmax (soma 1 na posicao do decode; 0 = nao mexe).
     pub fn enqueue(&self, s: &Stream, logits: &DevBuf, tok: &DevBuf, posp: u64, gs: &GpuSample) -> Res<()> {
-        let n = (logits.bytes / 4) as i32;
+        self.enqueue_ptr(s, logits.ptr, logits.bytes / 4, tok.ptr, posp, gs)
+    }
+
+    /// `enqueue` sobre ponteiros: `n` logits em `logits`, o id em `tok` (a verificacao especulativa: uma coluna por vez).
+    pub fn enqueue_ptr(&self, s: &Stream, logits: u64, n: usize, tok: u64, posp: u64, gs: &GpuSample) -> Res<()> {
+        let n = n as i32;
         if gs.penalty != 1.0 && !gs.pen_ids.is_empty() {
             let ids: Vec<u32> = gs.pen_ids.iter().copied().filter(|&t| t < n as u32).collect();
             if ids.len() * 4 > self.ids.borrow().bytes { *self.ids.borrow_mut() = DevBuf::new(ids.len().next_power_of_two() * 4).map_err(e)?; }
             let ib = self.ids.borrow();
             s.copy_htod(&ib, &ids).map_err(e)?;
-            let (mut x, mut ip, mut nn, mut p) = (logits.ptr, ib.ptr, ids.len() as i32, gs.penalty);
+            let (mut x, mut ip, mut nn, mut p) = (logits, ib.ptr, ids.len() as i32, gs.penalty);
             // SAFETY: samp_pen(float*, const int*, int, float); ids distintos e < n.
             unsafe { s.launch(self.pen, Launch { grid: (ids.len().div_ceil(256) as u32, 1, 1), block: (256, 1, 1), smem: 0 }, &mut [arg!(x), arg!(ip), arg!(nn), arg!(p)]).map_err(e)?; }
         }
-        let (mut x, mut nn, mut pv, mut pi, mut ac, mut o, mut pp) = (logits.ptr, n, self.pv.ptr, self.pi.ptr, self.acnt.ptr, tok.ptr, posp);
+        let (mut x, mut nn, mut pv, mut pi, mut ac, mut o, mut pp) = (logits, n, self.pv.ptr, self.pi.ptr, self.acnt.ptr, tok, posp);
         // SAFETY: argmax_mb(const float*, int, float*, int*, unsigned*, int*, unsigned*).
         unsafe { s.launch(self.argmax, Launch { grid: (ARGMAX_G, 1, 1), block: (1024, 1, 1), smem: 0 }, &mut [arg!(x), arg!(nn), arg!(pv), arg!(pi), arg!(ac), arg!(o), arg!(pp)]).map_err(e)?; }
         if gs.temperature > 0.0 {

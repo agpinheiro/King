@@ -372,6 +372,8 @@ Por que essa:
     consegue reproduzi-lo num `old_string`, e o Edit falha.
   - Aconteceu com `king-tok/src/lib.rs`. A carga b passou a usar `king-gguf/src/lib.rs`.
   - Vale tratar no servidor: tokenizar o conteudo das mensagens sem especiais e so o template com especiais.
+  - Corrigido depois (`Tokenizer::encode_prompt`): o texto das mensagens e sempre texto; sem especial no conteudo os
+    ids sao os de antes.
 
 ## 10. Reproducao
 

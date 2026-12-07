@@ -292,6 +292,7 @@ impl Engine<'_> {
                 continue;
             }
             if let Some(sp) = self.spec.as_mut().filter(|_| spec_on) { sp.learn(&plan, 0); }
+            let tv = Instant::now();
             if greedy { next = self.m.decode(next)?; }
             else if host {
                 self.m.decode(next)?;
@@ -300,6 +301,8 @@ impl Engine<'_> {
                 samp_ms += tsm.elapsed().as_secs_f64() * 1e3;
                 if dump { probs.push(last_dist(&cand, pp)); }
             } else { next = self.pick(Some(next), &hist, pp, &mut rng, &mut cand, false, &mut nfb)?; }
+            // V(1) online (sem o rascunho sombra do plan): a politica compara a especulacao com o passo real
+            if let Some(sp) = self.spec.as_mut().filter(|_| spec_on) { sp.pol.observe_v(1, tv.elapsed().as_secs_f64() * 1e3); }
             steps.push(ts.elapsed().as_secs_f64() * 1e3);
         };
         self.cand = cand;

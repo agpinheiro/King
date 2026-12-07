@@ -149,6 +149,8 @@ const DECAY: f64 = 0.97;
 const D_DECAY: f64 = 0.9;
 /// Observacoes esperando tokens; acima disso a mais velha cai (so acontece se o chamador parar de chamar `plan`).
 const PEND_MAX: usize = 32;
+/// Passos sem o DFlash2 ate um rascunho sombra dele (~1 ms a cada 16 passos de ~5,5 ms: ~1 %).
+const D_SHADOW: u32 = 16;
 /// Prior do lookup: aceitacao 0,5 com peso 2 (`accd`/`tried` = 1/2), pessimista de proposito: com qualquer V(T) real
 /// (V(2) > 1,5 V(1)) ele nao rascunha sem evidencia, e a evidencia vem de graca pelo contrafactual (antes era 0,7, que
 /// com a tabela da Fase 1c ja pagava k = 2 sem nada observado: o `new` rascunhava a toa em cada balde novo). O DFlash2
@@ -171,8 +173,10 @@ struct Pend { at: usize, last: u32, src: Src, b: usize, cont: Vec<u32> }
 /// - DFlash2: o rascunho e sempre de `dk` tokens (o custo dele quase nao depende de k: as 5 camadas leem os pesos uma vez
 ///   para o bloco), a verificacao so dos k que pagam mais, k em {1, 2, 3} pela aceitacao por posicao, e as posicoes alem
 ///   de k resolvidas como as do lookup. Entra se pagar V(k + 1) + o custo dele e se render mais que o rascunho do lookup
-///   (o lookup com casamento >= `dflash_min` tem preferencia); senao, T = 1, com uma sonda (verificando k = 1) depois de
-///   32 passos sem pagar, dobrando ate 512 enquanto ele nao voltar a pagar.
+///   (o lookup com casamento >= `dflash_min` tem preferencia); senao, T = 1 (ou o lookup), e a cada `D_SHADOW` passos
+///   assim ele rascunha **sem verificar** (sombra, ~1 ms): o contrafactual resolve o rascunho contra os tokens emitidos e
+///   a estimativa dele nao envelhece. Antes era uma sonda (k = 1) com intervalo dobrando de 32 a 512: com a aceitacao
+///   perto do limite, uma sequencia ruim o tirava por milhares de passos (log do usuario, 2026-12-07).
 pub struct Policy {
     pub cost: Cost,
     tried: [[f64; KMAX + 1]; BUCKETS.len()],
@@ -190,9 +194,10 @@ pub struct Policy {
     d_tried: [f64; KMAX + 1],
     d_accd: [f64; KMAX + 1],
     pub d_cost: f64,
+    /// passos sem o DFlash2 desde o ultimo rascunho dele (sombra a cada `D_SHADOW`)
     d_skip: u32,
-    /// passos sem pagar ate a proxima sonda do DFlash2 (32 ..= 512, dobra a cada sonda; volta a 32 quando ele paga)
-    d_probe: u32,
+    /// rascunhos sombra do DFlash2 (sem verificacao)
+    pub d_shadow: u64,
     /// Contadores (passos, rascunhados, aceitos, tokens) por fonte: [lookup, dflash]
     pub stats: [[u64; 4]; 2],
     pub t1_steps: u64,
@@ -203,7 +208,7 @@ impl Policy {
         Policy { cost, tried: [[2.0; KMAX + 1]; BUCKETS.len()], accd: [[L_PRIOR; KMAX + 1]; BUCKETS.len()], pend: vec![], lk: Lookup::new(),
                  dk: k_fit(dk.clamp(1, KMAX)), dflash, dflash_min: std::env::var("KING_SPEC_DMIN").ok().and_then(|v| v.parse().ok()).unwrap_or(6),
                  lookup: true, d_force: false, d_tried: [2.0; KMAX + 1], d_accd: [1.4; KMAX + 1],
-                 d_cost: 1.4, d_skip: 0, d_probe: 32, stats: [[0; 4]; 2], t1_steps: 0 }
+                 d_cost: 1.4, d_skip: 0, d_shadow: 0, stats: [[0; 4]; 2], t1_steps: 0 }
     }
 
     /// O melhor k em `KS` (ate `kmax`) para a aceitacao por posicao `acc/tried` e o custo extra `extra` (ms): (k, tokens/ms).
@@ -266,16 +271,15 @@ impl Policy {
         if self.dflash {
             let (k, dr) = self.best_k(&self.d_accd, &self.d_tried, self.dk, self.d_cost);
             let pays = self.d_force || (k > 0 && (d.is_empty() || dr > lr));
-            if pays { self.d_skip = 0; self.d_probe = 32; } else { self.d_skip += 1; }
-            let probe = !pays && self.d_skip >= self.d_probe;
-            if probe { self.d_skip = 0; self.d_probe = (self.d_probe * 2).min(512); }
-            if pays || probe {
-                let kv = if self.d_force { self.dk } else if probe { 1 } else { k };
+            if pays { self.d_skip = 0; } else { self.d_skip += 1; }
+            let shadow = !pays && self.d_skip >= D_SHADOW;
+            if pays || shadow {
+                let kv = if self.d_force { self.dk } else { k };
                 let mut dd = dflash(self.dk);
                 if !dd.is_empty() {
                     self.push(hist, Src::Dflash, 0, &dd);
-                    dd.truncate(kv);
-                    return Plan { src: Src::Dflash, draft: dd };
+                    if shadow { self.d_skip = 0; self.d_shadow += 1; }
+                    else { dd.truncate(kv); return Plan { src: Src::Dflash, draft: dd }; }
                 }
             }
         }
@@ -296,10 +300,12 @@ impl Policy {
         s[0] += 1; s[1] += k as u64; s[2] += a as u64; s[3] += a as u64 + 1;
     }
 
-    /// Custo medido de uma verificacao de `t` colunas (ms de parede, com a sincronizacao): media movel sobre a tabela.
+    /// Custo medido de um passo de `t` colunas (ms de parede, com a sincronizacao): media movel sobre a tabela.
     /// O V(T) cresce com a profundidade (curto 13,3 ms em T = 4, ~15 com 29k de contexto); a tabela fixa subestimava.
+    /// O V(1) tambem: a tabela diz 4,75 ms e o passo real no server fica em 5,5-5,9 (QSA, contexto), o que exigia ~85 %
+    /// de aceitacao do DFlash2 para pagar em vez de ~72 %.
     pub fn observe_v(&mut self, t: usize, ms: f64) {
-        if (2..=KMAX + 1).contains(&t) && ms > 0.0 && ms < 1e3 { self.cost.0[t] = 0.9 * self.cost.0[t] + 0.1 * ms; }
+        if (1..=KMAX + 1).contains(&t) && ms > 0.0 && ms < 1e3 { self.cost.0[t] = 0.9 * self.cost.0[t] + 0.1 * ms; }
     }
 
     /// Resumo para o log: "lookup p passos k/a; dflash ...; T=1 n".
@@ -313,7 +319,8 @@ impl Policy {
         let d = |i: usize| -> [u64; 4] { std::array::from_fn(|j| self.stats[i][j] - m0.0[i][j]) };
         let (st, t1) = ([d(0), d(1)], self.t1_steps - m0.1);
         let f = |s: &[u64; 4]| if s[0] == 0 { "0".to_string() } else { format!("{} passos, {} rascunhados, {} aceitos ({:.0} %), {:.2} tokens/passo", s[0], s[1], s[2], 100.0 * s[2] as f64 / s[1].max(1) as f64, s[3] as f64 / s[0] as f64) };
-        format!("lookup {}; dflash2 {}; T=1 {} passos", f(&st[0]), f(&st[1]), t1)
+        format!("lookup {}; dflash2 {}{}; T=1 {} passos; V(1) {:.2} ms, V(4) {:.2} ms", f(&st[0]), f(&st[1]),
+                if self.d_shadow > 0 { format!(" (sombras {} no total)", self.d_shadow) } else { String::new() }, t1, self.cost.v(1), self.cost.v(4))
     }
 }
 
@@ -458,15 +465,15 @@ mod tests {
         let pl = p.plan(&[1, 2, 3], &mut |k| { asked.push(k); vec![7, 8, 9] });
         assert_eq!(pl.draft, vec![7, 8, 9]);
         assert!(asked.iter().all(|&k| k == 3));
-        // aceitacao baixa: T = 1, e a sonda (k = 1) depois de 32 passos
+        // aceitacao baixa: T = 1 sempre, com um rascunho sombra (nao verificado) a cada D_SHADOW passos
         set(&mut p, [0.3, 0.3, 0.3]);
-        let mut n_probe = 0;
+        let mut n_asked = 0;
         for i in 0..64u32 {
-            let pl = p.plan(&[1, 2, 3 + i], &mut |_| vec![7, 8, 9]);
-            if pl.src == Src::Dflash { assert_eq!(pl.draft.len(), 1); n_probe += 1; }
+            let pl = p.plan(&[1, 2, 3 + i], &mut |_| { n_asked += 1; vec![7, 8, 9] });
+            assert_eq!(pl.src, Src::None);
             p.learn(&pl, 0, 1.5);
         }
-        assert_eq!(n_probe, 1);
+        assert_eq!(n_asked, 64 / D_SHADOW as usize);
     }
 
     #[test]

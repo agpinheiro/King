@@ -301,6 +301,215 @@ __device__ __forceinline__ void hscr_body(const Cfg& C) {
 extern "C" __global__ void __launch_bounds__(NT, 1) s6_hscr(Cfg C) { hscr_body<false>(C); }
 extern "C" __global__ void __launch_bounds__(NT, 1) s6_hscr5(Cfg C) { hscr_body<true>(C); }
 
+// ---- Cabeca com triagem de NC colunas (verificacao, greedy k' = 1): UM lancamento cooperativo que le o plano de 4 bits uma
+// vez para as NC colunas (antes: NC lancamentos de s6_hscr, cada um lendo os 290 MB). Por coluna, a mesma conta do head_scr<false>
+// bit a bit (mesma conversao do nibble, a mesma cadeia de FMA do dot4a e a mesma dobra em acc / bnd): S, B, L1, refino e L
+// iguais aos do s6_hscr da coluna, e as linhas reavaliadas no Q6_K exato com os mesmos bits do rows<14>. S e B ficam na
+// memoria global (NC x 3032 linhas por SM nao cabem na smem junto com os x das colunas).
+// Scratch hv (s6/head.rs: HV_LEN): G1 [8][HS_GV], G2 [8][HS_GV] f32, listas [8][HS_CAP] i32, SB [8][4 nht] float2.
+#define HX 2080   // floats por coluna na smem: 8 unidades x 260
+#define HS_GV 2048
+template <int NC>
+__device__ __forceinline__ void half_scrN(const u32* h, const u32* sc, int n, float d, const float* xu, const float* xs, const float* xl, float* acc, float* bnd) {
+#pragma unroll
+    for (int cc = 0; cc < 2; cc++)
+#pragma unroll
+        for (int kq = 0; kq < 4; kq++) {
+            float a[NC];
+#pragma unroll
+            for (int j = 0; j < NC; j++) a[j] = 0.f;
+#pragma unroll
+            for (int w = 0; w < 4; w++) {
+                const int g = cc * 4 + w;
+                const u32 k = ((kq & 1 ? h[2 * g + 1] : h[2 * g]) >> (kq & 2 ? 4 : 0)) & 0x0F0F0F0Fu;
+                const float bias = B0 + 8.f;
+                const float f0 = ub(k, 0) - bias, f1 = ub(k, 1) - bias, f2 = ub(k, 2) - bias, f3 = ub(k, 3) - bias;
+                const int o = 128 * n + 32 * kq + 16 * cc + 4 * w;
+#pragma unroll
+                for (int j = 0; j < NC; j++) { const float4 x = ld4(xu + j * HX + o); a[j] = a[j] + FMA(f3, x.w, FMA(f2, x.z, FMA(f1, x.y, f0 * x.x))); }
+            }
+            const int sb = 8 * n + cc + 2 * kq;
+            const float v = d * (float)sbyte(sc, sb);
+#pragma unroll
+            for (int j = 0; j < NC; j++) { acc[j] = FMA(v, FMA(4.f, a[j], 1.5f * xs[j * 128 + sb]), acc[j]); bnd[j] = FMA(fabsf(v), xl[j * 128 + sb], bnd[j]); }
+        }
+}
+
+// Passo A do head_scrN (funcao propria: a alocacao de registradores do laco quente nao divide espaco com os passos B a D)
+template <int NC>
+__device__ __noinline__ void hsN_a(const u8* m4, float2* SB, size_t sbs, float* G1, int t0, int nt, const float* x64, const float* xs, const float* xl) {
+    const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31, sm = blockIdx.x, u = lane & 7;
+    // ---- A: as minhas linhas contra as NC colunas, meias unidades em voo como no head_scr
+    float wm[NC];
+#pragma unroll
+    for (int j = 0; j < NC; j++) wm[j] = __int_as_float(0xff800000);
+    u32 h0[16], h1[16], sc[4], dh = 0;
+    auto ldh = [&](int k, int n, u32* hq) {
+        const size_t t = (size_t)(t0 + k);
+#pragma unroll
+        for (int i = 0; i < 4; i++) { const uint4 v = __ldcs((const uint4*)(m4 + t * TS4 + (4 * n + i) * 512) + lane); hq[4 * i] = v.x; hq[4 * i + 1] = v.y; hq[4 * i + 2] = v.z; hq[4 * i + 3] = v.w; }
+    };
+    auto ldm = [&](int k) {
+        const u8* tp = m4 + (size_t)(t0 + k) * TS4;
+        const uint4 v = __ldcs((const uint4*)(tp + 8 * 512) + lane); sc[0] = v.x; sc[1] = v.y; sc[2] = v.z; sc[3] = v.w;
+        dh = __ldcs((const unsigned short*)(tp + 9 * 512) + lane);
+    };
+    if (wid < nt) { ldh(wid, 0, h0); ldm(wid); }
+    for (int k = wid; k < nt; k += NWP) {
+        ldh(k, 1, h1);
+        const u32 scc[4] = {sc[0], sc[1], sc[2], sc[3]};
+        const float d = hlo(dh);
+        float s[NC], b[NC];
+#pragma unroll
+        for (int j = 0; j < NC; j++) { s[j] = 0.f; b[j] = 0.f; }
+        half_scrN<NC>(h0, scc, 0, d, x64 + u * 260, xs + u * 16, xl + u * 16, s, b);
+        if (k + NWP < nt) { ldh(k + NWP, 0, h0); ldm(k + NWP); }
+        half_scrN<NC>(h1, scc, 1, d, x64 + u * 260, xs + u * 16, xl + u * 16, s, b);
+        const int r = (t0 + k) * 4 + (lane >> 3);
+#pragma unroll
+        for (int j = 0; j < NC; j++) {
+            float sj = s[j], bj = b[j] * 1.5f;
+            for (int o = 4; o; o >>= 1) { sj += __shfl_xor_sync(0xffffffffu, sj, o); bj += __shfl_xor_sync(0xffffffffu, bj, o); }
+            bj = bj * HS_SL + HS_EPS;
+            if (u == 0) { __stcg(SB + j * sbs + r, make_float2(sj, bj)); wm[j] = fmaxf(wm[j], sj - bj); }
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < NC; j++) {
+        float w = wm[j];
+        for (int o = 16; o; o >>= 1) w = fmaxf(w, __shfl_xor_sync(0xffffffffu, w, o));
+        if (lane == 0) G1[j * HS_GV + sm * NWP + wid] = w;
+    }
+}
+
+template <int NC>
+__device__ __forceinline__ void head_scrN(const u8* mw, const u8* m4, const u8* m1, float* hv, float* logits, size_t lstr, u32* A0, int* err,
+                                       int t0, int nt, int nsm, int nht, const float* x64, u8* hcb) {
+    constexpr size_t CWH = (size_t)(NLAY + 1) * LW;
+    const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31, sm = blockIdx.x, u = lane & 7, nr = nt * 4;
+    float *xs = (float*)hcb, *xl = xs + NC * 128;
+    u32 *hist = (u32*)(xl + NC * 128), *shv = hist + 256, *nl = shv + 2; float* Ls = (float*)(nl + 2); int* own = (int*)(Ls + 8);
+    float *G1 = hv, *G2 = hv + 8 * HS_GV; int* cand = (int*)(hv + 16 * HS_GV); float2* SB = (float2*)(cand + 8 * HS_CAP);
+    const size_t sbs = (size_t)4 * nht;
+    for (int i = tid; i < NC * 128; i += NT) {
+        const int j = i >> 7, q = i & 127;
+        float a = 0.f, b = 0.f;
+        for (int l = 0; l < 16; l++) { const int e = q * 16 + l; const float v = x64[j * HX + (e >> 8) * 260 + (e & 255)]; a += v; b += fabsf(v); }
+        xs[i] = a; xl[i] = b;
+    }
+    for (int j = 0; j < NC; j++) for (int r = tid; r < nr; r += NT) logits[j * lstr + (size_t)t0 * 4 + r] = __int_as_float(0xff800000);
+    __syncthreads();
+    hsN_a<NC>(m4, SB, sbs, G1, t0, nt, x64, xs, xl);
+    hs_sync(A0 + OC + 16 * E4, nsm, err, NLAY);
+    // ---- B: por coluna, as minhas linhas com hi >= L1 ganham o 5o bit
+    for (int j = 0; j < NC; j++) {
+        const float L1 = hs_kth(G1 + j * HS_GV, nsm * NWP, 1, hist, shv);
+        if (tid == 0) { *nl = 0; Ls[j] = L1; }
+        __syncthreads();
+        float2* sbj = SB + j * sbs + (size_t)t0 * 4;
+        for (int r0 = wid * 32; r0 < nr; r0 += NT) {
+            const int r = r0 + lane;
+            bool p = false;
+            if (r < nr) { const float2 v = __ldcg(sbj + r); p = v.x + v.y >= L1; }
+            const unsigned m = __ballot_sync(0xffffffffu, p);
+            if (m) {
+                u32 base = 0;
+                if (lane == __ffs(m) - 1) base = atomicAdd(nl, (u32)__popc(m));
+                base = __shfl_sync(0xffffffffu, base, __ffs(m) - 1);
+                if (p) own[base + __popc(m & ((1u << lane) - 1u))] = r;
+            }
+        }
+        __syncthreads();
+        const int no = (int)*nl;
+        float wm2 = __int_as_float(0xff800000);
+        for (int g = wid; 4 * g < no; g += NWP) {
+            const int q = 4 * g + (lane >> 3);
+            const bool ok = q < no;
+            const int r = own[ok ? q : 4 * g];
+            const size_t t = (size_t)(t0 + (r >> 2));
+            const int l = (r & 3) * 8 + u;
+            const uint4 sv = __ldcs((const uint4*)(m4 + t * TS4 + 8 * 512) + l);
+            const u32 scq[4] = {sv.x, sv.y, sv.z, sv.w};
+            u32 bt[8];
+#pragma unroll
+            for (int i = 0; i < 2; i++) { const uint4 v = __ldcs((const uint4*)(m1 + t * TB1 + i * 512) + l); bt[4 * i] = v.x; bt[4 * i + 1] = v.y; bt[4 * i + 2] = v.z; bt[4 * i + 3] = v.w; }
+            const float d = hlo(__ldcs((const unsigned short*)(m4 + t * TS4 + 9 * 512) + l));
+            float s, b;
+            unit_ref(scq, bt, d, x64 + j * HX + u * 260, xs + j * 128 + u * 16, xl + j * 128 + u * 16, s, b);
+            for (int o = 4; o; o >>= 1) { s += __shfl_xor_sync(0xffffffffu, s, o); b += __shfl_xor_sync(0xffffffffu, b, o); }
+            if (ok && u == 0) { const float2 v = __ldcg(sbj + r); const float s5 = v.x + s, b5 = b * HS_SL + HS_EPS; __stcg(sbj + r, make_float2(s5, b5)); wm2 = fmaxf(wm2, s5 - b5); }
+        }
+        for (int o = 16; o; o >>= 1) wm2 = fmaxf(wm2, __shfl_xor_sync(0xffffffffu, wm2, o));
+        if (lane == 0) G2[j * HS_GV + sm * NWP + wid] = wm2;
+        __syncthreads();   // own / nl da proxima coluna
+    }
+    hs_sync(A0 + OC + 16 * E5, nsm, err, NLAY);
+    // ---- C: por coluna, a lista global das linhas com hi >= L
+    for (int j = 0; j < NC; j++) {
+        const float Lk = fmaxf(Ls[j], hs_kth(G2 + j * HS_GV, nsm * NWP, 1, hist, shv));
+        const float2* sbj = SB + j * sbs + (size_t)t0 * 4;
+        u32* cnt = A0 + j * CWH + OG2;
+        int* cj = cand + j * HS_CAP;
+        for (int r0 = wid * 32; r0 < nr; r0 += NT) {
+            const int r = r0 + lane;
+            bool p = false;
+            if (r < nr) { const float2 v = __ldcg(sbj + r); p = v.x + v.y >= Lk; }
+            const unsigned m = __ballot_sync(0xffffffffu, p);
+            if (m) {
+                u32 base = 0;
+                if (lane == __ffs(m) - 1) base = atomicAdd(cnt, (u32)__popc(m));
+                base = __shfl_sync(0xffffffffu, base, __ffs(m) - 1);
+                const u32 slot = base + __popc(m & ((1u << lane) - 1u));
+                if (p && slot < HS_CAP) cj[slot] = t0 * 4 + r;
+            }
+        }
+    }
+    hs_sync(A0 + OC + 16 * E6, nsm, err, NLAY);
+    // ---- D: Q6_K exato das NC listas (grupos de 4 linhas espalhados pela grade), ou a cabeca cheia da coluna
+    u32 ncs[NC]; int ng = 0, tot = 0, bad = 0;
+#pragma unroll
+    for (int j = 0; j < NC; j++) { ncs[j] = __ldcg(A0 + j * CWH + OG2); const bool ok = ncs[j] && ncs[j] <= HS_CAP; ng += ok ? (int)(ncs[j] + 3) / 4 : 0; tot += (int)ncs[j]; bad += !ok; }
+    for (int gw = sm * NWP + wid; gw < ng; gw += nsm * NWP) {
+        int j = 0, g = gw;   // coluna e grupo deste warp: busca linear (NC <= 8)
+        u32 ncj = 0;
+#pragma unroll
+        for (int i = 0; i < NC; i++) {
+            const int n = (ncs[i] && ncs[i] <= HS_CAP) ? (int)(ncs[i] + 3) / 4 : 0;
+            if (i == j) { if (g >= n) { g -= n; j++; } else ncj = ncs[i]; }
+        }
+        const int q = 4 * g + (lane >> 3);
+        const bool ok = q < (int)ncj;
+        const int row = __ldcg(cand + j * HS_CAP + (ok ? q : 4 * g));
+        const float v = q6_row(mw, row, lane, x64 + j * HX);
+        if (ok && u == 0) logits[j * lstr + row] = v;
+    }
+#pragma unroll
+    for (int j = 0; j < NC; j++) if (!(ncs[j] && ncs[j] <= HS_CAP)) rows<14, false, true>(mw + (size_t)t0 * T14, nt, 8, x64 + j * HX, logits + j * lstr + (size_t)t0 * 4, wid, lane);
+    if (sm == 0 && tid == 0) { err[1] = tot; err[2] = bad; }
+}
+
+template <int NC>
+__device__ __forceinline__ void hscrN_body(const Cfg& C) {
+    extern __shared__ __align__(16) u8 smem[];
+    constexpr size_t CWH = (size_t)(NLAY + 1) * LW;
+    float* x64 = (float*)smem; u8* hcb = smem + NC * HX * 4;
+    const int tid = threadIdx.x, sm = blockIdx.x, nsm = C.nsm;
+    const LP* lp = C.lp + NLAY;
+    u32* A0 = C.acc + (size_t)NLAY * LW;
+    for (int i = tid; i < NC * 2048; i += NT) { const int j = i >> 11, e = i & 2047; x64[j * HX + (e >> 8) * 260 + (e & 255)] = __ldcg((const float*)(A0 + j * CWH + OA) + e); }
+    __syncthreads();
+    const int t0 = (int)((long long)sm * C.nht / nsm), nt_ = (int)((long long)(sm + 1) * C.nht / nsm) - t0;
+    head_scrN<NC>((const u8*)__ldcg(&lp->mw), (const u8*)__ldcg(&lp->mb), (const u8*)__ldcg(&lp->st), C.scr, C.logits, (size_t)C.zs, A0, C.err,
+                  t0, nt_, nsm, (int)C.nht, x64, hcb);
+    if (C.tl && tid == 0) C.tl[((size_t)sm * (NLAY + 1) + NLAY) * NST + 6] = (u32)gt();
+}
+// s6/head.rs: HeadScr::launch_v. Cfg: acc = coluna 0, scr = hv, logits = coluna 0 com passo zs floats por coluna.
+extern "C" __global__ void __launch_bounds__(NT, 1) s6_hscr_v2(Cfg C) { hscrN_body<2>(C); }
+extern "C" __global__ void __launch_bounds__(NT, 1) s6_hscr_v3(Cfg C) { hscrN_body<3>(C); }
+extern "C" __global__ void __launch_bounds__(NT, 1) s6_hscr_v4(Cfg C) { hscrN_body<4>(C); }
+extern "C" __global__ void __launch_bounds__(NT, 1) s6_hscr_v6(Cfg C) { hscrN_body<6>(C); }
+extern "C" __global__ void __launch_bounds__(NT, 1) s6_hscr_v8(Cfg C) { hscrN_body<8>(C); }
+
 // A cabeca inteira fora do s6_run (logits pedidos depois de um passo com triagem: `Model::logits`, o sampling do host):
 // mesma particao e mesma conta do s6_run, x = o `a` da camada NLAY que ficou em acc + OA. Grade nsm x NT.
 extern "C" __global__ void __launch_bounds__(NT, 1) s6_head(Cfg C) {

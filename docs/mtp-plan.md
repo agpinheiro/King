@@ -815,6 +815,118 @@ identico ao T = 1 nos 6 workloads; ids do `--bench 300` iguais ao `ke-spec` e ao
 - **Gate:** V(4) 12,4 contra 9,5 ms e V(6) 16,1 contra 11,0 ms. Faltam ~3 ms em V(4), mais do que todo o MoE de
   hoje acima do ideal (~1,9 ms em 40 camadas): o gate pede tambem atacar o misturador (q/k, v/z: ~1,7 ms) e a cabeca.
 
+### Fase 1c: V(T) (2026-12-07, branch `ke-vt2`): **V(4) fundo 15,4 -> 14,1 ms, curto 12,2 -> 11,2 ms; portao nao atingido**
+
+Objetivo: a segunda rodada em V(T), agora com o caminho longo (q4_0, pos > 2048, 5k a 30k de profundidade) como
+prioridade: e la que o DFlash2 do usuario aceita 78 % mas so compensa abaixo de ~9 ms de V(4). Gate: V(4) <= 9,5 e
+V(6) <= 11,0. **Nao atingido.** No fundo (deep-edit, 29k posicoes) V(4) caiu de 15,4 para 14,1 ms (-8 %) e V(6) de
+20,2 para 18,6 (-8 %); no curto V(4) foi de 12,2 para 11,2 (-9 %) e V(6) de 15,8 para 14,3 (-10 %). Bit-exato em tudo.
+O codigo de atencao (attn_gqa*, QSA, indexer) **ficou como estava**: passou para a branch `ke-attn`; os experimentos de
+atencao desta fase estao no fim, com a medida que serve de partida para la.
+
+**O que mudou (`kernels/s6.cu`, `kernels/head4.cuh`, `s6.rs`, `s6/head.rs`; o T = 1 nao muda de codigo, so de binario)**
+
+- **Cabeca da verificacao em lote (`s6_hscr_v{nc}`, head4.cuh).** Antes, depois do lancamento de V(T) vinham T
+  lancamentos da cabeca com triagem, um por coluna, cada um lendo o plano de 4 bits (290 MB) inteiro. Agora um
+  lancamento cooperativo faz as NC colunas: cada tile do plano de 4 bits (e do 5o bit) e lido uma vez e aplicado as NC
+  colunas, com os mesmos passos A-D da cabeca T = 1 (S e B por coluna, max por warp, lista e reavaliacao no Q6_K
+  exato). Logits identicos (mesma unit_dot, mesma reducao). Scratch `hv` de ~18 MiB; `QR_VHEAD=0` volta ao laco por
+  coluna. Fundo V(4): cabeca 1496 -> 863 us.
+- **Router das NC colunas por warp.** Antes, o `rows<0>` do router rodava uma vez por coluna, e cada (linha, coluna)
+  relia os 8 KiB do x da L2. Agora o warp j fica com a coluna j: o x dela vai uma vez para 16 float4 em registradores
+  e as nr linhas do SM (tiles na smem) passam em sequencia, com a mesma soma por lane e a mesma borboleta do `rows<0>`.
+  Router 354 -> 181 us.
+- **MoE: D sem barreira de grade.** A barreira entre G e D (slot E6 da coluna 1) virou um contador por expert da
+  uniao (`ecn`, no OCS da coluna 1): cada SM soma as unidades de G que fez de cada expert (`red_reln`), e o `downd`
+  espera so os experts dos seus itens (16 unidades cada). D 2254 -> 2009 us.
+- **Cargas da L2 antes da conta** no li/lo do hc_up (CH = min(NC, 4) colunas de uma vez) e na difusao das imagens
+  int8 (as NC cargas de float4 antes da quantizacao): antes as stores na smem entre as cargas serializavam uma ida a
+  L2 por carga.
+
+**V(T) antes/depois** (`king --vcheck 2,3,4,6,8`, 240 passos, ms; base = `ke-vt` dbc5c59, merge de main 71b15a7)
+
+| | V(2) | V(3) | V(4) | V(6) | V(8) |
+|---|---|---|---|---|---|
+| **fundo (deep-edit, q4_0, ctx 32768), base** | **10,279** | **12,653** | **15,381** | **20,216** | **24,282** |
+| **fundo, Fase 1c** | **9,753** | **11,925** | **14,206** | **18,691** | **22,452** |
+| curto (f16, ctx 4096), base | 8,671 | 10,425 | 12,243 | 15,823 | 18,952 |
+| curto, Fase 1c | 8,229 | 9,646 | 11,190 | 14,266 | 16,976 |
+
+A/B intercalado no fundo (GPU limpa, ~930 MiB, 96 passos), V(4): base 15,35 / 15,35 / 15,39 / 15,37; Fase 1c 14,11 /
+14,15 / 14,03 / 14,13. V(4) fundo / T = 1 fundo: 2,77 -> 2,52.
+
+**Perfil S6, V(4) fundo** (`QR_S6_PROF=1 QR_S6_PROF_VER=1`, us por lancamento, media dos 64 donos):
+
+| trecho | base | Fase 1c |
+|---|---|---|
+| total (lancamento + cabeca) | 14985 | 13852 |
+| cabeca (triagem das 4 colunas) | 1496 | 863 |
+| router por linhas | 354 | 181 |
+| experts: down (D, com a espera) | 2254 | 2009 |
+| atencao: softmax + V (as 4 colunas, 10 camadas) | 2158 | 2164 |
+
+O que sobra no fundo e a atencao: ~54 us por coluna por camada de atencao, o mesmo do passo T = 1 (545 us nas 10
+camadas). E uma cadeia de latencia dentro do SM (qsa: scores dos pools + histograma; ix_select: radix com ~20
+barreiras de bloco; attn_gqa_part: 64 celulas, 8 cabecas; comb), nao espera de barreira (as esperas do OCH + 40 e do
+ctr medem ~0). Com T colunas em sequencia ela custa T x 54 us x 10 camadas: em V(4), ~2,2 ms dos 14.
+
+**Especulativo antes/depois** (`king --spec`, tokens identicos ao T = 1 em todos):
+
+| workload | base: t/s (x T = 1), tokens/passo | Fase 1c: t/s (x T = 1), tokens/passo |
+|---|---|---|
+| deep-edit (q4_0, 29k) | 276,2 (1,56x), 6,97 | **292,2 (1,65x)**, 6,97 |
+| deep-explain | 174,7 (0,98x), 1,00 | 175,4 (0,99x), 1,00 |
+| deep-new | 175,8 (0,99x), 2,08 | 177,0 (0,99x), 2,08 |
+| edit (f16, 1,4k) | 294,0 (1,46x), 6,77 | 272,1 (1,36x), **3,95** |
+| rust | 233,1 (1,16x), 5,46 | 227,8 (1,19x), **3,76** |
+| new | 205,6 (0,99x), 1,40 | 206,4 (1,01x), 1,40 |
+
+No fundo o lookup escolhe os mesmos passos e o ganho e todo do V(T): deep-edit +5,8 %. No curto `edit`/`rust` a
+politica passou a rascunhar curto (3,95 contra 6,77 tokens por passo, com 100 % de aceitacao) e o `edit` perdeu 7 %.
+Nao e o kernel: e uma armadilha de exploracao do `Policy::lookup`. Com o prior de aceitacao 0,7 por posicao
+(`accd`/`tried` = 1,4/2) e V(3)/V(4) mais baratos, k = 2 ou 3 ganha de cara; o `learn` so atualiza `tried[j]` ate
+min(a + 1, k), entao as posicoes 4..7 nunca saem do prior e o k longo nunca e testado. Conserto (fora deste ramo):
+creditar as posicoes alem de k quando a continuacao do lookup bate com os tokens que vieram depois, ou um prior
+otimista para j > k quando a = k.
+
+**T = 1, A/B intercalado** (mediana de 96 passos): curto (ctx 4096) base 4,821 / 4,755 / 4,775 ms, Fase 1c
+4,745 / 4,752 / 4,755 ms; fundo (deep-edit, q4_0) base 5,582 / 5,596 / 5,599 / 5,594 / 5,616 / 5,601, Fase 1c 5,612 / 5,625
+/ 5,632 / 5,628 / 5,551 / 5,618 (+0,4 % na mediana). O fonte do caminho NC = 1 e o mesmo da base (todas as mudancas
+estao em `if constexpr (NC > 1)`, no `moe_nc` ou na cabeca da verificacao); a diferenca no fundo e posicionamento do
+codigo no kernel unico ou ruido.
+
+**Invariantes:** vcheck 0 ids / 0 entradas da cabeca diferentes no curto (QR_VREJ 0, 1, 2) e no fundo (0, 2); `--spec`
+identico ao T = 1 nos 6 workloads; ids greedy T = 1 iguais a `logs/moe/ids-main.json`; golden 906/1000; PPL ctx 4096 2,3597 (8188 tokens); 0 warnings; `cargo test --release --workspace` verde.
+
+DFlash2 nao medido: V(4) no fundo segue acima de 10 ms (14,1).
+
+**O que falhou (revertido)**
+
+- **Atencao das NC colunas em pipeline (`attn_nc`):** fase S (q, k_raw, pool e scores do indexer das NC colunas, os
+  pools novos lidos da smem), depois selecao + parciais de cada coluna e um so combine no fim. +0,3 ms em V(4) fundo:
+  a cadeia por coluna e latencia, nao espera, e o pipeline so mudou a ordem.
+- **Linhas do indexer em lote (`ix_rows_nc`):** a linha BF16 (4 KiB) nos registradores para as NC colunas. Sem ganho.
+- **MoE em equipes** (G por grupos de SMs por expert): G 1675 -> 1969 us.
+- **hc_down em `cp.async` dividido** (metade antes, metade durante o combine): difusao +49 us.
+- **Prefetch L2 do hc da camada seguinte:** +0,15 ms.
+- Um experimento sem os `red` do combine (para medir o teto) saiu invalido (mudava a ordem da soma) e foi descartado.
+- **Atencao (agora da `ke-attn`; medido aqui, A/B intercalado no fundo, T = 1 / V(4) em ms):**
+  - Parciais com o V q4_0 em um `uint4` por lane (o bloco de 16 B da posicao hv + 2b) e difusao por `__shfl` no P*V,
+    em vez de 32 cargas de 1 byte por thread: T = 1 5,55 / 5,62 -> **5,35 / 5,42 (-3,6 %)**, V(4) 14,03 / 14,13 ->
+    14,04 / 13,44. O melhor resultado de atencao da fase; fica para a `ke-attn` (diff em `logs/vt2/attn-expA.diff`).
+  - q do scores reordenado na smem (sem conflito de banco), 4 posicoes por carga de q, P*V sem `break` na rodada
+    cheia e mascaras da posicao nova: **+0,3 ms no T = 1** (5,35 -> 5,65), V(4) sem mudanca. O perfil por `clock64`
+    apontava ganho nos scores; o A/B desmentiu.
+  - Cargas da L2 em lote no `ix_scores` (8 pools por warp) e no `ix_select` (16 chaves por lane): neutro / +0,03 ms.
+  - Espera dos 8 contadores OCG em paralelo (8 threads): neutro.
+
+**O que falta**
+
+- **Atencao no fundo** (`ke-attn`): ~2,2 ms de V(4) a 29k, linear em T. A cadeia por coluna (qsa -> select -> part ->
+  comb) e o alvo; o V em `uint4` acima ja tira ~20 us por camada no T = 1.
+- **Gate:** V(4) 11,2 (curto) e 14,1 (fundo) contra 9,5. No curto faltam ~1,7 ms: o MoE (G + D ~3 ms em V(4), ~1,6
+  acima do ideal de banda) e o misturador sao o que sobra fora da atencao.
+
 ### Fase 2 — MTP n=1 greedy no `king` CLI (3–4 dias). **Primeiro marco útil.**
 
 - Carregar o `blk.40` do GGUF principal. Q5_K por linhas usa o leitor que já existe. Os tensores lidos por colunas

@@ -26,11 +26,18 @@ const F_SCR5: i32 = 64;
 const HS_KMAX: usize = 256;
 /// head4.cuh: smem dinamica do s6_hscr = x64 (8 x 260 f32) + S, Bd e lista local (nr f32 / i32 cada) + xs, xl, hist (516 x 4 B)
 fn hs_smem(nr: usize) -> usize { 8 * 260 * 4 + 4 * (3 * nr + 516) }
+/// head4.cuh: smem do s6_hscr_v{nc} = x das nc colunas (nc x 2080 f32) + xs, xl (nc x 256) + hist, shv, nl, Ls (268) + lista local (nr)
+fn hsv_smem(nc: usize, nr: usize) -> usize { 4 * (nc * 2080 + nc * 256 + 268 + nr) }
+/// head4.cuh: scratch hv da cabeca de NC colunas: G1, G2 (8 x HS_GV f32), listas (8 x HS_CAP i32), S e B (8 x linhas float2)
+const HS_GV: usize = 2048;
+fn hv_len(nht: usize) -> usize { 16 * HS_GV + NCMAX * HS_CAP + NCMAX * 4 * nht * 2 }
 
 pub(super) struct HeadScr {
     _m4: DevBuf, _m1: DevBuf, _scr: DevBuf,
     /// s6_hscr (greedy: passo A de 4 bits + refino), s6_hscr5 (sampling: passo A de 5 bits), s6_head (a cabeca cheia)
     fs: Function, fs5: Function, fh: Function, smem: u32,
+    /// verificacao: s6_hscr_v{nc} (as nc colunas num lancamento, QR_VHEAD != 0), smem de cada um e o scratch hv
+    fv: [Option<(Function, u32)>; NCMAX + 1], hv: Option<DevBuf>,
     /// passos com triagem, soma e maximo das linhas reavaliadas, passos que cairam na cabeca cheia
     stats: Cell<[u64; 4]>,
 }
@@ -59,7 +66,7 @@ pub(super) fn build(s: &Stream, m: &Module, q6: u64, nht: usize, ly: Layout, b: 
     let smem = hs_smem(4 * nht.div_ceil(ly.nsm)) as u32;
     let (fs, fs5) = (m.function("s6_hscr").map_err(e)?, m.function("s6_hscr5").map_err(e)?);
     for f in [&fs, &fs5] { f.set_max_dynamic_smem(smem).map_err(e)?; }
-    Ok(HeadScr { _m4: m4, _m1: m1, _scr: scr, fs, fs5, fh: m.function("s6_head").map_err(e)?, smem, stats: Cell::new([0; 4]) })
+    Ok(HeadScr { _m4: m4, _m1: m1, _scr: scr, fs, fs5, fh: m.function("s6_head").map_err(e)?, smem, fv: Default::default(), hv: None, stats: Cell::new([0; 4]) })
 }
 
 impl HeadScr {
@@ -79,6 +86,29 @@ impl HeadScr {
     pub(super) fn launch(&self, s: &Stream, ly: Layout, kp: usize, c: &mut Cfg) -> Res<()> {
         // SAFETY: s6_hscr*(Cfg), a struct por valor; grade nsm x NT cooperativa (tres barreiras de grade), smem de hs_smem.
         unsafe { s.launch_cooperative(if kp > 1 { self.fs5 } else { self.fs }, Launch { grid: (ly.nsm as u32, 1, 1), block: (NT as u32, 1, 1), smem: self.smem }, &mut [arg!(*c)]).map_err(e) }
+    }
+    /// Liga a cabeca de NC colunas (`launch_v`): funcoes e o scratch hv (~18 MiB).
+    pub(super) fn ver(&mut self, m: &Module, nht: usize, ly: Layout) -> Res<()> {
+        if std::env::var("QR_VHEAD").is_ok_and(|v| v == "0") { return Ok(()); }
+        let nr = 4 * nht.div_ceil(ly.nsm);
+        for n in NCS {
+            let sm = hsv_smem(n, nr);
+            if sm > ver_smem(NCMAX) as usize { return Ok(()); }
+            let f = m.function(&format!("s6_hscr_v{n}")).map_err(e)?;
+            f.set_max_dynamic_smem(sm as u32).map_err(e)?;
+            self.fv[n] = Some((f, sm as u32));
+        }
+        self.hv = Some(DevBuf::new(hv_len(nht) * 4).map_err(e)?);
+        Ok(())
+    }
+    /// A cabeca greedy das `n` colunas da verificacao num lancamento (false: sem s6_hscr_v{n}; o chamador lanca uma por
+    /// coluna). `c` = a Cfg do s6_run{n} (acumuladores e logits da coluna 0); `vocab` = passo dos logits entre colunas.
+    pub(super) fn launch_v(&self, s: &Stream, ly: Layout, n: usize, vocab: usize, c: &Cfg) -> Res<bool> {
+        let (Some((f, sm)), Some(hv)) = (self.fv.get(n).and_then(|f| f.as_ref()), self.hv.as_ref()) else { return Ok(false) };
+        let mut c = Cfg { scr: hv.ptr, zs: vocab as i32, ..*c };
+        // SAFETY: s6_hscr_v{n}(Cfg), a struct por valor; grade nsm x NT cooperativa (tres barreiras), smem de hsv_smem.
+        unsafe { s.launch_cooperative(*f, Launch { grid: (ly.nsm as u32, 1, 1), block: (NT as u32, 1, 1), smem: *sm }, &mut [arg!(c)]).map_err(e)?; }
+        Ok(true)
     }
     /// Depois do passo: `nc` linhas reavaliadas, `full` = caiu na cabeca cheia (err[1], err[2] do kernel).
     pub(super) fn note(&self, nc: i32, full: i32) {

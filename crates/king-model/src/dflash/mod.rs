@@ -48,6 +48,12 @@ const NSLOT: usize = 64;
 
 pub(crate) fn ck(e: king_cuda::Error) -> String { e.to_string() }
 
+/// (p1, margem) de um slot pelos 16 maiores logits crus em ordem decrescente: p1 = 1 / sum_i exp(u_i - u_0).
+pub fn conf_of(u: &[f32; TOPK]) -> (f32, f32) {
+    let s: f32 = u.iter().map(|&x| (x - u[0]).exp()).sum();
+    (1.0 / s, u[0] - u[1])
+}
+
 /// Configuracao: caminho dos pesos, int8 ou bf16, seletor ligado.
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -467,7 +473,8 @@ impl Dflash {
         };
         self.launch(s, self.f_sel, (k as u32, 1), 256, &mut [arg!(a)])?;
         s.record(&self.ev[4]).map_err(ck)?;
-        let words = if temp > 0.0 { O_U } else { O_CAND };
+        // tudo ate os logits crus U (1,6 KB): a confianca por slot (`last_conf`) sai deles
+        let words = O_LEN;
         let rb = unsafe { std::slice::from_raw_parts_mut(self.rb.as_ptr() as *mut i32, words) };
         s.copy_dtoh_raw(rb, ob).map_err(ck)?;
         s.sync().map_err(ck)?;
@@ -514,6 +521,17 @@ impl Dflash {
         if let Some(tr) = &self.trace { s.copy_dtod_raw(tr.ptr + (l * MAX_N * DM * 4) as u64, self.h.ptr, nb * DM * 4).map_err(ck)?; }
     }
         Ok(())
+    }
+
+    /// Do ultimo `propose`, por slot: (p1, margem) do top-1 da cabeca, com p1 = softmax sobre os 16 maiores logits crus
+    /// (um limite superior da probabilidade cheia) e a margem = logit do 1o - do 2o. E o que a politica usa para escolher
+    /// k por passo (spec.rs, `Conf`).
+    pub fn last_conf(&self) -> Vec<(f32, f32)> {
+        let rb = unsafe { std::slice::from_raw_parts(self.rb.as_ptr() as *const u32, O_LEN) };
+        (0..self.last_k).map(|e| {
+            let u: [f32; TOPK] = std::array::from_fn(|i| f32::from_bits(rb[O_U + e * TOPK + i]));
+            conf_of(&u)
+        }).collect()
     }
 
     /// Do ultimo `propose` com temp > 0: por slot, os 16 candidatos, a distribuicao q do caminho amostrado (na linha do

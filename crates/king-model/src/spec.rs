@@ -157,9 +157,35 @@ const D_SHADOW: u32 = 16;
 /// fica com 0,7 (1,4/2): la a evidencia custa um rascunho.
 const L_PRIOR: f64 = 1.0;
 
+/// Limites dos baldes de p1 (a probabilidade do top-1 do drafter no slot, softmax dos 16 maiores logits) na calibracao
+/// P(aceita j | aceitou j - 1, p1_j) da regra por confianca.
+const P1_EDGES: [f32; 8] = [0.3, 0.5, 0.65, 0.8, 0.9, 0.95, 0.98, 0.995];
+const NB: usize = P1_EDGES.len() + 1;
+/// Slots com calibracao propria: 1, 2, 3 e 4+.
+const CSLOTS: usize = 4;
+fn p1_bin(p: f32) -> usize { P1_EDGES.iter().take_while(|&&e| p >= e).count() }
+/// O prior da calibracao: a aceitacao medida por (slot, balde de p1) em 12 fluxos de 29k (deep-new, deep-explain e deep-edit
+/// sem e com raciocinio, chat com raciocinio; greedy e T 0,8; 2026-12-07, tools/spec/sim_conf.py), ~30 mil slots. Fica
+/// perto da diagonal (p1 ja e quase calibrado) e e o mesmo em T 0 e T 0,8: a temperatura muda quantos slots tem p1 alto,
+/// nao a aceitacao dado p1.
+const P1_PRIOR: [[f64; NB]; CSLOTS] = [
+    [0.14, 0.35, 0.52, 0.66, 0.75, 0.84, 0.90, 0.97, 0.995],
+    [0.19, 0.28, 0.42, 0.57, 0.68, 0.81, 0.88, 0.94, 0.99],
+    [0.13, 0.27, 0.43, 0.52, 0.69, 0.77, 0.91, 0.91, 0.99],
+    [0.14, 0.26, 0.40, 0.52, 0.70, 0.79, 0.85, 0.92, 0.98],
+];
+/// Peso do prior (observacoes) e esquecimento por observacao no balde.
+const P1_W: f64 = 20.0;
+const P1_DECAY: f64 = 0.995;
+/// Regra por confianca: passos sem rascunho ate um rascunho mesmo com o ganho medio baixo (com a confianca dele o passo
+/// ainda pode verificar), a fracao do custo do rascunho que o ganho medio tem de passar e a media movel do ganho.
+const C_GATE: u32 = 8;
+const C_GATE_FRAC: f64 = 0.75;
+const C_GAIN_A: f64 = 0.1;
+
 /// Uma continuacao proposta em `hist.len() == at` (o lookup inteiro, ate KMAX, ou o rascunho inteiro do DFlash2), esperando
 /// os tokens emitidos para ser resolvida: quantas posicoes teriam sido aceitas se ela inteira tivesse sido verificada.
-struct Pend { at: usize, last: u32, src: Src, b: usize, cont: Vec<u32> }
+struct Pend { at: usize, last: u32, src: Src, b: usize, cont: Vec<u32>, conf: Vec<(f32, f32)> }
 
 /// Politica adaptX do estudo do lookup (docs/lookup-aceitacao.md; tools/lookup/sim.py) e o DFlash2 por cima:
 /// - lookup: por balde de casamento e posicao j, P(aceita j | aceitou j - 1) aprendida online (prior 0,5 peso 2,
@@ -196,11 +222,30 @@ pub struct Policy {
     pub d_cost: f64,
     /// passos sem o DFlash2 desde o ultimo rascunho dele (sombra a cada `D_SHADOW`)
     d_skip: u32,
-    /// rascunhos sombra do DFlash2 (sem verificacao)
+    /// rascunhos do DFlash2 sem verificacao (as sombras da regra antiga; na por confianca, os passos em que ela rascunhou e
+    /// ficou no T = 1)
     pub d_shadow: u64,
     /// Contadores (passos, rascunhados, aceitos, tokens) por fonte: [lookup, dflash]
     pub stats: [[u64; 4]; 2],
     pub t1_steps: u64,
+    /// KING_SPEC_TRACE=arquivo: cada continuacao resolvida vira uma linha (`L at balde n r` / `D at r n p1 m ...`), para
+    /// a simulacao offline (tools/spec/sim_conf.py).
+    trace: Option<std::fs::File>,
+    /// Regra por confianca (padrao; KING_SPEC_CONF=0 volta a regra pela aceitacao media): o DFlash2 rascunha e o k do
+    /// passo sai da confianca do drafter em cada slot (ver `plan`).
+    pub conf: bool,
+    /// calibracao P(aceita j | aceitou j - 1, balde de p1): tentados e aceitos com esquecimento, a partir de `P1_PRIOR`
+    c_tried: [[f64; NB]; CSLOTS],
+    c_accd: [[f64; NB]; CSLOTS],
+    /// tokens/ms recentes (media movel por passo, com o V(T) da tabela online): o preco do ms na escolha de k
+    lam: f64,
+    /// ganho medio de ter rascunhado (tokens - lam ms, antes de pagar o rascunho), o portao do rascunho
+    c_gain: f64,
+    /// o `plan` deste passo chamou o DFlash2 (o custo dele entra no `lam`)
+    drafted: bool,
+    /// KING_SPEC_COLLECT=1: toda posicao rascunha o lookup e o DFlash2 sem verificar nada (passo T = 1 sempre): o traco
+    /// cobre todas as posicoes e a simulacao pode andar por qualquer politica.
+    pub collect: bool,
 }
 
 impl Policy {
@@ -208,7 +253,12 @@ impl Policy {
         Policy { cost, tried: [[2.0; KMAX + 1]; BUCKETS.len()], accd: [[L_PRIOR; KMAX + 1]; BUCKETS.len()], pend: vec![], lk: Lookup::new(),
                  dk: k_fit(dk.clamp(1, KMAX)), dflash, dflash_min: std::env::var("KING_SPEC_DMIN").ok().and_then(|v| v.parse().ok()).unwrap_or(6),
                  lookup: true, d_force: false, d_tried: [2.0; KMAX + 1], d_accd: [1.4; KMAX + 1],
-                 d_cost: 1.4, d_skip: 0, d_shadow: 0, stats: [[0; 4]; 2], t1_steps: 0 }
+                 d_cost: 1.4, d_skip: 0, d_shadow: 0, stats: [[0; 4]; 2], t1_steps: 0,
+                 trace: std::env::var("KING_SPEC_TRACE").ok().filter(|v| !v.is_empty())
+                     .and_then(|f| std::fs::OpenOptions::new().create(true).append(true).open(f).ok()),
+                 collect: false, conf: std::env::var("KING_SPEC_CONF").map_or(true, |v| v != "0"),
+                 c_tried: [[P1_W; NB]; CSLOTS], c_accd: P1_PRIOR.map(|r| r.map(|x| x * P1_W)),
+                 lam: 0.0, c_gain: 1.0, drafted: false }
     }
 
     /// O melhor k em `KS` (ate `kmax`) para a aceitacao por posicao `acc/tried` e o custo extra `extra` (ms): (k, tokens/ms).
@@ -222,6 +272,30 @@ impl Policy {
             if KS.contains(&j) && r > best { best = r; k = j; }
         }
         (k, best)
+    }
+
+    /// O melhor k em `KS` (ate `kmax`) por tokens - lam * ms (o passo que mais rende ao preco `lam` de tokens/ms; com o
+    /// rascunho ja pago, maximizar a razao tokens/ms do passo isolado subestima k quando a confianca e alta): (k, valor).
+    /// `acc[j]` = P(aceita j | aceitou j - 1).
+    fn best_k_lam(&self, acc: &[f64], kmax: usize, lam: f64) -> (usize, f64) {
+        let (mut best, mut k, mut prod, mut e) = (1.0 - lam * self.cost.v(1), 0usize, 1.0, 1.0);
+        for j in 1..=kmax.min(KMAX).min(acc.len().saturating_sub(1)) {
+            prod *= acc[j];
+            e += prod;
+            let r = e - lam * self.cost.v(j + 1);
+            if KS.contains(&j) && r > best { best = r; k = j; }
+        }
+        (k, best)
+    }
+
+    /// P(aceita j | aceitou j - 1) pela calibracao, para a confianca de cada slot (acc[0] nao usado).
+    fn conf_acc(&self, cf: &[(f32, f32)]) -> Vec<f64> {
+        let mut acc = vec![0.0];
+        for (j, &(p1, _)) in cf.iter().enumerate() {
+            let (s, b) = ((j).min(CSLOTS - 1), p1_bin(p1));
+            acc.push(self.c_accd[s][b] / self.c_tried[s][b]);
+        }
+        acc
     }
 
     /// Resolve as continuacoes pendentes contra os tokens emitidos (o fim de `hist`). Uma continuacao fecha no primeiro
@@ -244,12 +318,28 @@ impl Policy {
             };
             for x in t.iter_mut().chain(a.iter_mut()) { *x *= dc; }
             for j in 1..=tr { t[j] += 1.0; a[j] += (j <= r) as u8 as f64; }
+            // a calibracao por confianca: os slots tentados, cada um no balde do seu p1
+            for (j, &(p1, _)) in p.conf.iter().enumerate().take(tr) {
+                let (s, b) = (j.min(CSLOTS - 1), p1_bin(p1));
+                self.c_tried[s][b] = self.c_tried[s][b] * P1_DECAY + 1.0;
+                self.c_accd[s][b] = self.c_accd[s][b] * P1_DECAY + (j < r) as u8 as f64;
+            }
+            if let Some(f) = self.trace.as_mut() {
+                use std::io::Write;
+                let mut l = match p.src {
+                    Src::Dflash => format!("D {} {r} {}", p.at, p.cont.len()),
+                    _ => format!("L {} {} {} {r}", p.at, p.b, p.cont.len()),
+                };
+                for &(c, m) in &p.conf { l += &format!(" {c:.4} {m:.3}"); }
+                l.push('\n');
+                let _ = f.write_all(l.as_bytes());
+            }
         }
     }
 
-    fn push(&mut self, hist: &[u32], src: Src, b: usize, cont: &[u32]) {
+    fn push(&mut self, hist: &[u32], src: Src, b: usize, cont: &[u32], conf: Vec<(f32, f32)>) {
         if self.pend.len() >= PEND_MAX { self.pend.remove(0); }
-        self.pend.push(Pend { at: hist.len(), last: hist[hist.len() - 1], src, b, cont: cont.to_vec() });
+        self.pend.push(Pend { at: hist.len(), last: hist[hist.len() - 1], src, b, cont: cont.to_vec(), conf });
     }
 
     /// O lookup sozinho (o adaptX): o rascunho, o tamanho do casamento e os tokens/ms esperados dele.
@@ -257,17 +347,27 @@ impl Policy {
         let (n, cont) = self.lk.find(hist);
         if n == 0 || cont.is_empty() { return (vec![], 0, 0.0); }
         let b = bucket(n);
-        self.push(hist, Src::Lookup, b, &cont);
+        self.push(hist, Src::Lookup, b, &cont, vec![]);
         let (k, r) = self.best_k(&self.accd[b], &self.tried[b], cont.len(), 0.0);
         (cont[..k].to_vec(), n, r)
     }
 
-    /// Decide o passo. `dflash(k)` = o rascunho de k tokens do DFlash2 sob demanda (so chamado se a politica quiser ele).
-    pub fn plan(&mut self, hist: &[u32], dflash: &mut dyn FnMut(usize) -> Vec<u32>) -> Plan {
+    /// Decide o passo. `dflash(k)` = o rascunho de k tokens do DFlash2 sob demanda (so chamado se a politica quiser ele)
+    /// e a confianca por slot (p1, margem; vazio se o drafter nao der).
+    pub fn plan(&mut self, hist: &[u32], dflash: &mut dyn FnMut(usize) -> (Vec<u32>, Vec<(f32, f32)>)) -> Plan {
         if hist.is_empty() { return Plan::none(); }
         self.resolve(hist);
         let (d, n, lr) = if self.lookup { self.lookup(hist) } else { (vec![], 0, 0.0) };
+        if self.collect {
+            if self.dflash {
+                let (dd, cf) = dflash(self.dk);
+                if !dd.is_empty() { self.push(hist, Src::Dflash, 0, &dd, cf); }
+            }
+            return Plan::none();
+        }
+        self.drafted = false;
         if !d.is_empty() && (n >= self.dflash_min || !self.dflash) { return Plan { src: Src::Lookup, draft: d }; }
+        if self.dflash && self.conf && !self.d_force { return self.plan_conf(hist, &d, n, dflash); }
         if self.dflash {
             let (k, dr) = self.best_k(&self.d_accd, &self.d_tried, self.dk, self.d_cost);
             let pays = self.d_force || (k > 0 && (d.is_empty() || dr > lr));
@@ -275,9 +375,9 @@ impl Policy {
             let shadow = !pays && self.d_skip >= D_SHADOW;
             if pays || shadow {
                 let kv = if self.d_force { self.dk } else { k };
-                let mut dd = dflash(self.dk);
+                let (mut dd, cf) = dflash(self.dk);
                 if !dd.is_empty() {
-                    self.push(hist, Src::Dflash, 0, &dd);
+                    self.push(hist, Src::Dflash, 0, &dd, cf);
                     if shadow { self.d_skip = 0; self.d_shadow += 1; }
                     else { dd.truncate(kv); return Plan { src: Src::Dflash, draft: dd }; }
                 }
@@ -287,10 +387,50 @@ impl Policy {
         Plan::none()
     }
 
+    /// O DFlash2 pela confianca por slot (o caminho padrao sem KING_SPEC_DFORCE):
+    /// - **portao**: rascunha se o ganho medio dos ultimos rascunhos (`c_gain`, tokens - lam ms do melhor k, menos o do
+    ///   T = 1) passar de `C_GATE_FRAC` do preco do rascunho (lam * d_cost), ou a cada `C_GATE` passos sem rascunho;
+    /// - **k do passo**: com o rascunho na mao, P(aceita j) = calibracao(slot j, p1_j) e k em {0} + KS maximiza
+    ///   tokens - lam * V(k + 1); k = 0 e o T = 1 (o rascunho ja foi pago e vai para o contrafactual);
+    /// - contra o lookup curto: o que render mais ao mesmo preco.
+    ///
+    /// Offline (tools/spec/sim_conf.py, 10 fluxos de 29k sem o deep-edit, prior fora do fluxo): +8,7 % de tokens/ms na media
+    /// geometrica sobre a regra pela aceitacao media, de +3,8 % (chat com raciocinio, greedy) a +13,5 % (codigo novo, T 0,8).
+    /// `d`/`n`: o rascunho do lookup e o tamanho do casamento. Sem a confianca do drafter, o k da regra antiga.
+    fn plan_conf(&mut self, hist: &[u32], d: &[u32], n: usize, dflash: &mut dyn FnMut(usize) -> (Vec<u32>, Vec<(f32, f32)>)) -> Plan {
+        let look = || if d.is_empty() { Plan::none() } else { Plan { src: Src::Lookup, draft: d.to_vec() } };
+        if self.lam <= 0.0 { self.lam = 1.0 / self.cost.v(1); }
+        let lam = self.lam;
+        let want = self.c_gain > C_GATE_FRAC * lam * self.d_cost || self.d_skip >= C_GATE;
+        if !want { self.d_skip += 1; return look(); }
+        self.d_skip = 0;
+        let (mut dd, cf) = dflash(self.dk);
+        if dd.is_empty() { return look(); }
+        self.drafted = true;
+        let acc = if cf.len() >= dd.len() { self.conf_acc(&cf[..dd.len()]) }
+                  else { (0..=dd.len()).map(|j| if j == 0 { 0.0 } else { self.d_accd[j] / self.d_tried[j] }).collect() };
+        self.push(hist, Src::Dflash, 0, &dd, cf);
+        let (k, dv) = self.best_k_lam(&acc, dd.len(), lam);
+        self.c_gain = (1.0 - C_GAIN_A) * self.c_gain + C_GAIN_A * (dv - (1.0 - lam * self.cost.v(1)));
+        if !d.is_empty() {
+            // o lookup curto pelo mesmo preco (a aceitacao dele por balde, do adaptX)
+            let b = bucket(n);
+            let acc_l: Vec<f64> = (0..=KMAX).map(|j| if j == 0 { 0.0 } else { self.accd[b][j] / self.tried[b][j] }).collect();
+            let (_, lv) = self.best_k_lam(&acc_l, d.len(), lam);
+            if lv > dv { return look(); }
+        }
+        if k == 0 { self.d_shadow += 1; return Plan::none(); }
+        dd.truncate(k);
+        Plan { src: Src::Dflash, draft: dd }
+    }
+
     /// O resultado do passo: `a` rascunhos aceitos de `p.draft.len()`, `ms` do rascunho (DFlash2: o custo medido). So
     /// contadores e o custo do DFlash2: a aceitacao por posicao vem do `resolve`, no `plan` seguinte.
     pub fn learn(&mut self, p: &Plan, a: usize, ms: f64) {
         let k = p.draft.len();
+        // o preco do ms: tokens/ms deste passo pela tabela online (o rascunho do DFlash2 entra se foi feito)
+        let t = self.cost.v(k + 1) + if self.drafted { self.d_cost } else { 0.0 };
+        if self.lam > 0.0 && t > 0.0 { self.lam = 0.98 * self.lam + 0.02 * (a + 1) as f64 / t; }
         let i = match p.src {
             Src::None => { self.t1_steps += 1; return; }
             Src::Lookup => 0,
@@ -320,7 +460,7 @@ impl Policy {
         let (st, t1) = ([d(0), d(1)], self.t1_steps - m0.1);
         let f = |s: &[u64; 4]| if s[0] == 0 { "0".to_string() } else { format!("{} passos, {} rascunhados, {} aceitos ({:.0} %), {:.2} tokens/passo", s[0], s[1], s[2], 100.0 * s[2] as f64 / s[1].max(1) as f64, s[3] as f64 / s[0] as f64) };
         format!("lookup {}; dflash2 {}{}; T=1 {} passos; V(1) {:.2} ms, V(4) {:.2} ms", f(&st[0]), f(&st[1]),
-                if self.d_shadow > 0 { format!(" (sombras {} no total)", self.d_shadow) } else { String::new() }, t1, self.cost.v(1), self.cost.v(4))
+                if self.d_shadow > 0 { format!(" ({} rascunhos sem verificar no total)", self.d_shadow) } else { String::new() }, t1, self.cost.v(1), self.cost.v(4))
     }
 }
 
@@ -361,7 +501,7 @@ mod tests {
     #[test]
     fn policy_prefers_t1_without_match() {
         let mut p = Policy::new(Cost::measured(), false, 3);
-        let pl = p.plan(&[1, 2, 3, 4], &mut |_| vec![]);
+        let pl = p.plan(&[1, 2, 3, 4], &mut |_| (vec![], vec![]));
         assert_eq!(pl.src, Src::None);
         assert_eq!(k_fit(4), 3);
         assert_eq!(k_fit(6), 5);
@@ -374,14 +514,14 @@ mod tests {
 
     /// O laco do `king --spec` contra uma "verdade" fixa: o verify aceita o prefixo do rascunho igual a ela e emite o
     /// token seguinte dela. Devolve (passos, tokens) da segunda metade e os k de cada passo.
-    fn drive(p: &mut Policy, prompt: &[u32], truth: &[u32], df: &mut dyn FnMut(&[u32], usize) -> Vec<u32>) -> (usize, usize, Vec<usize>) {
+    fn drive(p: &mut Policy, prompt: &[u32], truth: &[u32], df: &mut dyn FnMut(&[u32], usize) -> Vec<u32>, p1: f32) -> (usize, usize, Vec<usize>) {
         let mut hist = prompt.to_vec();
         let (mut i, mut steps2, mut toks2, mut ks) = (0, 0, 0, vec![]);
         while i < truth.len() {
             hist.push(truth[i]);
             i += 1;
             let h = hist.clone();
-            let pl = p.plan(&hist, &mut |k| df(&h, k));
+            let pl = p.plan(&hist, &mut |k| { let d = df(&h, k); let c = vec![(p1, 1.0); d.len()]; (d, c) });
             let k = pl.draft.len().min(truth.len() - i);
             let a = pl.draft[..k].iter().zip(&truth[i..]).take_while(|(x, y)| x == y).count();
             p.learn(&pl, a, 1.5);
@@ -400,7 +540,7 @@ mod tests {
         let s = seq(600, 7);
         let (prompt, truth) = (s.clone(), s[40..400].to_vec());
         let mut p = Policy::new(Cost::measured(), false, 3);
-        let (st, tk, ks) = drive(&mut p, &prompt[..400], &truth, &mut |_, _| vec![]);
+        let (st, tk, ks) = drive(&mut p, &prompt[..400], &truth, &mut |_, _| vec![], 0.0);
         assert!(tk as f64 / st as f64 > 7.5, "tokens/passo {} ({ks:?})", tk as f64 / st as f64);
         assert_eq!(ks[0], 0);
         // o ultimo passo pode ser cortado pelo fim da verdade
@@ -412,19 +552,19 @@ mod tests {
         let s = seq(100, 3);
         let mut p = Policy::new(Cost::measured(), false, 3);
         let hist = [&s[..], &s[..20]].concat();
-        let pl = p.plan(&hist, &mut |_| vec![]);
+        let pl = p.plan(&hist, &mut |_| (vec![], vec![]));
         assert!(pl.draft.is_empty());
         let b = bucket(16);
         assert_eq!(p.pend.len(), 1);
         assert_eq!(p.pend[0].cont, s[20..27].to_vec());
         // sairam s[20..23]: as posicoes 1..=3 batem, 4..7 esperam
         let h2 = [&hist[..], &s[20..23]].concat();
-        p.plan(&h2, &mut |_| vec![]);
+        p.plan(&h2, &mut |_| (vec![], vec![]));
         assert!(p.pend.iter().any(|q| q.at == hist.len()));
         assert!((p.tried[b][3] - 2.0).abs() < 1e-9 && (p.tried[b][4] - 2.0).abs() < 1e-9);
         // chegam s[23..26] e um token errado no lugar de s[26]: 4..6 aceitos, 7 tentado e recusado
         let h3 = [&h2[..], &s[23..26], &[9999]].concat();
-        p.plan(&h3, &mut |_| vec![]);
+        p.plan(&h3, &mut |_| (vec![], vec![]));
         assert!(!p.pend.iter().any(|q| q.at == hist.len()));
         // duas observacoes no balde: a do primeiro plan (6 aceitos, 7 tentados) e a do plan de h2 (continuacao s[23..30]:
         // 3 aceitos, a 4a recusada pelo 9999)
@@ -441,11 +581,11 @@ mod tests {
     fn pending_dropped_on_new_history() {
         let s = seq(100, 5);
         let mut p = Policy::new(Cost::measured(), false, 3);
-        p.plan(&[&s[..], &s[..20]].concat(), &mut |_| vec![]);
+        p.plan(&[&s[..], &s[..20]].concat(), &mut |_| (vec![], vec![]));
         assert_eq!(p.pend.len(), 1);
         // outro pedido: historico que nao continua o anterior
         let t = seq(50, 9);
-        p.plan(&t, &mut |_| vec![]);
+        p.plan(&t, &mut |_| (vec![], vec![]));
         assert!(p.pend.iter().all(|q| q.at == t.len()));
         assert!((p.tried[bucket(16)][1] - 2.0).abs() < 1e-9);
     }
@@ -454,22 +594,23 @@ mod tests {
     fn dflash_k_adaptive() {
         let mut p = Policy::new(Cost::measured(), true, 3);
         p.lookup = false;
+        p.conf = false;
         let set = |p: &mut Policy, q: [f64; 3]| { for j in 1..=3 { p.d_tried[j] = 100.0; p.d_accd[j] = 100.0 * q[j - 1]; } };
         let mut asked = vec![];
         // p3 baixo: k = 2 paga mais que 3; o rascunho pedido continua sendo de 3 (as posicoes alem de k se resolvem depois)
         set(&mut p, [0.95, 0.95, 0.1]);
-        let pl = p.plan(&[1, 2, 3], &mut |k| { asked.push(k); vec![7, 8, 9] });
+        let pl = p.plan(&[1, 2, 3], &mut |k| { asked.push(k); (vec![7, 8, 9], vec![]) });
         assert_eq!((pl.src, pl.draft.clone()), (Src::Dflash, vec![7, 8]));
         assert_eq!(p.pend.last().unwrap().cont, vec![7, 8, 9]);
         set(&mut p, [0.95, 0.95, 0.95]);
-        let pl = p.plan(&[1, 2, 3], &mut |k| { asked.push(k); vec![7, 8, 9] });
+        let pl = p.plan(&[1, 2, 3], &mut |k| { asked.push(k); (vec![7, 8, 9], vec![]) });
         assert_eq!(pl.draft, vec![7, 8, 9]);
         assert!(asked.iter().all(|&k| k == 3));
         // aceitacao baixa: T = 1 sempre, com um rascunho sombra (nao verificado) a cada D_SHADOW passos
         set(&mut p, [0.3, 0.3, 0.3]);
         let mut n_asked = 0;
         for i in 0..64u32 {
-            let pl = p.plan(&[1, 2, 3 + i], &mut |_| { n_asked += 1; vec![7, 8, 9] });
+            let pl = p.plan(&[1, 2, 3 + i], &mut |_| { n_asked += 1; (vec![7, 8, 9], vec![]) });
             assert_eq!(pl.src, Src::None);
             p.learn(&pl, 0, 1.5);
         }
@@ -482,8 +623,75 @@ mod tests {
         let s = seq(400, 11);
         let mut p = Policy::new(Cost::measured(), true, 3);
         p.lookup = false;
+        p.conf = false;
         let truth = s[1..].to_vec();
-        let (st, tk, ks) = drive(&mut p, &s[..1], &truth, &mut |h, k| { let i = s.len().min(h.len()); s[i..(i + k).min(s.len())].to_vec() });
+        let (st, tk, ks) = drive(&mut p, &s[..1], &truth, &mut |h, k| { let i = s.len().min(h.len()); s[i..(i + k).min(s.len())].to_vec() }, 0.0);
         assert!(tk as f64 / st as f64 > 3.5, "tokens/passo {} ({ks:?})", tk as f64 / st as f64);
+    }
+
+    /// Regra por confianca: o k de cada passo sai do p1 de cada slot (rascunho sempre de 3, verificacao do que paga).
+    #[test]
+    fn conf_k_per_step() {
+        let mut p = Policy::new(Cost::measured(), true, 3);
+        p.lookup = false;
+        assert!(p.conf);
+        let k_of = |p: &mut Policy, c: [f32; 3], i: u32| {
+            let pl = p.plan(&[1, 2, 100 + i], &mut |k| { assert_eq!(k, 3); (vec![7, 8, 9], c.iter().map(|&x| (x, 1.0)).collect()) });
+            p.learn(&pl, 0, 1.5);
+            (pl.src, pl.draft.len())
+        };
+        assert_eq!(k_of(&mut p, [0.999, 0.999, 0.999], 0), (Src::Dflash, 3));
+        assert_eq!(k_of(&mut p, [0.999, 0.999, 0.2], 1), (Src::Dflash, 2));
+        assert_eq!(k_of(&mut p, [0.2, 0.999, 0.999], 2), (Src::None, 0));
+        // o rascunho do passo k = 0 foi pago e vai para o contrafactual
+        assert_eq!(p.pend.last().map(|q| (q.src, q.cont.clone())), Some((Src::Dflash, vec![7, 8, 9])));
+        assert_eq!(p.d_shadow, 1);
+    }
+
+    /// Com o drafter sempre inseguro o ganho medio cai e o portao fecha: um rascunho a cada `C_GATE + 1` passos.
+    #[test]
+    fn conf_gate_closes() {
+        let mut p = Policy::new(Cost::measured(), true, 3);
+        p.lookup = false;
+        let mut n = 0;
+        for i in 0..200u32 {
+            let pl = p.plan(&[1, 2, 100 + i], &mut |_| { n += 1; (vec![7, 8, 9], vec![(0.2, 0.1); 3]) });
+            assert_eq!(pl.src, Src::None);
+            p.learn(&pl, 0, 1.5);
+        }
+        // abre no comeco (c_gain = 1) e fecha em poucos passos
+        assert!(n < 200 / (C_GATE as usize + 1) + 20, "{n} rascunhos");
+        assert!(n >= 200 / (C_GATE as usize + 1), "{n} rascunhos");
+    }
+
+    /// A calibracao aprende pelo contrafactual: um drafter que diz p1 = 0,999 e erra sempre leva o k a 0; um que diz 0,6
+    /// e acerta sempre leva o k a 3.
+    #[test]
+    fn conf_calibration_learns() {
+        let s = seq(3000, 13);
+        for (p1, right) in [(0.999f32, false), (0.6, true)] {
+            let mut p = Policy::new(Cost::measured(), true, 3);
+            p.lookup = false;
+            let truth = s[1..].to_vec();
+            let (_, _, ks) = drive(&mut p, &s[..1], &truth, &mut |h, k| {
+                let i = s.len().min(h.len());
+                if right { s[i..(i + k).min(s.len())].to_vec() } else { vec![u32::MAX; k] }
+            }, p1);
+            let tail = &ks[ks.len() - 50..ks.len() - 1];
+            if right { assert!(tail.iter().all(|&k| k == 3), "{tail:?}"); } else { assert!(tail.iter().all(|&k| k == 0), "{tail:?}"); }
+        }
+    }
+
+    /// KING_SPEC_DFORCE continua verificando os dk rascunhos, qualquer que seja a confianca.
+    #[test]
+    fn conf_dforce_keeps_k() {
+        let mut p = Policy::new(Cost::measured(), true, 3);
+        p.lookup = false;
+        p.d_force = true;
+        for i in 0..20u32 {
+            let pl = p.plan(&[1, 2, 100 + i], &mut |_| (vec![7, 8, 9], vec![(0.1, 0.1); 3]));
+            assert_eq!((pl.src, pl.draft.len()), (Src::Dflash, 3));
+            p.learn(&pl, 0, 1.5);
+        }
     }
 }

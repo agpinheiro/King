@@ -1,0 +1,536 @@
+# DFlash2 sobre o King: quanto o drafter acerta
+
+Pergunta: o drafter de bloco RadixArk/Qwen4-35B-A3B-Dflash2, que foi treinado sobre o Qwen4-35B-A3B em NVFP4, acerta o
+suficiente quando rascunha para o nosso GGUF IQ4_XS para valer a fase 1 do decoding especulativo no King? Medido
+offline, com teacher-forcing: o King gera (ou refaz) cada fluxo token a token, os estados do alvo nos pontos de gancho
+saem por um dump, e um drafter de referencia em Python roda em cada posicao. Nada de verificacao com varias colunas.
+
+## Resumo (2026-12-07, branch `ke-dflash`)
+
+- **O gancho certo e o HC_MIX de atencao da camada i + 1, nao a media das correntes.** Com o HC_MIX o slot 1 acerta
+  96,5 % em a_arquivo; com a media que a porta do llama.cpp usa (src/models/qwen4exp.cpp:344-356), 78 %, e o AL cai
+  ~40 %. No King o HC_MIX das camadas 20, 24, 28, 32 e 36 ja e calculado; o gancho e uma copia (secoes 1 e 3).
+- **AL greedy (processo simulado, k = 7):** 5,0-5,8 em respostas que copiam o contexto (arquivo inteiro, renomeacao);
+  4,15 / 3,23 em codigo novo sem e com raciocinio; 3,0-3,5 em explicacao; **2,6-3,0 no nucleo agentico** (Edit estilo
+  Claude Code, agente com ferramentas); 1,8-2,5 em prosa e conversa. Com T 0,6 fica ate 0,65 abaixo, com T 1 ate 1,0
+  (secoes 4 e 5). O card da 4,93 no HumanEval; aqui codigo novo com raciocinio fica ~1,7 abaixo (causa
+  nao isolada; a mais provavel e o alvo IQ4_XS no lugar do NVFP4 do treino).
+- **AL minimo** para 1,3x / 1,5x sobre os 211 t/s de hoje, com k = 3: 2,84 / 3,28 no piso, 3,17 / 3,66 com +0,4 ms por
+  coluna; com k = 7: 3,60 / 4,16 e 4,37 / 5,04 (secao 6). O nucleo agentico, 2,2-2,5 com k = 3, nao chega a nenhum.
+- **t/s projetado do DFlash2 sozinho** (drafter bf16 1,30 ms, melhor k): arquivo inteiro e renomeacao 1,5-2,1x;
+  codigo novo 1,1-1,5x; agentico 1,0-1,16x no piso e 0,9-1,04x com +0,4; prosa 0,8-1,0x. Na mistura das 6 tarefas de
+  codigo, k = 3: 1,34x / 1,27x no piso (sem / com raciocinio), 1,20x / 1,14x com +0,4.
+- **Combinado com lookup** (lookup quando o contexto casa 8+ tokens, DFlash2 k = 3 senao): 1,62x / 1,43x no piso e
+  1,42x / 1,26x com +0,4 na mistura de codigo. No Edit estilo Claude Code (b_edit greedy sem raciocinio, lookup a
+  partir de 4 tokens), 1,57x no piso e 1,34x com +0,4, contra 1,06x do DFlash2 e 1,18x do lookup sozinhos (secao 7).
+- **VRAM:** ~775 MiB em bf16, ~400 MiB em int8; o KV do drafter e 10 MiB fixos (janela 2048). O teto de contexto da 3090
+  cai de ~216k para ~90k (bf16) ou ~150k (int8) (secao 8).
+
+**Decisao.**
+- **O DFlash2 sozinho nao justifica a fase 1 para o uso principal (no-go).** No trabalho agentico estilo Claude Code o
+  AL fica abaixo do limiar de 1,3x mesmo no piso, e com +0,4 ms por coluna nao acelera nada.
+- **A fase 1 (verify com T colunas) continua valendo, puxada pelo lookup** (docs/lookup-aceitacao.md: ~1,4x no piso em
+  codigo). O DFlash2 entra depois, como segundo rascunhador atras do lookup, e soma ~0,2x no piso (~0,1x com +0,4) na
+  mistura de codigo. Isso vale o trabalho so se, nesta ordem:
+  - o verify medido ficar perto do piso com T = 4;
+  - a licenca dos pesos for resolvida;
+  - a cabeca com triagem der o top-16 barato (ou o seletor for descartado: perde-se 0,1-0,2 de AL e economiza 242 MiB).
+- **Na fase 2, se houver:** k = 3, drafter int8 com o gancho do HC_MIX, desligado em prosa/conversa, e escolha
+  lookup x DFlash2 por passo (o oraculo fica 20-30 % acima da melhor regra fixa).
+
+## 1. Arquitetura (o que o drafter le e faz)
+
+Fontes, so leitura: SGLang no commit do card (`specforge_artifact.sglang_commit` = c19e9c7d, arquivos
+`python/sglang/srt/models/dflash.py` e `python/sglang/srt/speculative/dflash_worker_v2.py`), SpecForge 9d585d67 (o
+treino) e o llama.cpp local em E:/DEV/turboquant/llama.cpp (build 8b8de44c2), que tem a porta para Qwen4 com o gancho.
+O fork `radixark/sglang-day0-qwen4` do card nao e publico (404), e o SGLang upstream nao tem o gancho do Qwen4: o
+`qwen4_exp.py` de c19e9c7 nao preenche `captured_last_layer_outputs`. O gancho do llama.cpp foi o ponto de partida, e a medida
+(secao 3) mostrou que a leitura certa e outra.
+
+Pesos (header do safetensors, 790 MB bf16; config.json): 5 camadas, hidden 2048, 16 cabecas de query e 2 de KV com
+head_dim 128, MLP SiLU de 6144, `fc` [2048, 10240], `hidden_norm`, `norm`, e por camada `attention_conv` e `mlp_conv`
+(`base_kernel` [2, 2, 2048], `kernel_projection` [512, 2048]). O seletor: `hidden_projection` [256, 2048] e dois
+codebooks [248320, 256] (`predecessor`, `successor`). Sem `embed_tokens` nem `lm_head`: usa os do alvo
+(`has_embed_tokens: false`; dflash.py:1408-1418 exige `input_embeds` do alvo; dflash.py:1905-1907, "the draft has no head
+of its own"). `block_size` 8, `mask_token_id` 248077, `target_layer_ids` [19, 23, 27, 31, 35], janela deslizante 2048 em
+todas as camadas, `is_causal: true`, RoPE theta 1e7 em 128 dimensoes (neox), `selector_top_k` 16, `selector_rank` 256,
+`output_multiplier` 1, sem softcap.
+
+- **Gancho.** O estado do alvo para o `target_layer_id` i e a entrada da camada i+1 (conversion/qwen.py:986-991:
+  `extract_layer_ids = [i + 1 for i in target_layer_ids]`). No qwen4exp o residuo tem 4 correntes (hyper-connections), e
+  "a entrada da camada" tem duas leituras. O llama.cpp entrega ao drafter a media simples das 4 correntes
+  (src/models/qwen4exp.cpp:344-356 `hc_stream_mean`, "DFlash drafters read the layer inputs as [n_embd, T] rows, so
+  collapse the streams"; 508-511, antes do PLE e do HC_MIX). O que a camada i+1 de fato le e o HC_MIX de atencao dela
+  (`blk.{i+1}.hc_attn_*`, docs/qwen4exp-forward.md 3.1): RMSNorm por corrente com ganho, porta sigmoide de posto 256 e
+  media das correntes. O SGLang publico nao resolve: o `qwen4_exp.py` de c19e9c7 passa `captured_last_layer_outputs`
+  para a camada (2398-2401), e a captura generica da fronteira de camada
+  (`python/sglang/srt/layers/layer_boundary/stage.py:464-499`) grava o `stream.residual`; como as 4 correntes viram as
+  2048 colunas que o `fc` [2048, 10240] espera nao aparece no codigo publico (o fork do card e o que serve).
+  **Medido (secao 3): a leitura certa e o HC_MIX da camada i+1.** Com ela o slot 1 acerta 96,5 %; com a media do
+  llama.cpp, 78 %; com uma corrente so, 20-49 %.
+- **Contexto.** `ctx = hidden_norm(fc(concat dos 5 estados))` (dflash.py:1340-1366); em cada camada do drafter,
+  `K = rope(k_norm(Wk ctx))` e `V = Wv ctx` (dflash.py:616-653, `kv_proj_only`, `apply_k_norm`, `apply_k_rope`), sem
+  `input_layernorm` nem convolucao. O KV de contexto e 5 camadas x 2 cabecas x 128 x (K + V) x 2 bytes = 5.120 B/token.
+- **Bloco.** `[ancora, MASK x 7]` nas posicoes P..P+7, onde a ancora e o ultimo token aceito (o bonus do passo anterior,
+  ainda nao visto pelo alvo) e o contexto cobre as posicoes < P (llama.cpp common/speculative.cpp:1311 e 1688:
+  `batch.add(i == 0 ? dp.id_last : mask_token_id, n + i, ...)`). A saida do slot j = 1..7 propoe o token da posicao P+j
+  (dflash_worker_v2.py:441, `hidden_states...[:, 1:, :]  # pos 0 = anchor`). Atencao causal dentro do bloco mais o
+  contexto, janela de 2048 (dflash.py:327-362, `sliding_attention` com `is_causal` -> DECODER).
+- **Camada.** Pre-norm como no Qwen3, com uma convolucao em volta de cada subcamada (dflash.py:1078-1139):
+  `x = input_ln(h)`; os coeficientes saem de uma projecao de x; `x' = conv_in(x)`; atencao; `h += conv_out(attn)`; o
+  mesmo para o MLP com `post_attention_layernorm`. No fim, `norm(h)` e a cabeca do alvo.
+- **Convolucao agrupada** (dflash.py:901-914 `_grouped_conv`, 996-1020): `kernel_projection(x)` da [2 lados, 2 taps,
+  128 grupos]; o peso do tap t no canal c e `base_kernel[lado][t, c] + delta[t, c // 16]`; `out[i] = w0 * x[i] +
+  w1 * x[i-1]`, com o tap 1 so a partir da posicao 1 do bloco. O lado 0 convolui a entrada da subcamada, o lado 1 a
+  saida, os dois com coeficientes da mesma projecao da entrada.
+- **Seletor** (dflash.py:1729-1882, `_score_edges`, `CandidateSelector`; 1929-1951 `compute_candidates`): por slot, os
+  16 maiores logits da cabeca do alvo (`U`, logits crus); o reticulado e
+  `S[e, p, c] = U[e, c] + <pred_cb[pred(e, p)] * (Wh h_e), succ_cb[cand(e, c)]>`, com o predecessor do slot 1 = a
+  ancora e o do slot e = o candidato p do slot e-1. Greedy: argmax do slot 1 e, dali, argmax da linha do escolhido (um
+  caminho, nao Viterbi; `sample_path` com `greedy_mask`). Amostrado: `q = softmax(S / T)` ao longo do caminho
+  sorteado, e a verificacao usa q (dflash_worker_v2.py:436-470).
+
+## 2. Metodo
+
+### 2.1 Fluxos
+
+`tools/dflash/gen.py` gera os fluxos pelo `king-server` desta branch (`main`, caminho padrao intacto), com `--ctx 32768`
+e o KV do servidor (q4_0 com rotacao): 8 tarefas x 6 modos = 48 fluxos, 167 mil tokens gerados. As tarefas de codigo sao
+as do estudo do lookup (`tools/lookup/gen.py`, branch `ke-lookup`), com o material lido de `git show main:`:
+
+| tarefa | o que e | turnos | prompt (tokens) |
+|---|---|---|---|
+| a_arquivo | Q4_0 em `king-quant/src/lib.rs`, devolve o arquivo inteiro | 1 | 3,9k |
+| b_edit | 4 mudancas em `king-gguf/src/lib.rs` por chamadas de Edit, depois de um Read (estilo Claude Code) | 24 | 7-21k |
+| c_novo | modulo novo (cache LRU com trie) a partir de especificacao | 1 | 0,2k |
+| d_explica | explicar e revisar `gdn.rs` em prosa | 1 | 4,9k |
+| e_agente | agente com Read/Grep/Edit/Bash num sistema de arquivos virtual, 2 pedidos | 10-13 | 0,7-17k |
+| f_renomeia | renomear tipos, campos e variaveis pelo arquivo todo | 1 | 2,7k |
+| g_prosa | ensaio de 1500 palavras (navegacao portuguesa) | 1 | 0,1k |
+| h_chat | roteiro de viagem, conversa | 1 | 0,1k |
+
+Modos: `greedy` (T 0), `samp` (T 0,6 / top-p 0,95 / top-k 20 / min-p 0, a recomendacao da Qwen) e `t1` (T 1, sem
+corte), cada um com raciocinio desligado (`_off`, `reasoning_effort: off`) e ligado (`_on`, `high`). Limite de 3000
+tokens por resposta sem raciocinio e 4000 com; os turnos do agente, 3000.
+
+### 2.2 Estados do alvo (`dflash_dump`)
+
+`crates/king-model/examples/dflash_dump.rs` (exemplo novo, opt-in) refaz o forward de cada turno com `prefill` +
+`decode_hook`, que ja existem, e grava por posicao as 4 correntes do residuo depois das camadas 19, 23, 27, 31 e 35, o
+residuo depois da camada 39 (a entrada da cabeca) e o argmax do King. Duas passadas por turno: (1) a janela de 2048
+posicoes antes do fim do prompt (prefill do que vem antes, `decode_hook` token a token na janela) e (2) do zero, o prompt
+inteiro pelo prefill e a geracao pelo `decode_hook`, como o servidor fez. A passada 2 existe porque o KV q4_0 do prompt
+depende do caminho (prefill x decode) e o greedy so se repete pelo mesmo caminho. Os dumps sao f16, ~100 MB por mil
+posicoes, e o `tools/dflash/analisa.sh` apaga cada um depois da analise.
+
+### 2.3 Drafter de referencia
+
+`tools/dflash/dflash_ref.py` implementa a secao 1 em torch (so torch, numpy e safetensors; os pesos ficam em
+E:/models/Qwen4-35B-A3B-Dflash2/, fora do repo). `tools/dflash/weights.py` tira do GGUF do alvo, uma vez, o que o drafter
+usa do alvo: `token_embd` (embeddings da ancora e do MASK), `output.weight` (Q6_K desquantizado), a cabeca HC e os
+`hc_attn_*` das camadas 20, 24, 28, 32 e 36. Tudo em fp32 na GPU, em lotes.
+
+`tools/dflash/accept.py` roda o drafter em **toda** posicao gerada P (a ancora): contexto = os 5 estados das posicoes
+`max(0, P - 2048) .. P - 1`, bloco = `[tok_P, MASK x 7]`, cabeca do alvo nos slots 1..7, top-16, seletor. Guarda por
+ancora e slot o rascunho greedy do seletor `d_j`, o top-1 da cabeca sem seletor, o token gerado `y_j` e, nos modos
+amostrados, p(d_j), p(y_j), q_j(y_j) e `sum_c min(p, q_j)`, com p a distribuicao do alvo depois dos cortes do
+`sample.rs` (recalculada pela cabeca em python sobre R39) e q_j a do caminho amostrado do seletor na linha do
+predecessor `y_{j-1}`.
+
+### 2.4 AL e as duas leituras dela
+
+AL = tokens por passo de verificacao, contando o bonus (a definicao do card: tokens de saida / passos de verify).
+`tools/dflash/report.py` calcula:
+
+- **proc** simula o processo: na ancora P aceita a, a proxima ancora e P + a + 1, ate o fim do turno. E o numero que
+  conta. As ancoras visitadas dependem de k, e as que vem logo depois de uma rejeicao sao mais dificeis que a media.
+- **anc** e a media de 1 + aceitos sobre todas as ancoras (o teacher-forcing classico). Superestima: 0,4-1,0 acima de
+  proc em codigo (secao 4.2).
+- **Greedy:** exato (o alvo e deterministico e `y` e o greedy dele).
+- **Amostrado, regra det** (rascunho deterministico, aceita sse `y_j = d_j`): simular sobre o fluxo amostrado e uma
+  amostra exata do sistema real, porque `y_j ~ p` dado o prefixo e o teste so depende de `y_j`. Exato em lei; a
+  variancia e a de um fluxo so por tarefa e modo.
+- **Amostrado, regra q** (rascunho sorteado de q = softmax(S/T), aceitacao min(1, p/q), a do SGLang,
+  dflash_worker_v2.py:436-470): `proc_q` aceita o slot i com probabilidade `r_i = min(1, q_i(y_i)/p_i(y_i))`, um
+  acoplamento em que o token aceito e o do fluxo gravado; media de 20 sorteios. A lei do numero de aceitos num passo e a
+  certa. Aproximado: o bonus depois de uma rejeicao sai de `norm(max(0, p - q))`, nao de `p`, e o fluxo gravado segue
+  `p`; as ancoras seguintes sao as do fluxo de `p`.
+- Na projecao, o greedy usa proc; o amostrado usa max(proc det, proc q), a melhor das duas regras.
+
+### 2.5 Custo do passo
+
+Mesmo modelo do estudo do lookup (docs/lookup-aceitacao.md, branch `ke-lookup`), com os V(T) da fase 0b
+(docs/mtp-plan.md): V(1) = 4,88, V(2) = 7,75, V(3) = 8,48, V(4) = 9,08, V(6) = 10,47 ms. O passo de hoje e 4,75 ms
+(~211 t/s). k tokens rascunhados pedem T = k + 1 colunas. Tres leituras de V(T) fora do medido:
+
+| leitura | V(5) | V(7) | V(8) | como |
+|---|---|---|---|---|
+| piso | 9,78 | 11,17 | 11,86 | V(5) = media de V(4) e V(6); V(7) e V(8) pela reta de V(4)-V(6), 0,695 ms por coluna |
+| +0,4 | 11,38 | 13,57 | 14,66 | piso + 0,4 ms x (T - 1), a margem do estudo do lookup para o que a fase 0b nao mediu |
+| plano | 10,47 | 10,47 | 10,47 | V(T > 6) = V(6), cota otimista |
+
+Drafter por passo, estimado por banda (nada dele roda no King ainda):
+- **bf16, 1,30 ms.** Le 470 MiB de pesos das 5 camadas (atencao 90, MLP 360, convolucao 20) e 40 MiB do `fc`; o
+  seletor so junta 16 x 7 linhas de cada codebook (os 242 MiB nao sao lidos inteiros). A ~750 GB/s efetivos sao ~0,7 ms.
+  Mais a cabeca do alvo em 7 posicoes, com a triagem do King (337 MiB lidos), ~0,45-0,5 ms, e lancamentos e o KV de
+  contexto (10 MiB).
+- **int8, 0,95 ms.** Camadas e `fc` em int8 (~256 MiB, ~0,35 ms) e a mesma cabeca.
+- Os estados do gancho saem de graca: o King ja calcula o `a` do HC_MIX de atencao das camadas 20, 24, 28, 32 e 36
+  (docs/qwen4exp-forward.md, secao 3: a entrada do misturador da camada); o gancho e uma copia de 5 x 2048 valores por
+  posicao.
+- O `fc` e o K/V de contexto das posicoes aceitas (0,15 ms) entram sempre, inclusive num passo que rascunha por lookup.
+- Risco: a triagem da cabeca hoje entrega o argmax; o seletor quer o top-16 por slot. Estender a triagem para top-16
+  pode custar mais linhas reavaliadas.
+
+## 3. Sanidade
+
+**O dump reproduz o alvo.** O argmax que o King devolve no dump e o token gerado pelo servidor em 100 % das posicoes
+das tarefas de um turno so no greedy (a, c, d, f, g, h; sem raciocinio e com). Nas de varios turnos fica em 99,2 /
+98,6 % (b_edit off/on) e 97,4 / 95,7 % (e_agente): o servidor reaproveitou o prefixo em cache e montou parte do KV do
+prompt por decode, e o dump refaz o prompt pelo prefill; com KV q4_0 os dois caminhos divergem em empates raros. Nos
+modos amostrados a comparacao nao se aplica (o token sorteado nao e o argmax).
+
+**A cabeca em python e a do King.** O argmax da cabeca HC + `output.weight` recalculada em fp32 sobre o R39 do dump
+bate com o argmax do King em 99,9-100 % das posicoes em todos os 48 fluxos (o resto sao empates de logit). Logo a
+distribuicao p usada nas regras amostradas e a do alvo.
+
+**O gancho, medido.** a_arquivo greedy_off, as primeiras 600 ancoras, acerto por slot do caminho greedy do seletor
+(`d_j = y_j`, ancoras com os 7 slots validos) e AL anc com k = 7, para cada leitura do estado da camada i + 1:
+
+| leitura | slot 1 | 2 | 3 | 4 | 5 | 6 | 7 | AL anc (k = 7) |
+|---|---|---|---|---|---|---|---|---|
+| **HC_MIX de atencao da camada i + 1** | **0,965** | **0,902** | **0,783** | **0,647** | **0,550** | **0,467** | **0,393** | **5,20** |
+| media das 4 correntes (llama.cpp) | 0,782 | 0,612 | 0,450 | 0,310 | 0,217 | 0,168 | 0,118 | 2,93 |
+| depois das camadas 18, 22, ... (um antes) | 0,655 | 0,485 | 0,362 | 0,230 | 0,167 | 0,133 | 0,113 | 2,47 |
+| corrente 0 | 0,485 | 0,300 | 0,173 | 0,108 | 0,055 | 0,038 | 0,030 | 1,84 |
+| corrente 2 | 0,410 | 0,238 | 0,118 | 0,082 | 0,050 | 0,042 | 0,033 | 1,64 |
+| corrente 1 | 0,262 | 0,167 | 0,122 | 0,078 | 0,067 | 0,050 | 0,055 | 1,37 |
+| corrente 3 | 0,195 | 0,063 | 0,030 | 0,035 | 0,033 | 0,023 | 0,020 | 1,23 |
+
+Em c_novo greedy_off (o fluxo inteiro, proc k = 7): media 0,707 no slot 1 e AL 2,57; HC_MIX 0,881 e 4,15. A leitura do
+llama.cpp (`hc_stream_mean`) joga fora ~40 % do AL; quem portar o DFlash2 do llama.cpp herda o erro. Todo numero daqui
+em diante e com o HC_MIX.
+
+**O seletor quase nao ajuda.** O top-1 da cabeca em cada slot, sem o reticulado, da 0,1-0,2 a menos de AL anc
+(secao 4.2), e o slot 1 e o mesmo. O seletor so mexe nos slots 2-7.
+
+**Contra o card.** O card (README do modelo) da AL 4,93 greedy e 4,52 a T 1 no HumanEval com raciocinio, 3,91 no
+SPEED-Bench de codigo; medido no alvo NVFP4, contexto de 40.960, com verificacao de bloco inteiro (k = 7). Aqui, greedy
+com raciocinio, proc k = 7: 5,08 / 5,00 em a_arquivo / f_renomeia (respostas que copiam o contexto), 3,23 em c_novo
+(codigo novo, o mais perto do HumanEval) e 2,8-3,0 no resto. O AL de codigo novo fica ~1,7 abaixo do card. Causas
+plausiveis, nenhuma isolada: o alvo e IQ4_XS e o drafter foi treinado nos estados do NVFP4; prompts e raciocinio em
+portugues; e o raciocinio do King nao e o do treino. Respostas que copiam o contexto passam do card.
+
+## 4. Aceitacao no greedy
+
+### 4.1 Por tarefa
+
+AL = proc (secao 2.4), com k = 1, 3, 5 e 7 tokens rascunhados. "melhor k" e o de maior t/s com V +0,4 e drafter
+bf16; as colunas de t/s e "x" sao nesse k (x = sobre os 211 t/s de hoje). `top-16` e a fracao de slots 1 em que o token
+do alvo esta entre os 16 candidatos.
+
+| tarefa | modo | ancoras | slot 1 | top-16 | AL k=1 | k=3 | k=5 | k=7 | melhor k | t/s piso bf16 / int8 | t/s +0,4 bf16 / int8 | x piso bf16 | x +0,4 bf16 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| a_arquivo | greedy_off | 2999 | 0.979 | 0.999 | 1.98 | 3.73 | 4.89 | 5.58 | 5 | 416 / 428 | 355 / 365 | 1.97x | 1.69x |
+| b_edit | greedy_off | 3163 | 0.713 | 0.887 | 1.65 | 2.32 | 2.53 | 2.63 | 3 | 223 / 231 | 200 / 206 | 1.06x | 0.95x |
+| c_novo | greedy_off | 2999 | 0.881 | 0.977 | 1.86 | 3.06 | 3.78 | 4.15 | 5 | 321 / 331 | 274 / 281 | 1.52x | 1.30x |
+| d_explica | greedy_off | 2999 | 0.827 | 0.966 | 1.82 | 2.79 | 3.30 | 3.49 | 3 | 269 / 278 | 241 / 248 | 1.28x | 1.14x |
+| e_agente | greedy_off | 1269 | 0.720 | 0.916 | 1.67 | 2.32 | 2.58 | 2.66 | 3 | 224 / 232 | 201 / 207 | 1.06x | 0.95x |
+| f_renomeia | greedy_off | 2487 | 0.981 | 0.997 | 1.98 | 3.70 | 4.96 | 5.77 | 7 | 438 / 450 | 362 / 370 | 2.08x | 1.72x |
+| g_prosa | greedy_off | 2999 | 0.516 | 0.812 | 1.50 | 1.75 | 1.79 | 1.79 | 1 | 166 / 173 | 159 / 165 | 0.79x | 0.75x |
+| h_chat | greedy_off | 2999 | 0.625 | 0.845 | 1.57 | 2.02 | 2.18 | 2.22 | 3 | 195 / 202 | 175 / 180 | 0.93x | 0.83x |
+| a_arquivo | greedy_on | 3999 | 0.951 | 0.996 | 1.94 | 3.53 | 4.52 | 5.08 | 5 | 384 / 396 | 328 / 337 | 1.82x | 1.56x |
+| b_edit | greedy_on | 5164 | 0.767 | 0.944 | 1.73 | 2.53 | 2.88 | 3.03 | 3 | 244 / 253 | 219 / 226 | 1.16x | 1.04x |
+| c_novo | greedy_on | 3999 | 0.800 | 0.976 | 1.77 | 2.68 | 3.05 | 3.23 | 3 | 259 / 268 | 232 / 239 | 1.23x | 1.10x |
+| d_explica | greedy_on | 3999 | 0.783 | 0.978 | 1.77 | 2.61 | 2.90 | 2.99 | 3 | 251 / 260 | 225 / 232 | 1.19x | 1.07x |
+| e_agente | greedy_on | 3900 | 0.742 | 0.963 | 1.71 | 2.44 | 2.71 | 2.81 | 3 | 236 / 244 | 211 / 218 | 1.12x | 1.00x |
+| f_renomeia | greedy_on | 3133 | 0.941 | 0.997 | 1.94 | 3.43 | 4.41 | 5.00 | 5 | 375 / 386 | 320 / 328 | 1.78x | 1.52x |
+| g_prosa | greedy_on | 3999 | 0.676 | 0.925 | 1.65 | 2.23 | 2.41 | 2.48 | 3 | 215 / 222 | 192 / 198 | 1.02x | 0.91x |
+| h_chat | greedy_on | 3999 | 0.679 | 0.921 | 1.64 | 2.23 | 2.39 | 2.46 | 3 | 215 / 223 | 193 / 199 | 1.02x | 0.92x |
+
+- **Respostas que copiam o contexto** (a_arquivo, f_renomeia): slot 1 em 94-98 %, AL 5,0-5,8 com k = 7. 1,8-2,1x no
+  piso, 1,5-1,7x com +0,4.
+- **Codigo novo** (c_novo): AL 4,15 sem raciocinio (1,52x / 1,30x); com raciocinio cai para 3,23 (1,23x / 1,10x): o
+  fluxo inclui o raciocinio, que e texto livre.
+- **Explicacao** (d_explica): 3,0-3,5, 1,2-1,3x no piso.
+- **O nucleo agentico** (b_edit, e_agente): slot 1 em 71-77 %, AL 2,6-3,0 com k = 7 e 2,3-2,5 com k = 3. 1,06-1,16x no
+  piso e 0,95-1,04x com +0,4: **o DFlash2 sozinho nao acelera o uso estilo Claude Code**.
+- **Prosa e conversa** (g_prosa, h_chat): slot 1 em 52-68 %, AL 1,8-2,5. Abaixo de 1x no piso sem raciocinio; o drafter
+  nunca deve rodar ai.
+
+### 4.2 Processo x media sobre ancoras, e o seletor
+
+| tarefa | modo | proc | anc | anc sem seletor (top-1 da cabeca) | slot 1 | slot 1 sem seletor |
+|---|---|---|---|---|---|---|
+| a_arquivo | greedy_off | 5.58 | 6.13 | 5.96 | 0.979 | 0.976 |
+| b_edit | greedy_off | 2.63 | 3.64 | 3.47 | 0.713 | 0.714 |
+| c_novo | greedy_off | 4.15 | 4.94 | 4.73 | 0.881 | 0.881 |
+| d_explica | greedy_off | 3.49 | 4.34 | 4.20 | 0.827 | 0.824 |
+| e_agente | greedy_off | 2.66 | 3.65 | 3.44 | 0.720 | 0.720 |
+| f_renomeia | greedy_off | 5.77 | 6.20 | 6.01 | 0.981 | 0.979 |
+| g_prosa | greedy_off | 1.79 | 1.93 | 1.85 | 0.516 | 0.499 |
+| h_chat | greedy_off | 2.22 | 2.83 | 2.77 | 0.625 | 0.608 |
+| a_arquivo | greedy_on | 5.08 | 5.86 | 5.66 | 0.951 | 0.950 |
+| b_edit | greedy_on | 3.03 | 4.04 | 3.89 | 0.767 | 0.769 |
+| c_novo | greedy_on | 3.23 | 4.03 | 3.83 | 0.800 | 0.801 |
+| d_explica | greedy_on | 2.99 | 3.42 | 3.32 | 0.783 | 0.792 |
+| e_agente | greedy_on | 2.81 | 3.46 | 3.27 | 0.742 | 0.742 |
+| f_renomeia | greedy_on | 5.00 | 5.65 | 5.49 | 0.941 | 0.939 |
+| g_prosa | greedy_on | 2.48 | 2.87 | 2.74 | 0.676 | 0.683 |
+| h_chat | greedy_on | 2.46 | 2.82 | 2.69 | 0.679 | 0.677 |
+
+`anc` fica 0,4-1,0 acima de `proc` em codigo: as ancoras logo depois de uma rejeicao sao as dificeis, e o processo
+visita mais delas. Um AL de teacher-forcing classico (anc) superestima o ganho em 10-40 %. O seletor (reticulado com os
+codebooks) da 0,1-0,2 de AL sobre o top-1 da cabeca em cada slot e nao muda o slot 1.
+
+## 5. Amostrado
+
+### 5.1 AL e projecao
+
+AL = max(proc det, proc q) (secao 2.4), mesmas colunas da 4.1. samp = T 0,6 / top-p 0,95 / top-k 20; t1 = T 1 sem
+corte.
+
+| tarefa | modo | ancoras | slot 1 | top-16 | AL k=1 | k=3 | k=5 | k=7 | melhor k | t/s piso bf16 / int8 | t/s +0,4 bf16 / int8 | x piso bf16 | x +0,4 bf16 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| a_arquivo | samp_off | 2999 | 0.984 | 0.999 | 1.98 | 3.73 | 4.96 | 5.77 | 7 | 438 / 450 | 361 / 369 | 2.08x | 1.72x |
+| b_edit | samp_off | 3467 | 0.703 | 0.908 | 1.66 | 2.33 | 2.56 | 2.64 | 3 | 224 / 232 | 201 / 207 | 1.06x | 0.95x |
+| c_novo | samp_off | 2999 | 0.826 | 0.965 | 1.81 | 2.79 | 3.27 | 3.50 | 3 | 269 / 279 | 241 / 249 | 1.28x | 1.15x |
+| d_explica | samp_off | 2999 | 0.796 | 0.958 | 1.77 | 2.63 | 3.00 | 3.15 | 3 | 253 / 262 | 227 / 234 | 1.20x | 1.08x |
+| e_agente | samp_off | 2857 | 0.653 | 0.917 | 1.62 | 2.20 | 2.38 | 2.44 | 3 | 212 / 220 | 190 / 196 | 1.01x | 0.90x |
+| f_renomeia | samp_off | 2498 | 0.977 | 0.998 | 1.97 | 3.69 | 4.89 | 5.70 | 7 | 433 / 445 | 357 / 365 | 2.06x | 1.70x |
+| g_prosa | samp_off | 2999 | 0.505 | 0.785 | 1.49 | 1.73 | 1.75 | 1.75 | 1 | 164 / 171 | 157 / 163 | 0.78x | 0.75x |
+| h_chat | samp_off | 2999 | 0.668 | 0.867 | 1.62 | 2.16 | 2.36 | 2.43 | 3 | 208 / 216 | 187 / 193 | 0.99x | 0.89x |
+| a_arquivo | samp_on | 3999 | 0.906 | 0.991 | 1.91 | 3.28 | 4.06 | 4.45 | 5 | 345 / 356 | 295 / 303 | 1.64x | 1.40x |
+| b_edit | samp_on | 5820 | 0.726 | 0.935 | 1.68 | 2.41 | 2.69 | 2.77 | 3 | 232 / 240 | 208 / 215 | 1.10x | 0.99x |
+| c_novo | samp_on | 3999 | 0.767 | 0.976 | 1.76 | 2.59 | 2.92 | 3.02 | 3 | 249 / 258 | 223 / 230 | 1.18x | 1.06x |
+| d_explica | samp_on | 3999 | 0.771 | 0.973 | 1.76 | 2.57 | 2.84 | 2.97 | 3 | 248 / 256 | 222 / 229 | 1.18x | 1.05x |
+| e_agente | samp_on | 2582 | 0.677 | 0.924 | 1.67 | 2.27 | 2.44 | 2.50 | 3 | 219 / 226 | 196 / 202 | 1.04x | 0.93x |
+| f_renomeia | samp_on | 3999 | 0.915 | 0.991 | 1.91 | 3.31 | 4.15 | 4.63 | 5 | 353 / 364 | 302 / 310 | 1.68x | 1.43x |
+| g_prosa | samp_on | 3999 | 0.609 | 0.897 | 1.59 | 2.03 | 2.14 | 2.18 | 3 | 196 / 203 | 175 / 181 | 0.93x | 0.83x |
+| h_chat | samp_on | 3999 | 0.635 | 0.891 | 1.61 | 2.11 | 2.24 | 2.27 | 3 | 203 / 210 | 182 / 188 | 0.96x | 0.86x |
+| a_arquivo | t1_off | 2999 | 0.984 | 0.999 | 1.98 | 3.73 | 4.94 | 5.71 | 5 | 420 / 433 | 359 / 368 | 1.99x | 1.70x |
+| b_edit | t1_off | 3040 | 0.677 | 0.882 | 1.62 | 2.24 | 2.46 | 2.54 | 3 | 215 / 223 | 193 / 199 | 1.02x | 0.92x |
+| c_novo | t1_off | 2999 | 0.818 | 0.949 | 1.80 | 2.76 | 3.18 | 3.39 | 3 | 265 / 275 | 238 / 245 | 1.26x | 1.13x |
+| d_explica | t1_off | 2999 | 0.784 | 0.955 | 1.78 | 2.63 | 3.02 | 3.21 | 3 | 253 / 262 | 227 / 234 | 1.20x | 1.08x |
+| e_agente | t1_off | 1391 | 0.726 | 0.923 | 1.68 | 2.37 | 2.64 | 2.77 | 3 | 229 / 237 | 205 / 211 | 1.09x | 0.97x |
+| f_renomeia | t1_off | 2911 | 0.930 | 0.983 | 1.92 | 3.35 | 4.28 | 4.84 | 5 | 364 / 375 | 311 / 319 | 1.73x | 1.48x |
+| g_prosa | t1_off | 2999 | 0.518 | 0.739 | 1.53 | 1.82 | 1.87 | 1.89 | 1 | 169 / 176 | 162 / 168 | 0.80x | 0.77x |
+| h_chat | t1_off | 2999 | 0.635 | 0.842 | 1.59 | 2.07 | 2.24 | 2.30 | 3 | 199 / 206 | 179 / 184 | 0.95x | 0.85x |
+| a_arquivo | t1_on | 3999 | 0.898 | 0.990 | 1.90 | 3.24 | 3.92 | 4.23 | 5 | 333 / 343 | 285 / 292 | 1.58x | 1.35x |
+| b_edit | t1_on | 6122 | 0.667 | 0.909 | 1.66 | 2.29 | 2.47 | 2.55 | 3 | 220 / 228 | 198 / 204 | 1.05x | 0.94x |
+| c_novo | t1_on | 3999 | 0.642 | 0.938 | 1.70 | 2.32 | 2.49 | 2.55 | 3 | 224 / 232 | 201 / 207 | 1.06x | 0.95x |
+| d_explica | t1_on | 3999 | 0.670 | 0.957 | 1.74 | 2.43 | 2.64 | 2.70 | 3 | 234 / 243 | 210 / 217 | 1.11x | 1.00x |
+| e_agente | t1_on | 4482 | 0.687 | 0.934 | 1.69 | 2.37 | 2.58 | 2.67 | 3 | 228 / 236 | 205 / 211 | 1.08x | 0.97x |
+| f_renomeia | t1_on | 3392 | 0.880 | 0.982 | 1.87 | 3.07 | 3.70 | 4.03 | 5 | 314 / 324 | 269 / 276 | 1.49x | 1.28x |
+| g_prosa | t1_on | 3999 | 0.522 | 0.833 | 1.57 | 2.00 | 2.09 | 2.12 | 3 | 193 / 200 | 173 / 178 | 0.92x | 0.82x |
+| h_chat | t1_on | 3999 | 0.563 | 0.863 | 1.59 | 2.02 | 2.13 | 2.15 | 3 | 195 / 201 | 174 / 180 | 0.92x | 0.83x |
+
+### 5.2 As duas regras (k = 7)
+
+`proc det` e `proc q` sao as simulacoes do processo (exata em lei e aproximada, secao 2.4); `rb det` e `rb q` sao as
+medias Rao-Blackwell sobre todas as ancoras (leitura anc, superestimam como na 4.2).
+
+| tarefa | modo | slot 1 (d = y) | proc det | rb det | proc q | rb q |
+|---|---|---|---|---|---|---|
+| a_arquivo | samp_off | 0.984 | 5.77 | 6.13 | 5.53 | 6.03 |
+| b_edit | samp_off | 0.703 | 2.64 | 3.48 | 2.58 | 3.41 |
+| c_novo | samp_off | 0.826 | 3.50 | 4.29 | 3.50 | 4.23 |
+| d_explica | samp_off | 0.796 | 3.13 | 4.02 | 3.15 | 3.98 |
+| e_agente | samp_off | 0.653 | 2.44 | 3.09 | 2.44 | 3.07 |
+| f_renomeia | samp_off | 0.977 | 5.70 | 6.10 | 5.60 | 6.04 |
+| g_prosa | samp_off | 0.505 | 1.75 | 1.90 | 1.73 | 1.87 |
+| h_chat | samp_off | 0.668 | 2.43 | 3.08 | 2.41 | 3.04 |
+| a_arquivo | samp_on | 0.906 | 4.44 | 5.25 | 4.45 | 5.21 |
+| b_edit | samp_on | 0.726 | 2.77 | 3.63 | 2.77 | 3.60 |
+| c_novo | samp_on | 0.767 | 2.95 | 3.46 | 3.02 | 3.49 |
+| d_explica | samp_on | 0.771 | 2.95 | 3.48 | 2.97 | 3.47 |
+| e_agente | samp_on | 0.677 | 2.45 | 3.07 | 2.50 | 3.08 |
+| f_renomeia | samp_on | 0.915 | 4.58 | 5.47 | 4.63 | 5.44 |
+| g_prosa | samp_on | 0.609 | 2.17 | 2.47 | 2.18 | 2.47 |
+| h_chat | samp_on | 0.635 | 2.27 | 2.65 | 2.27 | 2.63 |
+| a_arquivo | t1_off | 0.984 | 5.71 | 6.12 | 5.29 | 5.81 |
+| b_edit | t1_off | 0.677 | 2.54 | 3.50 | 2.42 | 3.32 |
+| c_novo | t1_off | 0.818 | 3.39 | 4.29 | 3.39 | 4.14 |
+| d_explica | t1_off | 0.784 | 3.21 | 4.01 | 3.18 | 3.89 |
+| e_agente | t1_off | 0.726 | 2.76 | 3.92 | 2.77 | 3.79 |
+| f_renomeia | t1_off | 0.930 | 4.84 | 5.72 | 4.62 | 5.52 |
+| g_prosa | t1_off | 0.518 | 1.86 | 2.24 | 1.89 | 2.20 |
+| h_chat | t1_off | 0.635 | 2.27 | 3.14 | 2.30 | 3.07 |
+| a_arquivo | t1_on | 0.898 | 4.21 | 5.18 | 4.23 | 5.01 |
+| b_edit | t1_on | 0.667 | 2.47 | 3.19 | 2.55 | 3.21 |
+| c_novo | t1_on | 0.642 | 2.30 | 2.74 | 2.55 | 2.91 |
+| d_explica | t1_on | 0.670 | 2.40 | 2.81 | 2.70 | 2.98 |
+| e_agente | t1_on | 0.687 | 2.58 | 3.26 | 2.67 | 3.26 |
+| f_renomeia | t1_on | 0.880 | 4.03 | 5.10 | 4.03 | 4.98 |
+| g_prosa | t1_on | 0.522 | 1.91 | 2.21 | 2.12 | 2.43 |
+| h_chat | t1_on | 0.563 | 2.03 | 2.29 | 2.15 | 2.41 |
+
+- Com T 0,6 o AL fica ate 0,65 abaixo do greedy (e as vezes um pouco acima, nas tarefas que copiam); com T 1, ate 1,0
+  abaixo. A queda maior e com raciocinio a T 1: f_renomeia 5,00 -> 4,03, a_arquivo 5,08 -> 4,23, c_novo 3,23 -> 2,55.
+- As duas regras ficam a +-0,4 uma da outra. A det ganha quando o slot 1 e quase certo (a_arquivo t1_off: 5,71 contra
+  5,29); a q ganha com raciocinio a T 1 (d_explica t1_on: 2,70 contra 2,40). Com T 0,6 o rascunho deterministico do
+  caminho greedy do seletor basta; a regra q so paga a T 1, e pouco.
+- O card mede 4,93 greedy e 4,52 a T 1 no HumanEval com raciocinio (-0,4); aqui a queda com raciocinio e maior,
+  0,7-1,0 (o card usa top-p 0,95 / top-k 20 a T 1; o t1 daqui e sem corte, o que pesa contra).
+
+## 6. Quanto AL precisa
+
+AL minimo para 1,3x e 1,5x sobre o passo de hoje (4,75 ms, 211 t/s), passo = V(k + 1) + drafter:
+
+| k | colunas | V piso / +0,4 / plano | 1,3x piso bf16 | 1,5x piso bf16 | 1,3x +0,4 bf16 | 1,5x +0,4 bf16 | 1,3x +0,4 int8 | 1,5x +0,4 int8 |
+|---|---|---|---|---|---|---|---|---|
+| 1 | 2 | 7.75 / 8.15 / 7.75 | 2.48 | 2.86 | 2.59 | 2.98 | 2.49 | 2.87 |
+| 3 | 4 | 9.08 / 10.28 / 9.08 | 2.84 | 3.28 | 3.17 | 3.66 | 3.07 | 3.55 |
+| 5 | 6 | 10.47 / 12.47 / 10.47 | 3.22 | 3.72 | 3.77 | 4.35 | 3.67 | 4.24 |
+| 7 | 8 | 11.86 / 14.66 / 10.47 | 3.60 | 4.16 | 4.37 | 5.04 | 4.27 | 4.93 |
+
+Com k = 3 (T = 4, o V mais barato que ainda rende) o DFlash2 precisa de AL 2,84 / 3,28 no piso e 3,17 / 3,66 com +0,4.
+O nucleo agentico fica em 2,2-2,5 com k = 3. So a_arquivo, f_renomeia e c_novo sem raciocinio passam de 1,5x no piso.
+O int8 baixa o limiar em ~0,1 de AL: vale 2-4 % de t/s, nao muda nenhuma decisao.
+
+Melhor k (V +0,4, bf16): 5-7 em a_arquivo e f_renomeia; 5 em c_novo greedy sem raciocinio; 3 em todo o resto (b_edit,
+e_agente, d_explica, c_novo amostrado ou com raciocinio, h_chat, g_prosa com raciocinio); 1 em g_prosa sem raciocinio.
+Com V plano (V(8) = V(6)) o k = 7 ganharia ate ~12 % nas tarefas que copiam o contexto (a_arquivo greedy_off: 474 contra
+424 t/s) e nada nas agenticas.
+
+## 7. Politica combinada com lookup
+
+O lookup no contexto e de graca e acerta muito quando a resposta copia o contexto; o DFlash2 acerta texto novo. A
+politica `n>=N, k=K` rascunha por lookup quando o maior sufixo casado no contexto tem N+ tokens (rascunho de ate 7) e
+pelo DFlash2 com k = K senao. `lookup so` rascunha qualquer casamento e roda o passo comum sem casamento; e a versao
+simples, nao a politica adaptativa do estudo do lookup (ressalvas, secao 9). `oraculo` escolhe o melhor de DFlash2
+k = 3/5/7 e lookup em cada ancora, um teto. Aceitacao deterministica. A linha **codigo a-f** soma tokens e tempo das 6
+tarefas de codigo.
+
+### 7.1 V piso, drafter bf16 (greedy por tarefa; todos os modos na linha agregada)
+
+| tarefa | modo | DFlash2 k=3 | DFlash2 k=7 | lookup so | n>=2, k=3 | n>=4, k=3 | n>=8, k=3 | n>=4, k=7 | n>=8, k=7 | oraculo |
+|---|---|---|---|---|---|---|---|---|---|---|
+| a_arquivo | greedy_off | 359 | 424 | 617 | 616 | 625 | 626 | 633 | 638 | 658 |
+| b_edit | greedy_off | 224 | 202 | 249 | 314 | 330 | 312 | 325 | 299 | 427 |
+| c_novo | greedy_off | 295 | 316 | 172 | 242 | 273 | 296 | 290 | 313 | 395 |
+| d_explica | greedy_off | 269 | 265 | 163 | 232 | 258 | 277 | 251 | 265 | 343 |
+| e_agente | greedy_off | 224 | 204 | 194 | 256 | 263 | 251 | 243 | 231 | 345 |
+| f_renomeia | greedy_off | 357 | 438 | 418 | 427 | 439 | 449 | 474 | 514 | 589 |
+| g_prosa | greedy_off | 169 | 136 | 127 | 157 | 166 | 169 | 136 | 136 | 197 |
+| h_chat | greedy_off | 195 | 169 | 146 | 179 | 187 | 194 | 167 | 168 | 243 |
+| a_arquivo | greedy_on | 340 | 386 | 417 | 474 | 504 | 512 | 501 | 509 | 568 |
+| b_edit | greedy_on | 244 | 232 | 211 | 281 | 304 | 297 | 293 | 282 | 391 |
+| c_novo | greedy_on | 259 | 245 | 150 | 229 | 251 | 259 | 239 | 243 | 319 |
+| d_explica | greedy_on | 251 | 227 | 137 | 207 | 241 | 252 | 222 | 228 | 296 |
+| e_agente | greedy_on | 236 | 214 | 153 | 221 | 245 | 248 | 227 | 226 | 306 |
+| f_renomeia | greedy_on | 330 | 380 | 304 | 370 | 382 | 396 | 395 | 420 | 501 |
+| g_prosa | greedy_on | 215 | 189 | 152 | 193 | 209 | 213 | 187 | 189 | 262 |
+| h_chat | greedy_on | 215 | 187 | 133 | 185 | 206 | 215 | 185 | 187 | 255 |
+| **codigo a-f** | greedy_off | **282** | **287** | **241** | **312** | **335** | **342** | **337** | **342** | **439** |
+| **codigo a-f** | greedy_on | **268** | **260** | **193** | **270** | **297** | **302** | **283** | **285** | **371** |
+| **codigo a-f** | samp_off | **265** | **259** | **243** | **306** | **330** | **330** | **322** | **318** | **417** |
+| **codigo a-f** | samp_on | **257** | **243** | **185** | **260** | **284** | **288** | **268** | **268** | **353** |
+| **codigo a-f** | t1_off | **268** | **268** | **227** | **290** | **315** | **319** | **311** | **311** | **406** |
+| **codigo a-f** | t1_on | **231** | **210** | **174** | **236** | **255** | **256** | **231** | **229** | **307** |
+
+### 7.2 V +0,4, drafter bf16
+
+| tarefa | modo | DFlash2 k=3 | DFlash2 k=7 | lookup so | n>=2, k=3 | n>=4, k=3 | n>=8, k=3 | n>=4, k=7 | n>=8, k=7 | oraculo |
+|---|---|---|---|---|---|---|---|---|---|---|
+| a_arquivo | greedy_off | 322 | 350 | 499 | 500 | 508 | 511 | 513 | 518 | 535 |
+| b_edit | greedy_off | 201 | 167 | 204 | 263 | 282 | 272 | 266 | 246 | 363 |
+| c_novo | greedy_off | 264 | 261 | 143 | 207 | 239 | 264 | 238 | 258 | 343 |
+| d_explica | greedy_off | 241 | 219 | 135 | 198 | 226 | 246 | 206 | 218 | 301 |
+| e_agente | greedy_off | 201 | 169 | 161 | 219 | 230 | 223 | 200 | 191 | 302 |
+| f_renomeia | greedy_off | 320 | 362 | 339 | 351 | 365 | 382 | 386 | 420 | 486 |
+| g_prosa | greedy_off | 151 | 113 | 107 | 138 | 149 | 151 | 112 | 113 | 180 |
+| h_chat | greedy_off | 175 | 139 | 122 | 156 | 166 | 173 | 137 | 139 | 220 |
+| a_arquivo | greedy_on | 305 | 318 | 341 | 392 | 420 | 428 | 408 | 415 | 472 |
+| b_edit | greedy_on | 219 | 191 | 173 | 237 | 262 | 260 | 241 | 232 | 336 |
+| c_novo | greedy_on | 232 | 202 | 125 | 198 | 221 | 231 | 196 | 200 | 282 |
+| d_explica | greedy_on | 225 | 187 | 113 | 178 | 213 | 225 | 183 | 188 | 262 |
+| e_agente | greedy_on | 211 | 177 | 127 | 190 | 216 | 221 | 187 | 187 | 269 |
+| f_renomeia | greedy_on | 296 | 313 | 250 | 309 | 324 | 342 | 323 | 344 | 423 |
+| g_prosa | greedy_on | 192 | 156 | 127 | 167 | 184 | 190 | 154 | 155 | 234 |
+| h_chat | greedy_on | 193 | 154 | 111 | 160 | 183 | 192 | 152 | 154 | 229 |
+| **codigo a-f** | greedy_off | **253** | **237** | **199** | **263** | **288** | **299** | **276** | **281** | **376** |
+| **codigo a-f** | greedy_on | **240** | **215** | **159** | **230** | **258** | **266** | **233** | **234** | **322** |
+| **codigo a-f** | samp_off | **237** | **214** | **201** | **259** | **284** | **288** | **264** | **261** | **358** |
+| **codigo a-f** | samp_on | **230** | **201** | **153** | **222** | **247** | **254** | **220** | **221** | **308** |
+| **codigo a-f** | t1_off | **241** | **221** | **188** | **246** | **272** | **279** | **255** | **256** | **350** |
+| **codigo a-f** | t1_on | **207** | **173** | **144** | **203** | **224** | **227** | **190** | **188** | **270** |
+
+As outras linhas (amostrado por tarefa) estao em `logs/dflash/report.md`.
+
+- **Na mistura de codigo, `n>=8, k=3` e a melhor politica fixa** em todos os modos: 342 / 302 t/s no piso (1,62x /
+  1,43x, sem e com raciocinio) e 299 / 266 com +0,4 (1,42x / 1,26x). O DFlash2 sozinho com k = 3 da 282 / 268 (1,34x /
+  1,27x) e 253 / 240 (1,20x / 1,14x).
+- **No nucleo agentico a combinacao e o que rende.** b_edit greedy_off: DFlash2 224, lookup 249, `n>=4, k=3` 330 no
+  piso (1,57x) e 282 com +0,4 (1,34x). e_agente: 224 / 194 / 263 (1,25x) e 230 com +0,4 (1,09x). Cada um sozinho
+  fica em 0,9-1,2x.
+- O oraculo fica 20-30 % acima da melhor politica fixa: escolher por passo (pela aceitacao recente, como no estudo do
+  lookup) ainda tem espaco.
+- O estudo do lookup, com a politica adaptativa, chega a ~1,4x no piso em codigo sem raciocinio e ~1,3x com. Contra
+  isso, o DFlash2 soma ~0,2x no piso e ~0,1x com +0,4 na mistura de codigo.
+
+## 8. VRAM
+
+| item | bf16 | int8 (camadas e `fc`), codebooks bf16 | tudo int8 |
+|---|---|---|---|
+| camadas (atencao 90, MLP 360, convolucao 20) | 470 MiB | 235 MiB | 235 MiB |
+| `fc` + normas | 40 MiB | 20 MiB | 20 MiB |
+| codebooks do seletor (2 x 248320 x 256) | 242,5 MiB | 242,5 MiB | 121 MiB |
+| `hidden_projection` do seletor | 1 MiB | 1 MiB | 1 MiB |
+| KV de contexto (5.120 B/token x janela 2048) | 10 MiB | 10 MiB | 10 MiB |
+| buffers (logits 7 x 248320 x 4 B = 6,6 MiB, ativacoes do bloco) | ~10 MiB | ~10 MiB | ~10 MiB |
+| **total** | **~775 MiB** | **~520 MiB** | **~400 MiB** |
+
+O KV de contexto nao cresce com o contexto (janela deslizante de 2048). Os embeddings e a cabeca sao os do alvo. Com o
+King servindo `--ctx 32768` sobram ~2,7 GiB, entao cabe em qualquer variante. O preco e no teto de contexto: o KV q4_0
+do tronco custa ~6,2 KiB/posicao (docs/mtp-plan.md:638-639), entao cada 100 MiB tiram ~16,5k posicoes. O teto da 3090
+cai de ~216k para ~90k com o drafter em bf16, ~130k com int8 e codebooks bf16 e ~150k com tudo int8. O MTP do plano
+leva o mesmo teto a ~110k. As copias por colunas do verify sao as mesmas do lookup e nao entram aqui.
+
+## 9. Ressalvas
+
+- **Simulacao.** Nenhum verify de T colunas rodou, e o drafter nao roda no King. Os t/s sao AL / (V(T) + drafter) com
+  V(T) da fase 0b e o drafter estimado por banda.
+- **Um fluxo por tarefa e modo.** A variancia amostral do AL proc e a de 1.300-6.000 ancoras de um fluxo so; as
+  diferencas de 0,1-0,2 entre modos estao dentro do ruido.
+- **Lookup simples.** A politica combinada usa o lookup mais simples (maior sufixo de ate 32 tokens, ocorrencia mais
+  recente, rascunha ate 7) e escolhe k = 3 ou 7 fixo para o DFlash2. O estudo do lookup tem uma politica de k adaptativa
+  que rende mais sozinha; a combinacao com ela so pode melhorar.
+- **Prefixo em cache.** Nos fluxos de varios turnos, 0,8-4,3 % das posicoes do dump nao reproduzem o token gerado
+  (secao 3). O teste de aceitacao compara com o token gerado, entao o AL dessas tarefas sai um pouco pessimista.
+- **Janela de 2048.** b_edit e e_agente tem prompts de 7-21k tokens; o drafter so le os ultimos 2048. Foi treinado
+  assim (janela em todas as camadas, secao 1), mas e uma razao plausivel do AL baixo nessas tarefas, que sao o nucleo
+  do uso agentico.
+- **Gancho no llama.cpp.** A porta do llama.cpp (src/models/qwen4exp.cpp:344-356) entrega a media das 4 correntes; o
+  medido aqui diz que isso derruba o slot 1 de 96,5 para 78 % e o AL em ~40 %. Vale reportar la, e nao copiar o gancho
+  de la.
+- **Cabeca top-16.** O seletor pede os 16 maiores logits por slot; a triagem da cabeca do King entrega o argmax.
+  Estender a triagem e trabalho e custo que nao estao no modelo. Usar so o top-1 da cabeca (sem seletor) custa
+  0,15-0,2 de AL e dispensa isso, alem dos 242 MiB dos codebooks.
+- **Incidente.** Durante a geracao de c_novo-t1_off o King abortou com HTTP 500, "S6: kernel abortou (espera sem
+  resposta na camada 0) na posicao 2263", num momento em que outro `king-server` (de outra worktree) aparecia na GPU.
+  Refeito, passou. Fica o registro: o S6 pode travar com dois processos na GPU.
+- **Pesos sem licenca declarada.** O modelo RadixArk/Qwen4-35B-A3B-Dflash2 nao declara licenca; os pesos ficam em
+  E:/models/Qwen4-35B-A3B-Dflash2/ e nao entram no repo. Antes de embarcar o drafter no King, isso precisa ser resolvido.
+
+## 10. Reproducao
+
+```sh
+# 1. fluxos (sobe e derruba o king-server)
+KING_GPU_LOCK=E:/DEV/King/logs/gpu.lock sh tools/gpulock.sh sh tools/dflash/run.sh
+python tools/dflash/accept.py prep logs/dflash/runs logs/dflash/seqs
+# 2. o que o drafter usa do alvo (uma vez; logs/dflash/cache)
+python tools/dflash/weights.py E:/models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf logs/dflash/cache
+# 3. dumps (para em 25 GB de disco; rodar de novo continua) e analise (CPU + GPU leve, apaga cada dump pronto)
+cargo build --release --example dflash_dump -p king-model
+KING_MODEL=E:/models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
+  KING_GPU_LOCK=E:/DEV/King/logs/gpu.lock sh tools/gpulock.sh sh tools/dflash/dump.sh
+SEGUE=1 sh tools/dflash/analisa.sh
+# 4. tabelas
+python tools/dflash/report.py logs/dflash/res logs/dflash/seqs logs/dflash/res/report.csv > logs/dflash/report.md
+```
+
+Os pesos do drafter vem de RadixArk/Qwen4-35B-A3B-Dflash2 (`model.safetensors` e `config.json`) para
+E:/models/Qwen4-35B-A3B-Dflash2/. Variantes do gancho: `accept.py run ... --variant mean|s0..s3|prev` (prev pede o dump
+com `DUMP_ARGS="--layers 18,19,22,23,26,27,30,31,34,35 --full"`). O `logs/dflash/report.md` e o `report.csv` desta rodada estao
+versionados; os fluxos, `.seq` e `.npz` ficam em `logs/dflash/` (fora do git).

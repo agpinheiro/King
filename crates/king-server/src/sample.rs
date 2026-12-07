@@ -75,6 +75,18 @@ pub fn sample(logits: &mut [f32], recent: &[u32], p: &Params, rng: &mut Rng, can
     // softmax (o maior ja e 0 depois de subtrair mx)
     let mut sum = 0f64;
     for c in cand.iter_mut() { c.1 = c.1.exp(); sum += c.1 as f64; }
+    let keep = keep_of(cand, sum, p);
+    let total: f64 = cand[..keep].iter().map(|c| c.1 as f64).sum();
+    let mut u = rng.f64() * total;
+    for c in &cand[..keep] {
+        u -= c.1 as f64;
+        if u < 0.0 { return c.0; }
+    }
+    cand[keep - 1].0
+}
+
+/// Quantos dos candidatos (pesos ja exponenciados, em ordem decrescente, soma `sum`) sobram depois de min-p e top-p.
+fn keep_of(cand: &[(u32, f32)], sum: f64, p: &Params) -> usize {
     let pmax = cand[0].1 as f64 / sum;
     let mut keep = cand.len();
     if p.min_p > 0.0 {
@@ -88,13 +100,16 @@ pub fn sample(logits: &mut [f32], recent: &[u32], p: &Params, rng: &mut Rng, can
             if acc >= lim { keep = i + 1; break; }
         }
     }
+    keep
+}
+
+/// A distribuicao de onde `sample` acabou de sortear (`cand` como ele deixou): (id, probabilidade) dos que sobraram aos
+/// cortes, normalizada. So para o dump de `KING_DUMP_PROBS`.
+pub fn last_dist(cand: &[(u32, f32)], p: &Params) -> Vec<(u32, f32)> {
+    let sum: f64 = cand.iter().map(|c| c.1 as f64).sum();
+    let keep = keep_of(cand, sum, p);
     let total: f64 = cand[..keep].iter().map(|c| c.1 as f64).sum();
-    let mut u = rng.f64() * total;
-    for c in &cand[..keep] {
-        u -= c.1 as f64;
-        if u < 0.0 { return c.0; }
-    }
-    cand[keep - 1].0
+    cand[..keep].iter().map(|c| (c.0, (c.1 as f64 / total) as f32)).collect()
 }
 
 /// Os tokens que a penalidade de repeticao atinge: os ultimos `repeat_last_n` de `recent`, sem repeticao (vazio com a
@@ -208,6 +223,17 @@ mod tests {
         // min_p 0.3: p(3)/p(7) = e^-1 = 0.37 fica, p(9)/p(7) = 0.14 sai
         let p = Params { temperature: 1.0, top_k: 0, top_p: 1.0, min_p: 0.3, ..Default::default() };
         for _ in 0..200 { assert!([7, 3].contains(&sample(&mut logits(), &[], &p, &mut rng, &mut c))); }
+    }
+
+    #[test]
+    fn last_dist_is_the_cut_softmax() {
+        let (mut rng, mut c) = (Rng::new(3), vec![]);
+        let p = Params { temperature: 1.0, top_k: 0, top_p: 1.0, min_p: 0.3, ..Default::default() };
+        sample(&mut logits(), &[], &p, &mut rng, &mut c);
+        let d = last_dist(&c, &p);
+        let e = 1f32 / (1.0 + (-1f32).exp());
+        assert_eq!(d.iter().map(|x| x.0).collect::<Vec<_>>(), [7, 3]);
+        assert!((d[0].1 - e).abs() < 1e-6 && (d[1].1 - (1.0 - e)).abs() < 1e-6, "{d:?}");
     }
 
     #[test]

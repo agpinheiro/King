@@ -61,7 +61,7 @@ impl Mmq {
         for ty in [GgmlType::Q8_0, GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K, GgmlType::IQ4XS] {
             for &j in widths(ty) {
                 // Q4_K e IQ4_XS (experts) tem tambem a variante MoE `_m`
-                let vs: &[&str] = if matches!(ty, GgmlType::Q4K | GgmlType::IQ4XS) { &["j", "m"] } else { &["j"] };
+                let vs: &[&str] = match ty { GgmlType::Q4K | GgmlType::IQ4XS => &["j", "m"], GgmlType::Q6K => &["j", "h"], _ => &["j"] };
                 for v in vs {
                     let n = format!("mmq_{}_{v}{j}", kname(ty).unwrap());
                     let func = m.function(&n)?;
@@ -128,6 +128,27 @@ impl Mmq {
         };
         let split = if split > 1 && split * ncols * rows > tmp.1 { 1 } else { split };
         self.launch(s, ty, j, w, 0, rows, cols, y, ncols, ncols, dst, ldd, None, 0, tmp.0, split, perm4)
+    }
+
+    /// hc_up com o hc_pre fundido (`mmq_*_h*`, so Q6_K): o mesmo matmul do `mm` com perm4 = rows / 4, mas em vez do gate
+    /// grava a[c*lda + e] = 1/4 sum_s xn[c*ldx + s*rows/4 + e] * sigmoid(gate[s][e]) (bit a bit igual ao `hc_pre_t`).
+    pub fn hc_fused(ty: GgmlType, rows: usize) -> bool { ty == GgmlType::Q6K && rows == 4 * 2048 }
+    #[allow(clippy::too_many_arguments)]
+    pub fn mm_hc(&self, s: &Stream, ty: GgmlType, w: u64, rows: usize, cols: usize, y: u64, ncols: usize, xn: u64, ldx: usize, a: u64,
+                 lda: usize) -> king_cuda::Result<()> {
+        assert!(Self::hc_fused(ty, rows) && cols % 256 == 0, "mm_hc: {ty:?} {rows}x{cols}");
+        let j = pick_j(ty, ncols);
+        let name = format!("mmq_{}_h{j}", kname(ty).unwrap());
+        let func = *self.f.get(&name).ok_or_else(|| king_cuda::Error { code: -1, msg: format!("mmq: sem {name}") })?;
+        let (qkb, uel) = qk(ty);
+        let cfg = Launch { grid: (ncols.div_ceil(j) as u32, (rows / MMQ_I) as u32, 1), block: (32, 8, 1), smem: smem(j) as u32 };
+        let (mut w, mut mb, mut y, mut dst, mut ldd, mut rows_, mut ur, mut nkb, mut nc, mut yc) =
+            (w, 0i64, y, 0u64, 0i32, rows as i32, (cols / uel) as i32, (cols / qkb) as i32, ncols as i32, ncols as i32);
+        let (mut gid, mut gcl, mut ngp, mut cmap, mut tmp, mut p4) = (0u64, 0u64, 0u64, 0u64, 0u64, (rows / 4) as i32);
+        let (mut xn, mut ldx, mut a, mut lda) = (xn, ldx as i32, a, lda as i32);
+        // SAFETY: mmq_<ty>_h<J>(w, mat_bytes, y, dst, ldd, rows, u_row, nkb, ncols, ycols, gid, gcl, ngp, cmap, tmp, perm4, xn, ldx, ha, lda).
+        unsafe { s.launch(func, cfg, &mut [arg!(w), arg!(mb), arg!(y), arg!(dst), arg!(ldd), arg!(rows_), arg!(ur), arg!(nkb), arg!(nc), arg!(yc),
+                                           arg!(gid), arg!(gcl), arg!(ngp), arg!(cmap), arg!(tmp), arg!(p4), arg!(xn), arg!(ldx), arg!(a), arg!(lda)]) }
     }
 
     /// Ordena os `npair` pares (ids de expert, 256 experts) por expert em `gcol` [npair] (colunas compactas) e monta os

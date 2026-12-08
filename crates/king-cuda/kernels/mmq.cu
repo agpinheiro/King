@@ -491,16 +491,53 @@ static __device__ __forceinline__ void write_back(const float* __restrict__ sum,
     }
 }
 
+// hc_up com o hc_pre fundido (o `mmq_*_h*`; perm4 do hc_up fundido, 4 streams de 2048): em vez de gravar o gate
+// [col][s*2048 + e], a[col][e] = 1/4 sum_s xn[col][s*2048 + e] * sigmoid(gate[s][e]) (dsv4_hc_pre_gated), na ordem
+// s = 0..3 com fma como o hc_pre_t (bit a bit igual). As linhas e*4 + s de um mesmo e estao no fragmento C em lanes que
+// diferem nos bits 2-3 (get_i = lane / 4): 4 shuffles juntam os streams, e a lane do stream 0 grava.
+template <int J>
+static __device__ __forceinline__ void write_back_hc(const float* __restrict__ sum, const float* __restrict__ xn, const int ldx,
+                                                     float* __restrict__ ha, const int lda, const int row0, const int col_low, const int j_sup) {
+    typedef tile<16, 8> tile_C;
+    constexpr int ntx = rows_per_warp<J>() / tile_C::I;
+    const int i0 = (threadIdx.y / ntx) * (ntx * tile_C::I);
+#pragma unroll
+    for (int j0 = 0; j0 < J; j0 += ntx * tile_C::J) {
+        if (j0 >= j_sup) break;
+#pragma unroll
+        for (int n = 0; n < ntx; ++n) {
+#pragma unroll
+            for (int l = 0; l < tile_C::ne; ++l) {
+                const int j = j0 + (threadIdx.y % ntx) * tile_C::J + tile_C::get_j(l);
+                const int r = row0 + i0 + n * tile_C::I + tile_C::get_i(l);
+                const int s = r & 3, e = r >> 2, col = col_low + j;
+                const bool ok = j < j_sup;
+                const float g = sum[(j0 / tile_C::J + n) * tile_C::ne + l];
+                const float x = ok ? xn[(long long)col * ldx + s * 2048 + e] : 0.0f;
+                const float sg = 1.0f / (1.0f + expf(-g));
+                float acc = 0.0f;
+#pragma unroll
+                for (int q = 0; q < 4; q++) {
+                    const int src = (threadIdx.x & ~12) | (q << 2);
+                    acc = __fmaf_rn(__shfl_sync(0xffffffffu, x, src), __shfl_sync(0xffffffffu, sg, src), acc);
+                }
+                if (ok && s == 0) ha[(long long)col * lda + e] = 0.25f * acc;
+            }
+        }
+    }
+}
+
 // grid (tiles de coluna, tiles de 128 linhas, split K); com gid, (tiles de linha, tiles de coluna, split K). y = [K/128][ycols][block_q8_1_mmq].
 // gid != 0 (MoE): o tile de coluna jt usa a matriz gid[jt] (w + gid*mat_bytes) e as colunas compactas
 // gcl[jt] >> 8 .. + (gcl[jt] & 255) do y (as do expert; o resto do tile le colunas vizinhas e nao e escrito);
 // tiles >= *ngp saem logo.
 // cmap != 0: coluna compacta c -> coluna de saida cmap[c] (< 0 pula). Com gridDim.z > 1 cada fatia de K escreve
 // tmp[z][col][rows] (sem cmap/perm4) e `mmq_reduce` soma.
-template <int TY, int J, bool MOE>
+template <int TY, int J, bool MOE, bool HCE = false>
 static __device__ __forceinline__ void mmq_body(const char* __restrict__ w, long long mat_bytes, const int* __restrict__ y, float* __restrict__ dst,
         int ldd, int rows, int u_row, int nkb, int ncols, int ycols, const int* __restrict__ gid, const int* __restrict__ gcl, const int* __restrict__ ngp,
-        const int* __restrict__ cmap, float* __restrict__ tmp, int perm4) {
+        const int* __restrict__ cmap, float* __restrict__ tmp, int perm4,
+        const float* __restrict__ xn = nullptr, int ldx = 0, float* __restrict__ ha = nullptr, int lda = 0) {
     constexpr int QK = KL<TY>::QK;
     extern __shared__ int data_mul_mat_q[];
     int* ids = data_mul_mat_q;
@@ -553,7 +590,8 @@ static __device__ __forceinline__ void mmq_body(const char* __restrict__ w, long
         T_<TY>::template dot<J>(tile_x, tile_y, sum, MMQ_TILE_NE_K, MOE ? j_sup : J);
         __syncthreads();
     }
-    if (S > 1) write_back<J>(sum, ids, tmp + (long long)z * ncols * rows, rows, row0, i_max, j_sup, 0);
+    if constexpr (HCE) write_back_hc<J>(sum, xn, ldx, ha, lda, row0, col_low, j_sup);
+    else if (S > 1) write_back<J>(sum, ids, tmp + (long long)z * ncols * rows, rows, row0, i_max, j_sup, 0);
     else write_back<J>(sum, ids, dst, ldd, row0, i_max, j_sup, perm4);
 }
 
@@ -565,9 +603,12 @@ static __device__ __forceinline__ void mmq_body(const char* __restrict__ w, long
 // _m: variante MoE (tiles por expert do mmq_moe_group; mma e y so nas colunas do tile)
 #define MMQ_KM(NAME, TY, J) MMQ_K(NAME, TY, J) \
     extern "C" __global__ void __launch_bounds__(NWARPS * WARP, 1) mmq_##NAME##_m##J(MMQ_ARGS) { mmq_body<TY, J, true>(MMQ_PASS); }
+// _h: hc_up com o hc_pre fundido (write_back_hc; sem split K, linhas multiplas de 128)
+#define MMQ_KH(NAME, TY, J)     extern "C" __global__ void __launch_bounds__(NWARPS * WARP, 1) mmq_##NAME##_h##J(MMQ_ARGS, const float* xn, int ldx, float* ha, int lda) {         mmq_body<TY, J, false, true>(MMQ_PASS, xn, ldx, ha, lda); }
 MMQ_K(q8_0, 8, 32) MMQ_K(q8_0, 8, 64) MMQ_K(q8_0, 8, 128)
 MMQ_K(q5_k, 13, 32) MMQ_K(q5_k, 13, 64) MMQ_K(q5_k, 13, 128)
 MMQ_K(q6_k, 14, 32) MMQ_K(q6_k, 14, 64) MMQ_K(q6_k, 14, 128)
+MMQ_KH(q6_k, 14, 32) MMQ_KH(q6_k, 14, 64) MMQ_KH(q6_k, 14, 128)
 MMQ_KM(iq4_xs, 23, 16) MMQ_KM(iq4_xs, 23, 32) MMQ_KM(iq4_xs, 23, 64) MMQ_KM(iq4_xs, 23, 128)
 MMQ_KM(q4_k, 12, 16) MMQ_KM(q4_k, 12, 32) MMQ_KM(q4_k, 12, 64) MMQ_KM(q4_k, 12, 128)
 

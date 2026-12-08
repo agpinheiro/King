@@ -31,6 +31,8 @@ fn fa_on() -> bool { std::env::var("QR_PF_FA").map_or(true, |v| v != "0") }
 /// recorrencia token a token (`gdn_decode_t`, bit a bit com o decode). `QR_PF_GDN=0` desliga, `QR_PF_GDN=n` muda o piso
 /// (no minimo 64: o rascunho mora no xn).
 fn gdn_chunk_min() -> usize { std::env::var("QR_PF_GDN").ok().and_then(|v| v.parse().ok()).map_or(64, |n: usize| if n == 0 { usize::MAX } else { n.max(64) }) }
+/// hc_pre fundido no fim do matmul do hc_up (MMQ Q6_K)? `QR_PF_HCE=0` volta ao gate na memoria + `hc_pre_t`.
+fn hce_on() -> bool { std::env::var("QR_PF_HCE").map_or(true, |v| v != "0") }
 const NCAT: usize = 10;
 const CATS: [&str; NCAT] = ["hc (mix/norm/post)", "densos (gemv_t)", "GDN recorrencia", "atencao", "indexer QSA", "roteador", "experts", "shared", "PLE", "cabeca/logits"];
 
@@ -307,11 +309,18 @@ impl<'g> Model<'g> {
         self.tick(w, 0)?;
         self.pmm(fw, w, &hc.down, w.xn.ptr, R_LEN, w.li.ptr, t, 0)?;
         if hc.fused && w.mmq.is_some() && fw.pf.get().is_some_and(|k| k.mq.is_some()) {
-            // MMQ: hc_split, hc_up (Q6_K permutado; a escrita desfaz a permutacao) e hc_pre separados
-            let gate = Ws::at(&w.big, w.t * 12288);
+            // MMQ: hc_split, hc_up (Q6_K permutado) com o hc_pre no fim do matmul (sem o gate na memoria; `QR_PF_HCE=0`
+            // grava o gate, desfazendo a permutacao, e roda o hc_pre separado)
             self.hcm.hc_split_t(s, w.li.ptr, hc.down.rows, w.lo.ptr, w.inj.ptr, t).map_err(e)?;
-            self.pmm(fw, w, &hc.up, w.lo.ptr, 256, gate, t, hc.up.rows / 4)?;
-            self.hcm.hc_pre_t(s, w.xn.ptr, gate, hc.up.rows, out, t).map_err(e)?;
+            let (mq, (yq, _)) = (fw.pf.get().unwrap().mq.as_ref().unwrap(), w.mmq.as_ref().unwrap());
+            if crate::mmq::Mmq::hc_fused(hc.up.ty, hc.up.rows) && hce_on() {
+                mq.quant(s, hc.up.ty, w.lo.ptr, 256, hc.up.cols, t, t, yq.ptr, None, 0).map_err(e)?;
+                mq.mm_hc(s, hc.up.ty, hc.up.buf.ptr, hc.up.rows, hc.up.cols, yq.ptr, t, w.xn.ptr, R_LEN, out, N_EMBD).map_err(e)?;
+            } else {
+                let gate = Ws::at(&w.big, w.t * 12288);
+                self.pmm(fw, w, &hc.up, w.lo.ptr, 256, gate, t, hc.up.rows / 4)?;
+                self.hcm.hc_pre_t(s, w.xn.ptr, gate, hc.up.rows, out, t).map_err(e)?;
+            }
         } else if hc.fused {
             if hc.down.rows != 260 { return Err("hc fundido espera down com 260 linhas".into()); }
             let mut c0 = 0;

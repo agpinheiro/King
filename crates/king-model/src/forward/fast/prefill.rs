@@ -9,6 +9,8 @@
 //!   par de tokens (`QR_PF_FA=0`: `pf_attn`, escalar, um bloco por (cabeca kv, token));
 //! - QSA (King Engine com o indexer ligado): k_raw, pools que fecham, anel e, acima de 2048, top-512 pools + cauda por token,
 //!   com a mesma conta do s6.cu. O estado do indexer fica como o decode token a token deixaria.
+//! A entrada de cada bloco (PLE do host, posicoes, linhas do token_embd) vai de memoria pinned, e a do bloco seguinte e
+//! montada enquanto a GPU roda o atual (`QR_PF_AHEAD=0`: so depois do sync).
 //! Depois do prefill o decode continua por qualquer caminho: estados GDN, KV, historico da PLE e indexer sao os mesmos.
 use super::*;
 use crate::gdn::{gdn_chunk_t, gdn_decode_t};
@@ -37,7 +39,26 @@ const NCAT: usize = 10;
 const CATS: [&str; NCAT] = ["hc (mix/norm/post)", "densos (gemv_t)", "GDN recorrencia", "atencao", "indexer QSA", "roteador", "experts", "shared", "PLE", "cabeca/logits"];
 
 pub(super) struct PfK { _m: Module, proj: Function, qk: Function, pool: Function, ring: Function, score: Function, select: Function, attn: Function, fa: Function,
-    group: Function, gather: Function, scatter: Function, sgemm: Function, sgemm_bf: Function, mq: Option<Mmq> }
+    group: Function, gather: Function, scatter: Function, sgemm: Function, sgemm_bf: Function, mq: Option<Mmq>,
+    /// As duas entradas de bloco do host (`PfIn`), guardadas entre prefills: fixar a memoria custa caro.
+    inb: Cell<Option<Box<[PfIn; 2]>>> }
+
+/// Entrada de um bloco montada pelo host em memoria pinned, para a copia nao esperar o stream: PLE [T][2048] f32, posicoes
+/// u32, indices i32 e, sem a tabela na GPU, as linhas do token_embd [T][EROW]. ~8,5 KiB por coluna.
+struct PfIn { t: usize, emb: PinnedBuf, pos: PinnedBuf, tk: PinnedBuf, rows: PinnedBuf }
+impl PfIn {
+    fn new(t: usize) -> Res<Self> {
+        let b = |n: usize| PinnedBuf::new(n).map_err(e);
+        Ok(Self { t, emb: b(t * 2048 * 4)?, pos: b(t * 4)?, tk: b(t * 4)?, rows: b(t * EROW)? })
+    }
+}
+/// A memoria pinned vista como `[T]` (alinhada a pagina; T de 4 bytes).
+fn pin_as<T: Copy>(b: &mut PinnedBuf) -> &mut [T] {
+    // SAFETY: cuMemHostAlloc devolve memoria alinhada a pagina, de `bytes` bytes, viva enquanto `b`.
+    unsafe { std::slice::from_raw_parts_mut(b.as_ptr().cast(), b.bytes / std::mem::size_of::<T>()) }
+}
+/// Monta o bloco seguinte no host enquanto a GPU roda o atual? `QR_PF_AHEAD=0` monta depois do sync, com a GPU parada.
+fn ahead_on() -> bool { std::env::var("QR_PF_AHEAD").map_or(true, |v| v != "0") }
 impl PfK {
     fn new(nsm: usize) -> Res<Self> {
         let m = Module::load(king_cuda::cubin::PREFILL).map_err(e)?;
@@ -45,7 +66,7 @@ impl PfK {
         let attn = f("pf_attn")?;
         attn.set_max_dynamic_smem(ATTN_SMEM as u32).map_err(e)?;
         let mq = if mmq_on() { Some(Mmq::new(nsm).map_err(e)?) } else { None };
-        Ok(Self { mq, fa: f("pf_fa")?, sgemm: f("pf_sgemm_nt")?, sgemm_bf: f("pf_sgemm_bf16")?, group: f("pf_moe_group")?, gather: f("pf_moe_gather")?, scatter: f("pf_moe_scatter")?, proj: f("pf_ix_proj")?, qk: f("pf_ix_qk")?, pool: f("pf_ix_pool")?, ring: f("pf_ix_ring")?, score: f("pf_ix_score")?, select: f("pf_ix_select")?, attn, _m: m })
+        Ok(Self { mq, inb: Cell::new(None), fa: f("pf_fa")?, sgemm: f("pf_sgemm_nt")?, sgemm_bf: f("pf_sgemm_bf16")?, group: f("pf_moe_group")?, gather: f("pf_moe_gather")?, scatter: f("pf_moe_scatter")?, proj: f("pf_ix_proj")?, qk: f("pf_ix_qk")?, pool: f("pf_ix_pool")?, ring: f("pf_ix_ring")?, score: f("pf_ix_score")?, select: f("pf_ix_select")?, attn, _m: m })
     }
 }
 
@@ -144,7 +165,10 @@ impl Ws {
 
 /// Estatisticas do ultimo prefill.
 #[derive(Clone, Debug, Default)]
-pub struct PrefillStats { pub tokens: usize, pub chunk: usize, pub secs: f64, pub ws_bytes: usize, pub prof: Vec<(&'static str, f64)> }
+pub struct PrefillStats { pub tokens: usize, pub chunk: usize, pub secs: f64, pub ws_bytes: usize, pub prof: Vec<(&'static str, f64)>,
+    /// Segundos do host montando os blocos (PLE, linhas do token_embd). Com `QR_PF_AHEAD` (padrao) so o primeiro bloco deixa
+    /// a GPU esperando; os outros sao montados enquanto ela roda o anterior.
+    pub host: f64 }
 
 impl<'g> Model<'g> {
     /// Bytes do workspace de um prefill de `t` colunas (sem a sobra da arena, < 32 MiB). Depois do primeiro prefill, que
@@ -182,36 +206,39 @@ impl<'g> Model<'g> {
         let w = Ws::new(self.pf_t.get().min(toks.len()), qsa.then_some(max_ctx))?;
         self.vram_mark(&format!("workspace do prefill (T = {})", w.t));
         let mut last = 0u32;
-        let mut p = 0;
+        let (n0, ahead) = (self.tokens.len(), ahead_on());
+        // entradas do host: as do ultimo prefill, se cabem
+        let cap = w.t.max(self.pf_t.get().min(PREFILL_T_MAX));
+        let mut ins = match fw.pf.get().unwrap().inb.take() {
+            Some(b) if b[0].t >= w.t => b,
+            _ => Box::new([PfIn::new(cap)?, PfIn::new(cap)?]),
+        };
+        let th = Instant::now();
+        self.pf_stage(toks, n0, 0, w.t.min(toks.len()), &mut ins[0])?;
+        let mut host = th.elapsed().as_secs_f64();
+        let (mut p, mut cur) = (0, 0);
         while p < toks.len() {
             let t = w.t.min(toks.len() - p);
-            let pos0 = self.tokens.len();
-            let mut emb = Vec::with_capacity(t * 2048);
-            for &tk in &toks[p..p + t] { emb.extend(self.ple_embd(tk)?); self.tokens.push(tk); }
+            let (pos0, np) = (self.tokens.len(), p + t);
+            debug_assert_eq!(pos0, n0 + p);
+            self.tokens.extend_from_slice(&toks[p..np]);
             let fw = self.fast.as_ref().unwrap();
-            let s = &self.s;
-            let tp: Vec<u32> = (0..t).map(|i| (pos0 + i) as u32).collect();
-            s.copy_htod(&w.pos, &tp).map_err(e)?;
+            let (s, inb) = (&self.s, &ins[cur]);
+            s.copy_htod(&w.pos, &inb.pos.as_slice()[..t * 4]).map_err(e)?;
+            s.copy_htod(&w.toks, &inb.tk.as_slice()[..t * 4]).map_err(e)?;
             {
                 // sem a tabela na GPU: as t linhas do bloco vao para `w.rows`, e o indice i le a linha i
-                let raw = self.te.raw().map_or(&[][..], |r| r.0);
-                let (tb, ti, v): (u64, Vec<i32>, usize) = match &fw.tbl {
-                    Some(tb) => (tb.ptr, toks[p..p + t].iter().map(|&x| x as i32).collect(), fw.vocab),
-                    None => {
-                        let mut rows = Vec::with_capacity(t * EROW);
-                        for &x in &toks[p..p + t] { let x = if (x as usize) < fw.vocab { x as usize } else { 0 }; rows.extend_from_slice(&raw[x * EROW..(x + 1) * EROW]); }
-                        s.copy_htod(&w.rows, &rows).map_err(e)?;
-                        (w.rows.ptr, (0..t as i32).collect(), t)
-                    }
+                let (tb, v) = match &fw.tbl {
+                    Some(tb) => (tb.ptr, fw.vocab),
+                    None => { s.copy_htod(&w.rows, &inb.rows.as_slice()[..t * EROW]).map_err(e)?; (w.rows.ptr, t) }
                 };
-                s.copy_htod(&w.toks, &ti).map_err(e)?;
                 let (mut tb, mut tkp, mut v, mut r) = (tb, w.toks.ptr, v as i32, w.r.ptr);
                 // SAFETY: embed_q5k_t(const uchar*, const int*, int, float*): coluna = gridDim.y, R_LEN por coluna.
                 unsafe { s.launch(self.embed_t, Launch { grid: (8, t as u32, 1), block: (256, 1, 1), smem: 0 }, &mut [arg!(tb), arg!(tkp), arg!(v), arg!(r)]).map_err(e)?; }
             }
             for il in 0..N_LAYER {
                 if il == self.ple_il {
-                    s.copy_htod(&w.bb, &emb).map_err(e)?;
+                    s.copy_htod(&w.bb, &inb.emb.as_slice()[..t * 2048 * 4]).map_err(e)?;
                     let (key, value) = (w.big.ptr, Ws::at(&w.big, w.t * 8192));
                     if gemm_on() {
                         // key/value da PLE (BF16) como GEMM em f32: o peso sai da DRAM uma vez por bloco, nao por token
@@ -225,6 +252,14 @@ impl<'g> Model<'g> {
                 self.pf_layer(fw, &w, il, t, pos0, qsa)?;
             }
             self.pmix(fw, &w, &fw.head_hc, t, true, w.c.ptr, self.hcq(fw, &w, &fw.head_hc.down) != 0)?;
+            // o bloco seguinte e montado na outra entrada enquanto a GPU roda este (a outra ficou livre no sync do anterior)
+            let tn = w.t.min(toks.len() - np);
+            if ahead && tn > 0 {
+                s.query().map_err(e)?;   // tira do lote do WDDM o que foi enfileirado: a GPU comeca ja
+                let th = Instant::now();
+                self.pf_stage(toks, n0, np, tn, &mut ins[cur ^ 1])?;
+                host += th.elapsed().as_secs_f64();
+            }
             // logits pedidos (em grupos de 4 colunas) e o do ultimo token
             let (rows, hc) = (fw.head_out.rows, &fw.head_out);
             if let Some(f) = from {
@@ -238,7 +273,7 @@ impl<'g> Model<'g> {
                 }
                 self.tick(&w, 9)?;
             }
-            p += t;
+            p = np;
             if p == toks.len() {
                 fw.fast.gemv_t(s, hc.ty, hc.buf.ptr, Ws::at(&w.c, (t - 1) * N_EMBD), N_EMBD, self.b.logits.ptr, rows, hc.cols, 1).map_err(e)?;
                 let (mut x, mut nn, mut pv, mut pi, mut cnt, mut o) = (self.b.logits.ptr, rows as i32, fw.pv.ptr, fw.pi.ptr, fw.cnt.ptr, w.out.ptr);
@@ -250,11 +285,58 @@ impl<'g> Model<'g> {
                 last = id[0] as u32;
                 self.tick(&w, 9)?;
             } else { s.sync().map_err(e)?; }
+            if !ahead && tn > 0 {
+                let th = Instant::now();
+                self.pf_stage(toks, n0, np, tn, &mut ins[cur ^ 1])?;
+                host += th.elapsed().as_secs_f64();
+            }
+            cur ^= 1;
             if from.is_none() { sink(self.tokens.len(), &[])?; }
         }
-        let st = PrefillStats { tokens: toks.len(), chunk: w.t, secs: t0.elapsed().as_secs_f64(), ws_bytes: w.bytes(),
+        self.fast.as_ref().unwrap().pf.get().unwrap().inb.set(Some(ins));
+        let st = PrefillStats { tokens: toks.len(), chunk: w.t, secs: t0.elapsed().as_secs_f64(), ws_bytes: w.bytes(), host,
                                 prof: w.prof.as_ref().map_or(vec![], |p| CATS.iter().copied().zip(p.borrow().0.iter().copied()).collect()) };
         Ok((last, st))
+    }
+
+    /// Monta em `inb` a entrada dos tokens `toks[p..p + t]`, nas posicoes `n0 + p..`: PLE, posicoes, indices e linhas do
+    /// token_embd. O historico da PLE (dois tokens antes) sai de `self.tokens[..n0]` e de `toks`, entao vale para um bloco
+    /// que ainda nao entrou em `self.tokens`.
+    fn pf_stage(&self, toks: &[u32], n0: usize, p: usize, t: usize, inb: &mut PfIn) -> Res<()> {
+        let fw = self.fast.as_ref().unwrap();
+        assert!(t <= inb.t && p + t <= toks.len() && n0 <= self.tokens.len());
+        let (hist, table, hash) = (&self.tokens[..n0], &self.table, &self.hash);
+        let at = move |g: usize| if g < n0 { hist[g] } else { toks[g - n0] };
+        // ~8 us por token (hash, prefetch das 16 linhas, dequant): em ate 8 threads, de 64 tokens no minimo cada
+        let per = t.div_ceil(std::thread::available_parallelism().map_or(1, |n| n.get()).min(8)).max(64);
+        std::thread::scope(|sc| {
+            let hs: Vec<_> = pin_as::<f32>(&mut inb.emb)[..t * 2048].chunks_mut(per * 2048).enumerate().map(|(c, ch)| sc.spawn(move || -> Res<()> {
+                for (i, o) in ch.chunks_exact_mut(2048).enumerate() {
+                    let j = c * per + i;
+                    let g = n0 + p + j;
+                    let prev: Vec<Option<u32>> = (1..3).map(|k| g.checked_sub(k).map(at)).collect();
+                    o.copy_from_slice(&table.gather(&hash.rows(toks[p + j], &prev))?);
+                }
+                Ok(())
+            })).collect();
+            hs.into_iter().try_for_each(|h| h.join().map_err(|_| "pf_stage: thread da PLE".to_string())?)
+        })?;
+        for (j, x) in pin_as::<u32>(&mut inb.pos)[..t].iter_mut().enumerate() { *x = (n0 + p + j) as u32; }
+        let tk = pin_as::<i32>(&mut inb.tk);
+        match &fw.tbl {
+            Some(_) => for j in 0..t { tk[j] = toks[p + j] as i32; },
+            None => {
+                let raw = self.te.raw().map_or(&[][..], |r| r.0);
+                let rows = &mut inb.rows.as_mut_slice()[..t * EROW];
+                for (j, o) in rows.chunks_exact_mut(EROW).enumerate() {
+                    let x = toks[p + j] as usize;
+                    let x = if x < fw.vocab { x } else { 0 };
+                    o.copy_from_slice(&raw[x * EROW..(x + 1) * EROW]);
+                    tk[j] = j as i32;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// QR_PF_PROF=1: sincroniza e soma o tempo desde o ultimo `tick` na categoria `cat`.

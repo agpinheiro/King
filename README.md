@@ -56,7 +56,7 @@ target/release/king-server
 
 A web UI abre em `http://127.0.0.1:8090/`, e a API fala OpenAI (`/v1/chat/completions`) e Anthropic (`/v1/messages`),
 então o Claude Code e clientes OpenAI apontam direto para ela (veja [Servidor](#servidor)). A subida leva ~2 min (a
-tabela PLE vai para o cache de páginas) e recusa carregar sem 1,5 GiB de VRAM livre.
+tabela PLE vai para o cache de páginas) e recusa carregar sem 1,5 GiB de VRAM livre (`KING_MIN_FREE_MIB` muda essa folga).
 
 ## Números
 
@@ -289,6 +289,7 @@ $K --spec --prompt prompt.txt -n 400 --kv q4_0 --ctx 32768   # decodificacao esp
 | `KING_SPEC_DFORCE=1` | o DFlash2 em todo passo sem lookup longo, sem a política (só para medir; em raciocínio fica abaixo do passo normal) |
 | `KING_DFLASH2_HEAD=full` | cabeça do DFlash2 cheia (Q6_K inteiro, 404 MiB) em vez da lista curta de 49.422 tokens (94 MiB, 0,17 ms) |
 | `KING_SPEC_DK=7` | maior rascunho do DFlash2 (a política escolhe 3, 5 ou 7 até esse teto; `3` reproduz a regra anterior) |
+| `KING_MIN_FREE_MIB=1536` | folga mínima de VRAM: pré-voo, encolhimento do servidor e DFlash2. Com 1024 o ctx 256000 mantém DFlash2, blocos de 1024 e o retrato na GPU; abaixo de ~1 GiB o WDDM pagina VRAM para a RAM e o Windows engasga |
 | `KING_DFLASH2_HOT=8192` | quantos tokens do contexto entram na lista curta da cabeça do DFlash2 (0 desliga) |
 | `QR_VERIFY_EXACT=1` | força a verificação com as contas do passo T = 1 (flag 128); hoje o caminho padrão também sai bit a bit |
 | `QR_VEPS=0,05` | `king --vcheck`: diferença de logit abaixo da qual uma troca de argmax conta como quase-empate |
@@ -382,7 +383,8 @@ do Windows (~1,6 GiB ocupados), medido em 2026-12-06:
 | 330000 | retrato na RAM, prefill em blocos de 512 | 1824 MiB | ~1,6 GiB |
 | 345000 | retrato na RAM, prefill em blocos de 256 | 1676 MiB | ~1,5 GiB |
 
-Depois da carga o servidor confere se o maior prefill ainda deixa 1,5 GiB livres. Se não deixa, solta o que custa menos
+Depois da carga o servidor confere se o maior prefill ainda deixa a folga mínima livre (`KING_MIN_FREE_MIB`, 1536 por
+padrão). Se não deixa, solta o que custa menos
 velocidade, nesta ordem, e diz no log o que soltou e quanto liberou:
 
 1. **retrato do estado na RAM pinned** (63 MiB; `QR_SNAP_HOST=1` força): o pedido que reaproveita o cache paga

@@ -10,16 +10,14 @@
 //! - a cabeca e o embedding do drafter sao os do `dflash::target::LocalTarget`: a lista curta do `output.weight` Q6_K
 //!   numa copia propria (as linhas mais frequentes + as dos tokens do contexto, `add_hot` antes de cada propose;
 //!   `KING_DFLASH2_HEAD=full` volta a cabeca cheia de 417 MiB) e a linha Q5_K do `token_embd` desquantizada no host;
-//! - so liga se sobrar >= 1,5 GiB livre depois de carregar; senao descarrega e segue sem ele.
+//! - so liga se, depois de carregar, a folga minima (`min_free`, 1,5 GiB por padrao) ainda sobra no meio do maior prefill
+//!   (o workspace e alocado a cada prefill); para caber, o bloco do prefill encolhe ate 512; senao descarrega e segue sem ele.
 use crate::dflash::target::LocalTarget;
 use crate::dflash::{conf_of, Config, Dflash, HookRing, RING};
 use crate::forward::Model;
 use crate::spec::{k_fit, Cost, Plan, Policy, Src};
 
 type Res<T> = Result<T, String>;
-
-/// Folga minima de VRAM com o DFlash2 carregado.
-pub const DFLASH_MIN_FREE: usize = 3 << 29;
 
 /// Fontes de rascunho (KING_SPEC_SRC).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,15 +66,25 @@ impl Dfl {
         m.s.sync().map_err(|e| e.to_string())?;
         let free = m.free_vram()?;
         let vram = free0.saturating_sub(free);
-        if free < DFLASH_MIN_FREE {
-            eprintln!("DFlash2: desligado, sobrariam {} MiB livres (precisa de {} MiB; ele ocupa {} MiB)", free >> 20, DFLASH_MIN_FREE >> 20, vram >> 20);
+        // o workspace do prefill e alocado a cada prefill: a folga tem que sobrar com ele. Se nao sobra, o bloco encolhe ate
+        // 512 (prefill ~11 % mais lento) antes de desistir do DFlash2, que vale mais no decode
+        let ws = |m: &Model, t: usize| m.prefill_ws_bytes(t).map_or(0, |b| b + (32 << 20));
+        let (t0, mut t) = (m.prefill_t(), m.prefill_t());
+        while free < crate::min_free() + ws(m, t) && t > 512 { t /= 2; }
+        if free < crate::min_free() + ws(m, t) {
+            eprintln!("DFlash2: desligado, sobrariam {} MiB livres no prefill em blocos de {t} (precisa de {} MiB; ele ocupa {} MiB)",
+                      free.saturating_sub(ws(m, t)) >> 20, crate::min_free() >> 20, vram >> 20);
             return Ok(None);
+        }
+        if t < t0 {
+            m.set_prefill_t(t);
+            eprintln!("VRAM: prefill em blocos de {t} colunas em vez de {t0}, para o DFlash2 caber ({} MiB a menos de workspace)", (ws(m, t0) - ws(m, t)) >> 20);
         }
         m.enable_hook(ring.ptr())?;
         let (rows, nst) = tgt.rows();
-        eprintln!("DFlash2: {} ({}), {} MiB de VRAM (drafter + anel do gancho + cabeca propria {} MiB: {}), {} MiB livres",
+        eprintln!("DFlash2: {} ({}), {} MiB de VRAM (drafter + anel do gancho + cabeca propria {} MiB: {}), {} MiB livres ({} no maior prefill)",
                   cfg.path, if cfg.int8 { "int8" } else { "bf16" }, vram >> 20, tgt.vram() >> 20,
-                  if rows == tgt.vocab() && nst == rows { "cheia".to_string() } else { format!("lista curta de {nst} linhas + quentes") }, free >> 20);
+                  if rows == tgt.vocab() && nst == rows { "cheia".to_string() } else { format!("lista curta de {nst} linhas + quentes") }, free >> 20, free.saturating_sub(ws(m, t)) >> 20);
         Ok(Some(Dfl { d, tgt, _ring: ring, obs: 0, nobs: 0, hot: 0, vram, free }))
     }
 

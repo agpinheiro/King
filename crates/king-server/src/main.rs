@@ -461,10 +461,11 @@ fn load_env() -> Res<()> {
     Ok(())
 }
 
-/// Folga minima de VRAM, tambem no meio do maior prefill: abaixo disso o WDDM pagina VRAM para a RAM e o Windows engasga.
-const MIN_FREE: usize = 1536 << 20;
+/// Folga minima de VRAM, tambem no meio do maior prefill (KING_MIN_FREE_MIB, padrao 1536): abaixo disso o WDDM pagina VRAM
+/// para a RAM e o Windows engasga.
+fn min_free() -> usize { king_model::min_free() }
 
-/// Depois da carga: com tudo ligado, o retrato do estado e o workspace do maior prefill ainda deixam `MIN_FREE` livres? Se
+/// Depois da carga: com tudo ligado, o retrato do estado e o workspace do maior prefill ainda deixam `min_free()` livres? Se
 /// nao, solta primeiro o que custa menos: o retrato vai para a RAM pinned (alguns ms por pedido que volta ao cache), depois
 /// o bloco do prefill encolhe de 1024 ate 128 colunas (prefill mais lento; o decode nao muda). Se nem assim couber, erro
 /// com o contexto que cabe. O padrao (ctx 32768) fica com tudo ligado. O caminho inverso (bloco maior) e `prefill_t_up`.
@@ -473,7 +474,7 @@ fn vram_policy(m: &Model, ctx: usize, per_pos: usize) -> Res<()> {
     let snap = m.state_bytes();
     // a arena do workspace sobra ate uma regiao (32 MiB) alem do pedido
     let ws = |t: usize| m.prefill_ws_bytes(t).unwrap_or(0) + (32 << 20);
-    let fits = |host: bool, t: usize| free >= MIN_FREE + ws(t) + if host { 0 } else { snap };
+    let fits = |host: bool, t: usize| free >= min_free() + ws(t) + if host { 0 } else { snap };
     let mib = |b: usize| b >> 20;
     let mut t = m.prefill_t();
     let host = std::env::var("QR_SNAP_HOST").is_ok_and(|v| v == "1") || !fits(false, t);
@@ -488,21 +489,21 @@ fn vram_policy(m: &Model, ctx: usize, per_pos: usize) -> Res<()> {
     }
     m.set_prefill_t(t);
     if !fits(host, t) {
-        let short = MIN_FREE + ws(t) + if host { 0 } else { snap } - free;
+        let short = min_free() + ws(t) + if host { 0 } else { snap } - free;
         return Err(format!("ctx {ctx} nao cabe: com o retrato na RAM e o prefill em blocos de {t} sobrariam {} MiB livres, o minimo e {}; cabe ~{} (--ctx)",
-                           mib(free.saturating_sub(ws(t))), mib(MIN_FREE), ctx.saturating_sub(short.div_ceil(per_pos))));
+                           mib(free.saturating_sub(ws(t))), mib(min_free()), ctx.saturating_sub(short.div_ceil(per_pos))));
     }
     Ok(())
 }
 
-/// Depois de tudo carregado (retrato, DFlash2): se o workspace do bloco de PREFILL_T_MAX colunas ainda deixa `MIN_FREE`
+/// Depois de tudo carregado (retrato, DFlash2): se o workspace do bloco de PREFILL_T_MAX colunas ainda deixa `min_free()`
 /// livres, o prefill sobe para ele (~+310 MiB de workspace, prefill ~9 % mais rapido; ver docs/prefill-chunks.md).
 /// `QR_PREFILL_T` fixa o bloco e desliga isto.
 fn prefill_t_up(m: &Model) -> Res<()> {
     let t = m.prefill_t();
     if std::env::var_os("QR_PREFILL_T").is_some() || t >= PREFILL_T_MAX { return Ok(()); }
     let ws = |t: usize| m.prefill_ws_bytes(t).unwrap_or(0) + (32 << 20);
-    if m.free_vram()? >= MIN_FREE + ws(PREFILL_T_MAX) {
+    if m.free_vram()? >= min_free() + ws(PREFILL_T_MAX) {
         m.set_prefill_t(PREFILL_T_MAX);
         eprintln!("VRAM: prefill em blocos de {PREFILL_T_MAX} colunas ({} MiB a mais de workspace)", (ws(PREFILL_T_MAX) - ws(t)) >> 20);
     }
@@ -557,14 +558,14 @@ fn main() -> Res<()> {
     let stops = vec![eos, id("<|endoftext|>")?, id("<|im_start|>")?];
     let sp = [id("<think>")?, id("</think>")?, id("<tool_call>")?, id("</tool_call>")?];
 
-    // pre-voo, como o `king`: pesos + KV (10 camadas) + indexer QSA + 1,5 GiB de folga; mais o resto fixo medido (contexto
+    // pre-voo, como o `king`: pesos + KV (10 camadas) + indexer QSA + a folga minima; mais o resto fixo medido (contexto
     // CUDA, modulos, estados GDN, PLE, copias por colunas do King Engine, sobra das arenas: ~0,9 GiB) e o menor workspace do
     // prefill. E a conta da configuracao minima (retrato na RAM, blocos de 128): so descarta o que nao tem chance; quem
     // decide o que fica ligado e `vram_policy`, com a VRAM real depois da carga.
     let kvt = king_model::attn::KvType::from_env()?;
     let qsa = std::env::var("QR_QSA").map_or(true, |v| v != "0") && ctx > 2048 && std::env::var("QR_MK").map_or(true, |v| v != "0");
     let per_pos = 10 * kvt.token_bytes() as u64 + if qsa { 640 } else { 0 };
-    let need = resident_bytes(&g) + ctx as u64 * per_pos + (900 << 20) + (MIN_FREE as u64) + (64 << 20);
+    let need = resident_bytes(&g) + ctx as u64 * per_pos + (900 << 20) + (min_free() as u64) + (64 << 20);
     let dev = king_cuda::Device::new().map_err(|e| e.to_string())?;
     let (free, total) = dev.mem_info().map_err(|e| e.to_string())?;
     eprintln!("VRAM livre {} MiB de {} MiB; precisa de ~{} MiB (ctx {ctx}, KV {kvt:?})", free >> 20, total >> 20, need >> 20);

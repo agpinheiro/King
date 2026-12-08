@@ -36,7 +36,6 @@ const SMEM: usize = 95232;
 const NT: usize = 512;
 /// Posicoes do softmax em registradores (s6.cu: MAXP); acima disso o kernel usa `attn_gqa_part` / `attn_gqa_comb`.
 pub(in crate::forward) const S6_MAX_POS: usize = 2048;
-const MIN_FREE: usize = 1536 << 20;
 /// s6.cu: SCR_IX (saida das 640 linhas do indexer; depois as chaves dos pools)
 const SCR_IX: usize = 1024 + 16 * S6_MAX_POS + 2 * 32 * 8 * 260;
 const IXR: usize = 640;
@@ -352,7 +351,7 @@ impl<'g> Model<'g> {
                   ly.nsm, ly.nsm - NWK, ly.nsh(), cols.iter().map(|b| b.bytes).sum::<usize>() >> 20, free >> 20, kv0.ty,
                   if hs.is_some() { "com triagem (planos de 4 + 1 bits, 337 MiB)" } else { "cheia" },
                   vb.as_ref().map_or("desligada (QR_S6_VER=0)".to_string(), |v| format!("de ate {NCMAX} colunas ({} MiB)", (v.bytes() + (NCMAX - 1) * CW * 4) >> 20)));
-        if free < MIN_FREE { return Err(format!("S6: sobram {} MiB de VRAM (tinha {} antes das copias por colunas); o minimo e 1536", free >> 20, free0 >> 20)); }
+        if free < crate::min_free() { return Err(format!("S6: sobram {} MiB de VRAM (tinha {} antes das copias por colunas); o minimo e {} (KING_MIN_FREE_MIB)", free >> 20, free0 >> 20, crate::min_free() >> 20)); }
         Ok(S6 { _m: m, f, fl, fi, fpool, qsa, ix, lp: d_lp, acc, ctr0, err, scr, dbg, tl, _cols: cols, hs, epoch: Cell::new(0), flags, eps,
                 max_ctx: self.kv.iter().flatten().next().map_or(0, |k| k.max_ctx) as u32, nht: (fw.head_out.rows / 4) as u32, ly, fv, fvl, scr_len, vb, facc, fcom, fring, pend: Cell::new(None), hcol: Cell::new(0),
                 prof: RefCell::new((vec![0f64; 6 * NST + ly.nsm], 0)) })

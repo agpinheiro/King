@@ -15,6 +15,13 @@ pub mod spec_df;
 
 use king_cuda::{DevBuf, Stream};
 
+/// Folga minima de VRAM, em bytes: `KING_MIN_FREE_MIB` (padrao 1536). Abaixo dela o WDDM pagina VRAM para a RAM e o
+/// Windows engasga; vale para o King Engine, o DFlash2 e o pre-voo / encolhimento do `king-server`. Lida uma vez.
+pub fn min_free() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("KING_MIN_FREE_MIB").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(1536) << 20)
+}
+
 /// Primeiro shard do GGUF para testes e exemplos, de `KING_MODEL`. `None` (com o motivo no stderr) se a variavel nao
 /// esta definida ou o arquivo nao existe: o teste pula.
 pub fn test_model() -> Option<String> {

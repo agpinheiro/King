@@ -94,19 +94,19 @@ fn main() -> Result<(), String> {
     let g = Gguf::open(&model).map_err(|e| format!("{model}: {e}"))?;
     let tok = tokenizer(&g)?;
 
-    // pre-voo: pesos + KV (10 camadas; f16 2 KiB/token/camada, q4_0 576 B) + estados GDN (2 MiB x 30) + 1.5 GiB de folga
+    // pre-voo: pesos + KV (10 camadas; f16 2 KiB/token/camada, q4_0 576 B) + estados GDN (2 MiB x 30) + a folga minima (KING_MIN_FREE_MIB)
     let kvt = king_model::attn::KvType::from_env()?;
     let n_kv = 10u64;
     // indexer QSA do King Engine (acima de 2048): pooled f16 [128] a cada 4 posicoes, 10 camadas = 640 B/token
     let qsa = std::env::var("QR_QSA").map_or(true, |v| v != "0") && ctx > 2048 && std::env::var("QR_MK").map_or(true, |v| v != "0");
-    let need = resident_bytes(&g) + (ctx as u64) * (n_kv * kvt.token_bytes() as u64 + if qsa { 640 } else { 0 }) + (64 << 20) + (3 << 29);
+    let need = resident_bytes(&g) + (ctx as u64) * (n_kv * kvt.token_bytes() as u64 + if qsa { 640 } else { 0 }) + (64 << 20) + king_model::min_free() as u64;
     let dev = king_cuda::Device::new().map_err(|e| e.to_string())?;
     // O King Engine lanca um bloco cooperativo por SM (QR_S6_NSM usa menos); o layout sai na carga ("King Engine (S6): ...").
     let nsm = dev.attr(king_cuda::ATTR_SM_COUNT).map_err(|e| e.to_string())?;
     eprintln!("GPU {} ({nsm} SMs)", dev.name().map_err(|e| e.to_string())?);
     let (free, total) = dev.mem_info().map_err(|e| e.to_string())?;
-    eprintln!("VRAM livre {} MiB de {} MiB; precisa de {} MiB (pesos {} MiB + KV {kvt:?}/estado + 1,5 GiB)",
-        free >> 20, total >> 20, need >> 20, resident_bytes(&g) >> 20);
+    eprintln!("VRAM livre {} MiB de {} MiB; precisa de {} MiB (pesos {} MiB + KV {kvt:?}/estado + {} MiB de folga)",
+        free >> 20, total >> 20, need >> 20, resident_bytes(&g) >> 20, king_model::min_free() >> 20);
     if (free as u64) < need { return Err("VRAM livre insuficiente: pare o llama-server antes".into()); }
 
     let t0 = Instant::now();

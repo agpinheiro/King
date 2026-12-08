@@ -12,6 +12,12 @@
 //!   --spec --prompt FILE [-n N]: decodificacao especulativa (`king_model::spec_df`: lookup adaptX e o DFlash2 com
 //!                KING_DFLASH2; KING_SPEC_SRC=lookup|dflash|both) contra o greedy T = 1 do mesmo prompt: tokens identicos,
 //!                t/s dos dois, aceitacao por fonte. O prompt vai pelo prefill em lote.
+//!     com --temp T > 0 [--seeds 7,8,9] [--top-k 40] [--top-p 0.95] [--min-p 0.05] [--penalty 1.0]: amostrado, como o
+//!                king-server (sorteio na GPU, um uniforme do splitmix64 por token, penalidade nos ultimos 64). Por semente,
+//!                o T = 1 amostrado e o especulativo (sorteio por coluna na verificacao) tem de dar os mesmos n tokens; na
+//!                primeira diferenca imprime a distribuicao do T = 1 ali e o uniforme. `--chat off|low|high|xhigh`: o prompt
+//!                como o king-server o monta (template com o esforco; do arquivo, a mensagem do usuario entre
+//!                `<|im_start|>user` e `<|im_end|>`, ou o arquivo inteiro), os mesmos ids de um pedido ao server.
 //!   com --check: teacher-forcing do prompt + tokens do golden; imprime a concordancia top-1 por posicao e a
 //!                primeira divergencia (= onde o greedy livre divergiria, pois antes dela as entradas sao iguais).
 use king_gguf::{Gguf, Value};
@@ -47,6 +53,10 @@ fn main() -> Result<(), String> {
     let mut bench = None::<usize>;
     let mut vcheck: Vec<usize> = vec![];
     let mut spec = false;
+    // --spec amostrado: temperatura, cortes e penalidade (padroes do king-server) e as sementes
+    let (mut temp, mut top_k, mut top_p, mut min_p, mut pen) = (0f32, 40usize, 0.95f32, 0.05f32, 1f32);
+    let mut seeds: Vec<u64> = vec![7];
+    let mut chat = None::<String>;
     let mut mkdiff = None::<String>;
     let (mut pfcheck, mut pfbench, mut pflen) = (None::<String>, None::<String>, vec![1024usize]);
     while let Some(k) = a.next() {
@@ -65,6 +75,13 @@ fn main() -> Result<(), String> {
             "--pfcheck" => pfcheck = Some(v()?),
             "--pfbench" => pfbench = Some(v()?),
             "--spec" => spec = true,
+            "--temp" => temp = v()?.parse().map_err(|_| "--temp")?,
+            "--top-k" => top_k = v()?.parse().map_err(|_| "--top-k")?,
+            "--top-p" => top_p = v()?.parse().map_err(|_| "--top-p")?,
+            "--min-p" => min_p = v()?.parse().map_err(|_| "--min-p")?,
+            "--penalty" => pen = v()?.parse().map_err(|_| "--penalty")?,
+            "--chat" => chat = Some(v()?),
+            "--seeds" => seeds = v()?.split(',').map(|x| x.parse().map_err(|_| "--seeds".to_string())).collect::<Result<_, _>>()?,
             "--vcheck" => vcheck = v()?.split(',').map(|x| x.parse().map_err(|_| "--vcheck".to_string())).collect::<Result<_, _>>()?,
             "--pflen" => pflen = v()?.split(',').map(|x| x.parse().map_err(|_| "--pflen".to_string())).collect::<Result<_, _>>()?,
             // SAFETY: ainda single-thread (nada foi lancado); o Model le QR_KV ao criar os caches.
@@ -421,6 +438,110 @@ fn main() -> Result<(), String> {
         return Ok(());
     }
 
+    if spec && (temp > 0.0 || pen != 1.0) {
+        // amostrado: por semente, o T = 1 (decode_sample) e o especulativo com o sorteio de cada coluna na verificacao, o
+        // uniforme e a penalidade de cada token como no king-server (main.rs: rng.clone() para as colunas, um rng.f64() por
+        // token que sai do bloco). A politica e o DFlash2 seguem de uma semente para a outra, como entre pedidos do server.
+        use king_model::sampler::{GpuSample, Rng};
+        let path = prompt.as_ref().ok_or("--spec precisa de --prompt FILE")?;
+        let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+        let p = match chat.as_deref() {
+            None => tok.encode(&text, true),
+            Some(e) => {
+                use king_tok::{Effort, Message, Role};
+                let eff = match e { "off" => Effort::Off, "low" => Effort::Low, "high" => Effort::High, "xhigh" => Effort::XHigh, _ => return Err(format!("--chat {e}")) };
+                let user = text.split("<|im_start|>user
+").nth(1).and_then(|t| t.split("<|im_end|>").next()).unwrap_or(&text);
+                tok.encode_prompt(&king_tok::format_chat(&[Message::new(Role::User, user)], &[], eff, true))
+            }
+        };
+        if p.is_empty() || p.len() + n + 8 > ctx { return Err(format!("prompt {} + n {n} nao cabe em ctx {ctx}", p.len())); }
+        let dfl = king_model::spec_df::Dfl::load(&mut m, &model)?;
+        let mut sp = king_model::spec_df::Spec::new(dfl)?;
+        eprintln!("prompt {} tokens; fontes: {:?}; T {temp} top_k {top_k} top_p {top_p} min_p {min_p} penalidade {pen}; sementes {seeds:?}", p.len(), sp.mode);
+        // KING_SPEC_IDS=ARQ: uma linha JSON por semente com os ids do T = 1 e do especulativo (para comparar com o server)
+        let mut dump = std::env::var("KING_SPEC_IDS").ok().map(|f| std::fs::File::create(&f).map_err(|e| format!("{f}: {e}"))).transpose()?;
+        let pre = |m: &mut Model, sp: &mut king_model::spec_df::Spec| -> Result<(), String> {
+            m.reset()?;
+            sp.rewind(m, 0)?;
+            if m.prefill_on() { m.prefill(&p, None, &mut |_, _| Ok(()))?; } else { for &t in &p { m.decode(t)?; } }
+            Ok(())
+        };
+        // os ids penalizados: os ultimos 64 de `h`, sem repeticao (sample.rs: penalty_ids)
+        let pids = |h: &[u32]| -> Vec<u32> {
+            if pen == 1.0 { return vec![]; }
+            let mut s = h[h.len().saturating_sub(64)..].to_vec(); s.sort_unstable(); s.dedup(); s
+        };
+        let sc = (temp, top_k, top_p, min_p, pen);
+        let fb = |x: Option<u32>| x.ok_or_else(|| "candidatos demais para o sorteio na GPU (use --top-k)".to_string());
+        let mut bad = vec![];
+        for &seed in &seeds {
+            pre(&mut m, &mut sp)?;
+            let mut rng = Rng::new(seed);
+            let mut next = fb(m.sample_logits(&gsamp(&(pids(&p), rng.f64()), sc))?)?;
+            let (t0, mut hist, mut base) = (Instant::now(), p.clone(), Vec::with_capacity(n));
+            for i in 0..n {
+                base.push(next); hist.push(next);
+                if i + 1 < n { next = fb(m.decode_sample(next, &gsamp(&(pids(&hist), rng.f64()), sc))?)?; }
+            }
+            let t1 = t0.elapsed().as_secs_f64();
+            pre(&mut m, &mut sp)?;
+            let mut rng = Rng::new(seed);
+            let mut next = fb(m.sample_logits(&gsamp(&(pids(&p), rng.f64()), sc))?)?;
+            let (t0, mut hist, mut out, mut vs) = (Instant::now(), p.clone(), Vec::with_capacity(n + 8), 0usize);
+            while out.len() < n {
+                out.push(next); hist.push(next);
+                if out.len() >= n { break; }
+                let plan = sp.plan(&m, &hist, n - out.len())?;
+                if plan.draft.is_empty() {
+                    next = fb(m.decode_sample(next, &gsamp(&(pids(&hist), rng.f64()), sc))?)?;
+                    sp.learn(&plan, 0);
+                    continue;
+                }
+                let blk: Vec<u32> = [&[next][..], &plan.draft[..]].concat();
+                // coluna j: penalidade sobre hist + d1 .. dj e o j-esimo uniforme de uma copia do gerador
+                let mut rr = rng.clone();
+                let g: Vec<(Vec<u32>, f64)> = (0..blk.len()).map(|j| (pids(&[&hist[..], &plan.draft[..j]].concat()), rr.f64())).collect();
+                let g: Vec<GpuSample> = g.iter().map(|x| gsamp(x, sc)).collect();
+                let (ids, a) = sp.verify(&mut m, &blk, Some(&g))?;
+                m.spec_commit(a)?;
+                vs += 1;
+                if ids[..=a].iter().any(|&x| x < 0) { return Err("candidatos demais para o sorteio na GPU (use --top-k)".into()); }
+                for &x in &ids[..a] { out.push(x as u32); hist.push(x as u32); rng.f64(); }
+                next = ids[a] as u32;
+                rng.f64();
+                sp.learn(&plan, a);
+            }
+            let t2 = t0.elapsed().as_secs_f64();
+            out.truncate(n);
+            if let Some(f) = dump.as_mut() { writeln!(f, "{{\"seed\": {seed}, \"base\": {base:?}, \"out\": {out:?}}}").map_err(|e| e.to_string())?; }
+            println!("semente {seed}: T=1 {:.1} t/s; especulativo {:.1} t/s ({:.2}x), {vs} verificacoes", n as f64 / t1, n as f64 / t2, t1 / t2);
+            let Some(i) = base.iter().zip(&out).position(|(a, b)| a != b) else { println!("  tokens identicos ao T = 1 ({n})"); continue };
+            // a distribuicao do T = 1 no token i (refeito ate la, cabeca cheia) e o uniforme dele
+            pre(&mut m, &mut sp)?;
+            if i > 0 { m.sample_logits(&gsamp(&(pids(&p), 0.0), sc))?; }
+            for k in 0..i.saturating_sub(1) { m.decode(base[k])?; }
+            if i > 0 { m.decode(base[i - 1])?; }
+            let mut l = m.logits()?;
+            let mut r = Rng::new(seed);
+            for _ in 0..i { r.f64(); }
+            let u = r.f64();
+            for &t in &pids(&hist[..p.len() + i]) { let v = &mut l[t as usize]; *v = if *v > 0.0 { *v / pen } else { *v * pen }; }
+            let d = host_dist(&l, temp, top_k, top_p, min_p);
+            let pick = |m: usize| { let tot: f64 = d[..m].iter().map(|x| x.1).sum(); let mut acc = 0.0; d[..m].iter().find(|x| { acc += x.1; acc > u * tot }).map_or(d[m - 1].0, |x| x.0) };
+            println!("  primeira diferenca no token {i} de {n}: especulativo {} contra T = 1 {}; u = {u:.6}; T = 1 ali (id, p): {}", out[i], base[i],
+                     d.iter().take(8).map(|x| format!("{} {:.4}", x.0, x.1)).collect::<Vec<_>>().join(", "));
+            if pick(d.len()) != base[i] { println!("  (o sorteio do host com a cabeca cheia da {}: o T = 1 refeito nao confere)", pick(d.len())); }
+            let pre_m: Vec<usize> = (1..d.len()).filter(|&m| pick(m) == out[i]).collect();
+            if !pre_m.is_empty() { println!("  o id do especulativo e o sorteio sobre os {} primeiros candidatos (de {}): faltaram candidatos na coluna", pre_m[0], d.len()); }
+            bad.push((seed, i));
+        }
+        println!("{}", sp.pol.summary());
+        if !bad.is_empty() { return Err(format!("especulativo amostrado diferente do T = 1 (semente, token): {bad:?}")); }
+        println!("amostrado: tokens identicos ao T = 1 em {} sementes x {n} tokens", seeds.len());
+        return Ok(());
+    }
+
     if spec {
         // greedy T = 1 e depois o mesmo prompt com a politica (lookup adaptX e/ou DFlash2, KING_SPEC_SRC): os mesmos n
         // tokens, t/s de cada um. O DFlash2 (KING_DFLASH2) carrega antes do T = 1: o gancho fica ligado nos dois.
@@ -543,4 +664,24 @@ fn main() -> Result<(), String> {
     println!("{}", dec.finish());
     eprintln!("geracao: {gen_} tokens em {:.2} s ({:.1} t/s)", t0.elapsed().as_secs_f64(), gen_ as f64 / t0.elapsed().as_secs_f64());
     Ok(())
+}
+
+/// O sorteio de um token do `--spec` amostrado: (ids penalizados, uniforme) e (T, top_k, top_p, min_p, penalidade).
+fn gsamp(g: &(Vec<u32>, f64), p: (f32, usize, f32, f32, f32)) -> king_model::sampler::GpuSample<'_> {
+    king_model::sampler::GpuSample { temperature: p.0, top_k: p.1, top_p: p.2, min_p: p.3, penalty: p.4, pen_ids: &g.0, u: g.1 }
+}
+
+/// A distribuicao final do sampling do host (sample.rs: corte de 25 T, top-k, softmax, min-p, top-p), (id, p) em ordem
+/// decrescente. So para o diagnostico do `--spec` amostrado.
+fn host_dist(l: &[f32], t: f32, top_k: usize, top_p: f32, min_p: f32) -> Vec<(u32, f64)> {
+    let mx = l.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b));
+    let mut c: Vec<(u32, f32)> = l.iter().enumerate().filter(|x| *x.1 >= mx - 25.0 * t).map(|(i, &v)| (i as u32, (v - mx) / t)).collect();
+    c.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    if top_k > 0 && c.len() > top_k { c.truncate(top_k); }
+    let e: Vec<f64> = c.iter().map(|x| (x.1 as f64).exp() as f32 as f64).collect();
+    let sum: f64 = e.iter().sum();
+    let mut keep = if min_p > 0.0 { e.iter().filter(|&&x| x >= min_p as f64).count().max(1) } else { e.len() };
+    if top_p < 1.0 { let mut acc = 0.0; if let Some(k) = e.iter().position(|&x| { acc += x; acc >= top_p as f64 * sum }) { keep = keep.min(k + 1); } }
+    let tot: f64 = e[..keep].iter().sum();
+    c[..keep].iter().zip(&e).map(|(x, &v)| (x.0, v / tot)).collect()
 }

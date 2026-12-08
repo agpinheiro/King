@@ -23,6 +23,22 @@ pub struct GpuSample<'a> {
     pub penalty: f32, pub pen_ids: &'a [u32], pub u: f64,
 }
 
+/// splitmix64: semente -> sequencia reproduzivel (um uniforme por token sorteado; o do king-server e o do `king --spec`).
+#[derive(Clone)]
+pub struct Rng(u64);
+impl Rng {
+    pub fn new(seed: u64) -> Self { Self(seed) }
+    pub fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+    /// Uniforme em [0, 1).
+    pub fn f64(&mut self) -> f64 { (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64 }
+}
+
 pub struct GpuSampler {
     _fm: Module, _m: Module, argmax: Function, pen: Function, hist: Function, pick: Function,
     /// Parciais e contador do argmax; histograma (NB u32 + NB f64); controle (sample.cu: C_*) e a soma de e (f64);

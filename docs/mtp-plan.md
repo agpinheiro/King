@@ -1443,17 +1443,53 @@ O custo medio do rascunho caiu de 1,2-1,3 ms para 1,0-1,1 ms: o portao corta os 
 - **Conserto.** `observe_v` passa a aceitar cada amostra limitada a 2x a media atual: um passo travado move a media
   10 %, e nao 100x.
 
-**Achado: a saida amostrada nao e invariante a politica (pre-existente).**
+**Achado: a saida amostrada nao e invariante a politica (pre-existente; corrigido em 2026-12-07, branch `ke-samp`).**
 - **O caso.** `deep-new/high/T0,8` (semente 7) diverge do T = 1 no token 259 com a regra antiga (2a rodada), com a
   nova e com `QR_VERIFY_EXACT=1`. A 1a rodada da regra antiga nao diverge. `deep-explain/high/T0,8` diverge no 459 em
   algumas rodadas.
-- **O que ja foi descartado.**
-  - O greedy e bit a bit: `king --vcheck 2,3,4` no deep-new da 0 ids e 0 entradas da cabeca diferentes.
-  - Nao houve fallback para o host: 0 em todos os pedidos.
-- **Onde esta.** No caminho amostrado da verificacao (`GpuSampler::enqueue_ptr` por coluna x `decode_s6` com
-  `enqueue_sample`), em alguma posicao em que o sorteio cai na borda. Fica para quem mexer no sampler.
-- **Por que nao bloqueia esta mudanca.** A politica so escolhe o rascunho, e a regra antiga tambem diverge. Rascunhar
-  mais expoe mais posicoes.
+- **A causa: a cabeca das colunas da verificacao usava a triagem greedy (k' = 1) tambem no sampling.**
+  - O passo T = 1 amostrado roda a triagem de 5 bits com k' = top_k + 1 (`HeadScr::kprime`): os 40 do top-k sao
+    reavaliados exatos.
+  - A verificacao passava `HeadScr::flags(1)` e `launch_v` greedy sempre. A linha cujo limite nao alcanca o 1o fica
+    -inf.
+  - O softmax do top-k perde essa massa e a CDF da coluna sobe. O argmax nao muda, por isso o greedy (e o `--vcheck`)
+    continuava bit a bit.
+  - Basta o uniforme cair nessa faixa. Token 259 do deep-new, semente 7: u = 0,300462; no T = 1, 18817 tem p = 0,2992
+    e 283 tem 0,2883, entao o T = 1 sorteia 283. A coluna, sem cauda, sobe 18817 para >= 0,3005 (faltou >= 0,42 % da
+    massa) e sorteia 18817.
+  - Token 459 do deep-explain, semente 7: u = 0,842996 contra a CDF de 0,8315 ate o 4o (12443) e de 0,9036 ate o 5o
+    (7062). A coluna sorteia o 4o.
+- **Por que depende da politica.** So diverge o token sorteado numa coluna da verificacao. Um passo T = 1 usa a
+  cabeca certa. A politica decide se a posicao 259 cai num passo T = 1 ou numa coluna: por isso a 1a rodada da regra
+  antiga passa.
+- **Reproducao deterministica** (o CLI monta o prompt como o server e consome o RNG como ele):
+  `QR_VSAMP_K1=1 KING_SPEC_DFORCE=1 king --kv q4_0 --ctx 32768 -n 1500 --spec --temp 0.8 --seeds 7 --chat high
+  --prompt logs/at/prompts/deep-new.txt`. Os 1500 ids saem iguais aos do `ab-new-1` do server, com a divergencia no
+  259. Com deep-explain, a mesma coisa no 459.
+- **Conserto.**
+  - `verify` escolhe o k' das colunas como o passo T = 1: o maior `kprime` das colunas; 0 (cabeca cheia em cada coluna,
+    `launch_full`) se alguma pede.
+  - Novas entradas `s6_hscr5_v{2,3,4,6,8}`: as n colunas num lancamento, com o passo A de 5 bits e o k'-esimo
+    (`head_scrN<NC, B5>`, sem o passo B).
+  - O greedy continua no `s6_hscr_v{n}` de antes. `QR_VSAMP_K1=1` volta ao comportamento antigo, so para reproduzir.
+- **Verificacao.**
+  - `king --spec --temp` tem de dar os mesmos tokens do T = 1 amostrado, semente a semente (`--seeds`, `--chat`,
+    `--top-k`, `--top-p`, `--min-p`, `--penalty`; `KING_SPEC_IDS` grava os ids).
+  - Identico em 1500 tokens com a correcao, 29k, q4_0: deep-new x {7, 1, 2} (DFORCE) e x {7, 3, 4, 5} (politica);
+    deep-explain x {7, 1, 2, 3} (DFORCE e politica); deep-edit x {7, 1}; rust T 1,5 sem top-p/min-p x {7, 1, 2};
+    penalidade 1,1 (cabeca cheia nas colunas) x {7, 1} em 800, amostrado e em T 0.
+  - Sem ela (`QR_VSAMP_K1=1`): deep-new 7 no 259; deep-explain 7 no 459 e 2 no 573; rust T 1,5 nas 3 sementes (684,
+    981, 687); penalidade 1,1: 7 no 496 e 1 no 122.
+  - Teste `verify_sampled_matches_t1` (head.rs, KV f16): 3 configuracoes x 63 colunas iguais ao T = 1. Com
+    `QR_VSAMP_K1=1` falha no token 7 (T 1,5).
+  - Golden 906/1000; `--vcheck 2,3,4,6,8` 0 ids e 0 entradas da cabeca diferentes.
+- **Custo.**
+  - Sem penalidade, nenhum mensuravel. deep-explain com so o DFlash2 e DFORCE da os mesmos tokens e as mesmas
+    546 / 566 verificacoes nos dois. Semente 1: 193,0 / 191,6 t/s contra 193,6 / 192,0 do antigo. Semente 3:
+    185,8 contra 186,0 (uma rodada a 179,2).
+  - Com penalidade, a cabeca cheia em cada coluna (como no passo T = 1) custa ~6 %: deep-new, semente 7, 148,5 contra
+    158,0 t/s com 353 / 355 verificacoes. O antigo era mais rapido porque sorteava de outra distribuicao.
+  - O greedy nao muda: continua no `s6_hscr_v{n}`.
 
 **Descartado**
 - **Aquecimento da regra antiga** (prior 0,75 e/ou sombra a cada 4 ou 8): 0,98-1,00x no sim.

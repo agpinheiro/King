@@ -1,4 +1,4 @@
-//! Prefill em lote: o prompt entra em blocos de T tokens (QR_PREFILL_T, padrao 1024, teto 2048; o king-server sobe para 2048 se a VRAM deixa) em vez de um `decode` por token.
+//! Prefill em lote: o prompt entra em blocos de T tokens (QR_PREFILL_T, padrao 1024, teto 4096; o king-server sobe para 4096 ou 2048 se a VRAM deixa) em vez de um `decode` por token.
 //!
 //! Por bloco, camada a camada, o forward de um token (`flayer` do fast.rs) com T colunas:
 //! - densos, HC, shared e experts em MMQ (`crate::mmq`, tensor cores int8 portados do llama.cpp; experts em tiles de ate J

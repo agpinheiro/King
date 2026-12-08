@@ -266,7 +266,7 @@ $K --spec --prompt prompt.txt -n 400 --kv q4_0 --ctx 32768   # decodificacao esp
 | `QR_HEAD_Q6=host` | com a triagem, a `output.weight` Q6_K fica na RAM pinned e a reavaliação a lê pelo PCIe (398 MiB a menos de VRAM; os passos com a cabeça cheia ficam muito mais lentos) |
 | `QR_KV=q4_0` | KV cache em q4_0 com rotação de Hadamard (o mesmo que `--kv q4_0`) |
 | `QR_PREFILL=0` / `QR_MMQ=0` | prefill token a token / prefill em lote sem MMQ |
-| `QR_PREFILL_T=n` | colunas por bloco do prefill (padrão 1024, máximo 2048; o `king-server` sobe para 2048 se a VRAM deixa): menos VRAM, prefill mais lento; fixa o bloco |
+| `QR_PREFILL_T=n` | colunas por bloco do prefill (padrão 1024, máximo 4096; o `king-server` sobe para 4096 ou 2048 se a VRAM deixa): menos VRAM, prefill mais lento; fixa o bloco |
 | `QR_PF_GDN=0` / `QR_PF_HCE=0` / `QR_PF_HCQ=0` | prefill com a recorrência do GDN token a token / sem o `hc_pre` fundido no `hc_up` / sem o `xn` já quantizado para o `hc_down` |
 | `QR_VRAM=1` | imprime na carga a VRAM pedida e usada por parte (pesos, KV, King Engine, workspace) |
 | `QR_PLE_WARM=1` / `0` | sempre / nunca leva a tabela PLE inteira (10,7 GiB) para o cache de páginas numa thread na carga; sem a variável, só com RAM disponível ≥ 2× a tabela |
@@ -392,9 +392,10 @@ velocidade, nesta ordem, e diz no log o que soltou e quanto liberou:
 2. **bloco do prefill menor** (`QR_PREFILL_T`, 1024 → 512 → 256 → 128): o workspace cai de ~370 para ~90 MiB, mas o
    prefill fica mais lento. Em 32k tokens: 3432 t/s em 1024, 3046 em 512 (−11 %), 2370 em 256 (−31 %), 1719 em 128 (−50 %).
 
-O inverso também vale: se depois de tudo carregado (retrato e DFlash2 incluídos) o bloco de 2048 colunas ainda deixa
-1,5 GiB livres, o prefill sobe para ele (+311 MiB de workspace, ~+7 % de prefill em 4k–32k). Em ctx 32768 sobe; em
-ctx 131072 com DFlash2 fica em 1024. `QR_PREFILL_T` fixa o bloco.
+O inverso também vale: se depois de tudo carregado (retrato e DFlash2 incluídos) o bloco de 4096 colunas ainda deixa
+1,5 GiB livres, o prefill sobe para ele (1266 MiB de workspace, +934 MiB sobre o 1024); senão tenta o de 2048 (644 MiB,
++311 MiB, ~+7 % de prefill em 4k–32k). O 4096 dá mais 1–4 % sobre o 2048 (4k +1 %, 16k +3,7 %, 32k +4,3 %).
+Em ctx 131072 com DFlash2 fica em 1024. `QR_PREFILL_T` fixa o bloco.
 
 Se nem com os dois couber, ele não sobe e diz qual `--ctx` cabe (356000 já não cabe); acima de ~356k o pré-voo recusa
 antes de carregar.

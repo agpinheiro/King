@@ -28,7 +28,7 @@ const R_LEN: usize = HC * N_EMBD;
 /// Linhas do `output.weight` por chunk no modo Streaming (~27 MiB de Q6_K).
 const HEAD_CHUNK: usize = 16384;
 /// Teto de colunas por bloco do prefill (`QR_PREFILL_T`, `set_prefill_t`); o padrao e 1024.
-pub const PREFILL_T_MAX: usize = 2048;
+pub const PREFILL_T_MAX: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Mode { Resident, Streaming }

@@ -36,8 +36,9 @@ pub(super) struct HeadScr {
     _m4: DevBuf, _m1: DevBuf, _scr: DevBuf,
     /// s6_hscr (greedy: passo A de 4 bits + refino), s6_hscr5 (sampling: passo A de 5 bits), s6_head (a cabeca cheia)
     fs: Function, fs5: Function, fh: Function, smem: u32,
-    /// verificacao: s6_hscr_v{nc} (as nc colunas num lancamento, QR_VHEAD != 0), smem de cada um e o scratch hv
-    fv: [Option<(Function, u32)>; NCMAX + 1], hv: Option<DevBuf>,
+    /// verificacao: s6_hscr_v{nc} (as nc colunas num lancamento, QR_VHEAD != 0; greedy) e s6_hscr5_v{nc} (sampling com
+    /// top-k: passo A de 5 bits, k' = top_k + 1), smem de cada um e o scratch hv
+    fv: [Option<(Function, u32)>; NCMAX + 1], fv5: [Option<Function>; NCMAX + 1], hv: Option<DevBuf>,
     /// passos com triagem, soma e maximo das linhas reavaliadas, passos que cairam na cabeca cheia
     stats: Cell<[u64; 4]>,
 }
@@ -66,7 +67,7 @@ pub(super) fn build(s: &Stream, m: &Module, q6: u64, nht: usize, ly: Layout, b: 
     let smem = hs_smem(4 * nht.div_ceil(ly.nsm)) as u32;
     let (fs, fs5) = (m.function("s6_hscr").map_err(e)?, m.function("s6_hscr5").map_err(e)?);
     for f in [&fs, &fs5] { f.set_max_dynamic_smem(smem).map_err(e)?; }
-    Ok(HeadScr { _m4: m4, _m1: m1, _scr: scr, fs, fs5, fh: m.function("s6_head").map_err(e)?, smem, fv: Default::default(), hv: None, stats: Cell::new([0; 4]) })
+    Ok(HeadScr { _m4: m4, _m1: m1, _scr: scr, fs, fs5, fh: m.function("s6_head").map_err(e)?, smem, fv: Default::default(), fv5: Default::default(), hv: None, stats: Cell::new([0; 4]) })
 }
 
 impl HeadScr {
@@ -94,21 +95,30 @@ impl HeadScr {
         for n in NCS {
             let sm = hsv_smem(n, nr);
             if sm > ver_smem(NCMAX) as usize { return Ok(()); }
-            let f = m.function(&format!("s6_hscr_v{n}")).map_err(e)?;
-            f.set_max_dynamic_smem(sm as u32).map_err(e)?;
+            let (f, f5) = (m.function(&format!("s6_hscr_v{n}")).map_err(e)?, m.function(&format!("s6_hscr5_v{n}")).map_err(e)?);
+            for f in [&f, &f5] { f.set_max_dynamic_smem(sm as u32).map_err(e)?; }
             self.fv[n] = Some((f, sm as u32));
+            self.fv5[n] = Some(f5);
         }
         self.hv = Some(DevBuf::new(hv_len(nht) * 4).map_err(e)?);
         Ok(())
     }
-    /// A cabeca greedy das `n` colunas da verificacao num lancamento (false: sem s6_hscr_v{n}; o chamador lanca uma por
-    /// coluna). `c` = a Cfg do s6_run{n} (acumuladores e logits da coluna 0); `vocab` = passo dos logits entre colunas.
-    pub(super) fn launch_v(&self, s: &Stream, ly: Layout, n: usize, vocab: usize, c: &Cfg) -> Res<bool> {
+    /// A cabeca das `n` colunas da verificacao num lancamento, com o k' do passo T = 1 (`kprime`: 1 no greedy, top_k + 1 no
+    /// sampling; > 0) e as flags de `flags(kp)` em `c` (false: sem s6_hscr{,5}_v{n}; o chamador lanca uma por coluna).
+    /// `c` = a Cfg do s6_run{n} (acumuladores e logits da coluna 0); `vocab` = passo dos logits entre colunas.
+    pub(super) fn launch_v(&self, s: &Stream, ly: Layout, n: usize, vocab: usize, kp: usize, c: &Cfg) -> Res<bool> {
         let (Some((f, sm)), Some(hv)) = (self.fv.get(n).and_then(|f| f.as_ref()), self.hv.as_ref()) else { return Ok(false) };
+        let f = if kp > 1 { match self.fv5.get(n).and_then(|f| f.as_ref()) { Some(f5) => f5, None => return Ok(false) } } else { f };
         let mut c = Cfg { scr: hv.ptr, zs: vocab as i32, ..*c };
         // SAFETY: s6_hscr_v{n}(Cfg), a struct por valor; grade nsm x NT cooperativa (tres barreiras), smem de hsv_smem.
         unsafe { s.launch_cooperative(*f, Launch { grid: (ly.nsm as u32, 1, 1), block: (NT as u32, 1, 1), smem: *sm }, &mut [arg!(c)]).map_err(e)?; }
         Ok(true)
+    }
+    /// A cabeca cheia (s6_head) sobre o acumulador `c.acc`, logits em `c.logits` (a coluna da verificacao com k' = 0).
+    pub(super) fn launch_full(&self, s: &Stream, ly: Layout, c: &Cfg) -> Res<()> {
+        let mut c = Cfg { ..*c };
+        // SAFETY: s6_head(Cfg), a struct por valor; grade nsm x NT como a cabeca do s6_run.
+        unsafe { s.launch(self.fh, Launch { grid: (ly.nsm as u32, 1, 1), block: (NT as u32, 1, 1), smem: 0 }, &mut [arg!(c)]).map_err(e) }
     }
     /// Depois do passo: `nc` linhas reavaliadas, `full` = caiu na cabeca cheia (err[1], err[2] do kernel).
     pub(super) fn note(&self, nc: i32, full: i32) {
@@ -174,11 +184,15 @@ mod tests {
     use super::*;
     use crate::forward::Mode;
 
+    /// Um modelo residente por vez: dois testes carregando em paralelo (as threads do `cargo test`) esgotam a VRAM.
+    static GPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// Com o modelo (`KING_MODEL`): a cada passo, os logits que a triagem deixa finitos sao os mesmos bits da cabeca cheia
     /// (`head_fresh`), o id do greedy e o argmax da cabeca cheia (empate: menor indice) e, no sampling com top-k, as top_k + 1
     /// maiores estao todas entre as reavaliadas e o sorteio sobre a cabeca cheia (mesmo uniforme) da o mesmo id.
     #[test]
     fn screen_matches_full_head() {
+        let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
         let Some(path) = crate::test_model() else { return };
         if std::env::var("QR_HEAD").is_ok_and(|v| v == "full") { eprintln!("SKIP: QR_HEAD=full"); return; }
         let g = king_gguf::Gguf::open(&path).unwrap();
@@ -210,5 +224,65 @@ mod tests {
         eprintln!("{steps} passos: {:.1} linhas finitas por passo; triagem {ns} passos, {:.1} reavaliadas (max {max}), {full} com a cabeca cheia",
                   nfin as f64 / steps as f64, sum as f64 / ns as f64);
         assert_eq!(full, 0);
+    }
+
+    /// Com o modelo (`KING_MODEL`, KV f16): a verificacao amostrada (`verify` com um `GpuSample` por coluna) da, coluna a
+    /// coluna, o mesmo id que o passo T = 1 amostrado (`decode_sample`) com o mesmo uniforme e a mesma penalidade, em blocos
+    /// de 2 a 8 colunas com os proprios tokens do T = 1 como rascunho. T 1,5 sem top-p / min-p espalha a massa pelos 40 do
+    /// top-k: com a triagem greedy nas colunas (QR_VSAMP_K1=1, o comportamento antigo) o sorteio diverge ja nos primeiros.
+    /// Com penalidade, a cabeca cheia em cada coluna (k' = 0).
+    #[test]
+    fn verify_sampled_matches_t1() {
+        let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(path) = crate::test_model() else { return };
+        if std::env::var("QR_HEAD").is_ok_and(|v| v == "full") { eprintln!("SKIP: QR_HEAD=full"); return; }
+        if std::env::var("QR_KV").is_ok_and(|v| v != "f16") { eprintln!("SKIP: a verificacao curta so com KV f16"); return; }
+        let g = king_gguf::Gguf::open(&path).unwrap();
+        let mut m = Model::new(&g, Mode::Resident, 4096).unwrap();
+        if let Err(e) = m.verify_supported() { eprintln!("SKIP: {e}"); return; }
+        let w = [7734u32, 264, 2716, 3255, 883, 264, 324, 55965, 51624, 852, 13325, 264, 1876, 303, 264, 16002, 13];
+        let pids = |h: &[u32], pen: f32| -> Vec<u32> {
+            if pen == 1.0 { return vec![]; }
+            let mut s = h[h.len().saturating_sub(64)..].to_vec(); s.sort_unstable(); s.dedup(); s
+        };
+        const N: usize = 64;
+        for (t, tk, tp, mp, pen) in [(0.8f32, 40usize, 0.95f32, 0.05f32, 1.0f32), (1.5, 40, 1.0, 0.0, 1.0), (1.5, 20, 1.0, 0.0, 1.3)] {
+            let gs = |ids: &[u32], u: f64| -> (Vec<u32>, f64) { (ids.to_vec(), u) };
+            fn mk_(x: &(Vec<u32>, f64), p: (f32, usize, f32, f32, f32)) -> GpuSample<'_> {
+                GpuSample { temperature: p.0, top_k: p.1, top_p: p.2, min_p: p.3, penalty: p.4, pen_ids: &x.0, u: x.1 }
+            }
+            let pp = (t, tk, tp, mp, pen);
+            let us: Vec<f64> = { let mut r = crate::sampler::Rng::new(7 + tk as u64); (0..=N).map(|_| r.f64()).collect() };
+            // T = 1: base[0] dos logits do prompt, base[i + 1] do passo que consome base[i] (uniforme us[i + 1])
+            m.reset().unwrap();
+            m.prefill(&w, None, &mut |_, _| Ok(())).unwrap();
+            let mut hist = w.to_vec();
+            let mut base = vec![m.sample_logits(&mk_(&gs(&pids(&hist, pen), us[0]), pp)).unwrap().unwrap()];
+            for i in 0..N {
+                hist.push(base[i]);
+                base.push(m.decode_sample(base[i], &mk_(&gs(&pids(&hist, pen), us[i + 1]), pp)).unwrap().unwrap());
+            }
+            // verificacao: o bloco base[i .. i + n], coluna j com o uniforme us[i + j + 1] e a penalidade sobre w + base[..= i + j]
+            m.reset().unwrap();
+            m.prefill(&w, None, &mut |_, _| Ok(())).unwrap();
+            let mut hist = w.to_vec();
+            assert_eq!(m.sample_logits(&mk_(&gs(&pids(&hist, pen), us[0]), pp)).unwrap(), Some(base[0]));
+            let (mut i, mut k, mut cols) = (0usize, 0usize, 0usize);
+            while i < N {
+                let n = [4usize, 2, 8, 3, 6][k % 5].min(N - i);
+                k += 1;
+                if n < 2 { break; }
+                let g: Vec<(Vec<u32>, f64)> = (0..n).map(|j| { hist.push(base[i + j]); gs(&pids(&hist, pen), us[i + j + 1]) }).collect();
+                let g: Vec<GpuSample> = g.iter().map(|x| mk_(x, pp)).collect();
+                let (ids, a) = m.verify(&base[i..i + n], Some(&g)).unwrap();
+                for j in 0..n {
+                    assert_eq!(ids[j], base[i + j + 1] as i32, "T {t} top_k {tk} pen {pen}: coluna {j} do bloco em {i} (token {})", i + j + 1);
+                }
+                assert_eq!(a, n - 1, "T {t}: aceitacao");
+                m.spec_commit(a).unwrap();
+                i += n; cols += n;
+            }
+            eprintln!("T {t} top_k {tk} top_p {tp} min_p {mp} penalidade {pen}: {cols} colunas iguais ao T = 1");
+        }
     }
 }

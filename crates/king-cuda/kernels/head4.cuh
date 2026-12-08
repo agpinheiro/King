@@ -301,16 +301,18 @@ __device__ __forceinline__ void hscr_body(const Cfg& C) {
 extern "C" __global__ void __launch_bounds__(NT, 1) s6_hscr(Cfg C) { hscr_body<false>(C); }
 extern "C" __global__ void __launch_bounds__(NT, 1) s6_hscr5(Cfg C) { hscr_body<true>(C); }
 
-// ---- Cabeca com triagem de NC colunas (verificacao, greedy k' = 1): UM lancamento cooperativo que le o plano de 4 bits uma
-// vez para as NC colunas (antes: NC lancamentos de s6_hscr, cada um lendo os 290 MB). Por coluna, a mesma conta do head_scr<false>
-// bit a bit (mesma conversao do nibble, a mesma cadeia de FMA do dot4a e a mesma dobra em acc / bnd): S, B, L1, refino e L
-// iguais aos do s6_hscr da coluna, e as linhas reavaliadas no Q6_K exato com os mesmos bits do rows<14>. S e B ficam na
-// memoria global (NC x 3032 linhas por SM nao cabem na smem junto com os x das colunas).
+// ---- Cabeca com triagem de NC colunas (verificacao): UM lancamento cooperativo que le os planos uma vez para as NC colunas
+// (antes: NC lancamentos de s6_hscr, cada um lendo os 290 MB). Greedy (B5 = false, k' = 1): por coluna, a mesma conta do
+// head_scr<false> bit a bit (mesma conversao do nibble, a mesma cadeia de FMA do dot4a e a mesma dobra em acc / bnd): S, B,
+// L1, refino e L iguais aos do s6_hscr da coluna. Sampling (B5 = true, k' = top_k + 1 de C.flags >> 16): passo A com os dois
+// planos, como o s6_hscr5, sem o passo B; a lista de cada coluna contem as k' maiores (cota rigorosa), entao o sorteio da
+// coluna ve os mesmos top_k logits que o passo T = 1. Em ambos as linhas reavaliadas saem no Q6_K exato com os mesmos bits do
+// rows<14>. S e B ficam na memoria global (NC x 3032 linhas por SM nao cabem na smem junto com os x das colunas).
 // Scratch hv (s6/head.rs: HV_LEN): G1 [8][HS_GV], G2 [8][HS_GV] f32, listas [8][HS_CAP] i32, SB [8][4 nht] float2.
 #define HX 2080   // floats por coluna na smem: 8 unidades x 260
 #define HS_GV 2048
-template <int NC>
-__device__ __forceinline__ void half_scrN(const u32* h, const u32* sc, int n, float d, const float* xu, const float* xs, const float* xl, float* acc, float* bnd) {
+template <int NC, bool B5>
+__device__ __forceinline__ void half_scrN(const u32* h, const u32* b4, const u32* sc, int n, float d, const float* xu, const float* xs, const float* xl, float* acc, float* bnd) {
 #pragma unroll
     for (int cc = 0; cc < 2; cc++)
 #pragma unroll
@@ -321,8 +323,9 @@ __device__ __forceinline__ void half_scrN(const u32* h, const u32* sc, int n, fl
 #pragma unroll
             for (int w = 0; w < 4; w++) {
                 const int g = cc * 4 + w;
-                const u32 k = ((kq & 1 ? h[2 * g + 1] : h[2 * g]) >> (kq & 2 ? 4 : 0)) & 0x0F0F0F0Fu;
-                const float bias = B0 + 8.f;
+                u32 k = ((kq & 1 ? h[2 * g + 1] : h[2 * g]) >> (kq & 2 ? 4 : 0)) & 0x0F0F0F0Fu;
+                if (B5) k = (k << 1) | hs_spread((b4[g >> 1] >> ((g & 1) * 16 + 4 * kq)) & 15u);   // q5 = 2 k + b (half_scr<true>)
+                const float bias = B5 ? B0 + 16.f : B0 + 8.f;
                 const float f0 = ub(k, 0) - bias, f1 = ub(k, 1) - bias, f2 = ub(k, 2) - bias, f3 = ub(k, 3) - bias;
                 const int o = 128 * n + 32 * kq + 16 * cc + 4 * w;
 #pragma unroll
@@ -331,44 +334,48 @@ __device__ __forceinline__ void half_scrN(const u32* h, const u32* sc, int n, fl
             const int sb = 8 * n + cc + 2 * kq;
             const float v = d * (float)sbyte(sc, sb);
 #pragma unroll
-            for (int j = 0; j < NC; j++) { acc[j] = FMA(v, FMA(4.f, a[j], 1.5f * xs[j * 128 + sb]), acc[j]); bnd[j] = FMA(fabsf(v), xl[j * 128 + sb], bnd[j]); }
+            for (int j = 0; j < NC; j++) {
+                acc[j] = FMA(v, B5 ? FMA(2.f, a[j], 0.5f * xs[j * 128 + sb]) : FMA(4.f, a[j], 1.5f * xs[j * 128 + sb]), acc[j]);
+                bnd[j] = FMA(fabsf(v), xl[j * 128 + sb], bnd[j]);
+            }
         }
 }
 
 // Passo A do head_scrN (funcao propria: a alocacao de registradores do laco quente nao divide espaco com os passos B a D)
-template <int NC>
-__device__ __noinline__ void hsN_a(const u8* m4, float2* SB, size_t sbs, float* G1, int t0, int nt, const float* x64, const float* xs, const float* xl) {
+template <int NC, bool B5>
+__device__ __noinline__ void hsN_a(const u8* m4, const u8* m1, float2* SB, size_t sbs, float* G1, int t0, int nt, const float* x64, const float* xs, const float* xl) {
     const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31, sm = blockIdx.x, u = lane & 7;
     // ---- A: as minhas linhas contra as NC colunas, meias unidades em voo como no head_scr
     float wm[NC];
 #pragma unroll
     for (int j = 0; j < NC; j++) wm[j] = __int_as_float(0xff800000);
-    u32 h0[16], h1[16], sc[4], dh = 0;
-    auto ldh = [&](int k, int n, u32* hq) {
+    u32 h0[16], h1[16], b0[4], b1[4], sc[4], dh = 0;
+    auto ldh = [&](int k, int n, u32* hq, u32* bq) {
         const size_t t = (size_t)(t0 + k);
 #pragma unroll
         for (int i = 0; i < 4; i++) { const uint4 v = __ldcs((const uint4*)(m4 + t * TS4 + (4 * n + i) * 512) + lane); hq[4 * i] = v.x; hq[4 * i + 1] = v.y; hq[4 * i + 2] = v.z; hq[4 * i + 3] = v.w; }
+        if (B5) { const uint4 v = __ldcs((const uint4*)(m1 + t * TB1 + n * 512) + lane); bq[0] = v.x; bq[1] = v.y; bq[2] = v.z; bq[3] = v.w; }
     };
     auto ldm = [&](int k) {
         const u8* tp = m4 + (size_t)(t0 + k) * TS4;
         const uint4 v = __ldcs((const uint4*)(tp + 8 * 512) + lane); sc[0] = v.x; sc[1] = v.y; sc[2] = v.z; sc[3] = v.w;
         dh = __ldcs((const unsigned short*)(tp + 9 * 512) + lane);
     };
-    if (wid < nt) { ldh(wid, 0, h0); ldm(wid); }
+    if (wid < nt) { ldh(wid, 0, h0, b0); ldm(wid); }
     for (int k = wid; k < nt; k += NWP) {
-        ldh(k, 1, h1);
+        ldh(k, 1, h1, b1);
         const u32 scc[4] = {sc[0], sc[1], sc[2], sc[3]};
         const float d = hlo(dh);
         float s[NC], b[NC];
 #pragma unroll
         for (int j = 0; j < NC; j++) { s[j] = 0.f; b[j] = 0.f; }
-        half_scrN<NC>(h0, scc, 0, d, x64 + u * 260, xs + u * 16, xl + u * 16, s, b);
-        if (k + NWP < nt) { ldh(k + NWP, 0, h0); ldm(k + NWP); }
-        half_scrN<NC>(h1, scc, 1, d, x64 + u * 260, xs + u * 16, xl + u * 16, s, b);
+        half_scrN<NC, B5>(h0, b0, scc, 0, d, x64 + u * 260, xs + u * 16, xl + u * 16, s, b);
+        if (k + NWP < nt) { ldh(k + NWP, 0, h0, b0); ldm(k + NWP); }
+        half_scrN<NC, B5>(h1, b1, scc, 1, d, x64 + u * 260, xs + u * 16, xl + u * 16, s, b);
         const int r = (t0 + k) * 4 + (lane >> 3);
 #pragma unroll
         for (int j = 0; j < NC; j++) {
-            float sj = s[j], bj = b[j] * 1.5f;
+            float sj = s[j], bj = b[j] * (B5 ? 0.5f : 1.5f);
             for (int o = 4; o; o >>= 1) { sj += __shfl_xor_sync(0xffffffffu, sj, o); bj += __shfl_xor_sync(0xffffffffu, bj, o); }
             bj = bj * HS_SL + HS_EPS;
             if (u == 0) { __stcg(SB + j * sbs + r, make_float2(sj, bj)); wm[j] = fmaxf(wm[j], sj - bj); }
@@ -382,9 +389,9 @@ __device__ __noinline__ void hsN_a(const u8* m4, float2* SB, size_t sbs, float* 
     }
 }
 
-template <int NC>
+template <int NC, bool B5>
 __device__ __forceinline__ void head_scrN(const u8* mw, const u8* m4, const u8* m1, float* hv, float* logits, size_t lstr, u32* A0, int* err,
-                                       int t0, int nt, int nsm, int nht, const float* x64, u8* hcb) {
+                                       int t0, int nt, int nsm, int nht, int kp, const float* x64, u8* hcb) {
     constexpr size_t CWH = (size_t)(NLAY + 1) * LW;
     const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31, sm = blockIdx.x, u = lane & 7, nr = nt * 4;
     float *xs = (float*)hcb, *xl = xs + NC * 128;
@@ -399,10 +406,10 @@ __device__ __forceinline__ void head_scrN(const u8* mw, const u8* m4, const u8* 
     }
     for (int j = 0; j < NC; j++) for (int r = tid; r < nr; r += NT) logits[j * lstr + (size_t)t0 * 4 + r] = __int_as_float(0xff800000);
     __syncthreads();
-    hsN_a<NC>(m4, SB, sbs, G1, t0, nt, x64, xs, xl);
+    hsN_a<NC, B5>(m4, m1, SB, sbs, G1, t0, nt, x64, xs, xl);
     hs_sync(A0 + OC + 16 * E4, nsm, err, NLAY);
-    // ---- B: por coluna, as minhas linhas com hi >= L1 ganham o 5o bit
-    for (int j = 0; j < NC; j++) {
+    // ---- B: por coluna, as minhas linhas com hi >= L1 ganham o 5o bit (so greedy: no sampling o passo A ja tem 5 bits)
+    for (int j = 0; j < (B5 ? 0 : NC); j++) {
         const float L1 = hs_kth(G1 + j * HS_GV, nsm * NWP, 1, hist, shv);
         if (tid == 0) { *nl = 0; Ls[j] = L1; }
         __syncthreads();
@@ -443,10 +450,10 @@ __device__ __forceinline__ void head_scrN(const u8* mw, const u8* m4, const u8* 
         if (lane == 0) G2[j * HS_GV + sm * NWP + wid] = wm2;
         __syncthreads();   // own / nl da proxima coluna
     }
-    hs_sync(A0 + OC + 16 * E5, nsm, err, NLAY);
-    // ---- C: por coluna, a lista global das linhas com hi >= L
+    if (!B5) hs_sync(A0 + OC + 16 * E5, nsm, err, NLAY);
+    // ---- C: por coluna, a lista global das linhas com hi >= L (L = o k'-esimo maior lo)
     for (int j = 0; j < NC; j++) {
-        const float Lk = fmaxf(Ls[j], hs_kth(G2 + j * HS_GV, nsm * NWP, 1, hist, shv));
+        const float Lk = B5 ? hs_kth(G1 + j * HS_GV, nsm * NWP, kp, hist, shv) : fmaxf(Ls[j], hs_kth(G2 + j * HS_GV, nsm * NWP, 1, hist, shv));
         const float2* sbj = SB + j * sbs + (size_t)t0 * 4;
         u32* cnt = A0 + j * CWH + OG2;
         int* cj = cand + j * HS_CAP;
@@ -488,7 +495,7 @@ __device__ __forceinline__ void head_scrN(const u8* mw, const u8* m4, const u8* 
     if (sm == 0 && tid == 0) { err[1] = tot; err[2] = bad; }
 }
 
-template <int NC>
+template <int NC, bool B5>
 __device__ __forceinline__ void hscrN_body(const Cfg& C) {
     extern __shared__ __align__(16) u8 smem[];
     constexpr size_t CWH = (size_t)(NLAY + 1) * LW;
@@ -499,16 +506,22 @@ __device__ __forceinline__ void hscrN_body(const Cfg& C) {
     for (int i = tid; i < NC * 2048; i += NT) { const int j = i >> 11, e = i & 2047; x64[j * HX + (e >> 8) * 260 + (e & 255)] = __ldcg((const float*)(A0 + j * CWH + OA) + e); }
     __syncthreads();
     const int t0 = (int)((long long)sm * C.nht / nsm), nt_ = (int)((long long)(sm + 1) * C.nht / nsm) - t0;
-    head_scrN<NC>((const u8*)__ldcg(&lp->mw), (const u8*)__ldcg(&lp->mb), (const u8*)__ldcg(&lp->st), C.scr, C.logits, (size_t)C.zs, A0, C.err,
-                  t0, nt_, nsm, (int)C.nht, x64, hcb);
+    head_scrN<NC, B5>((const u8*)__ldcg(&lp->mw), (const u8*)__ldcg(&lp->mb), (const u8*)__ldcg(&lp->st), C.scr, C.logits, (size_t)C.zs, A0, C.err,
+                      t0, nt_, nsm, (int)C.nht, B5 ? C.flags >> 16 : 1, x64, hcb);
     if (C.tl && tid == 0) C.tl[((size_t)sm * (NLAY + 1) + NLAY) * NST + 6] = (u32)gt();
 }
-// s6/head.rs: HeadScr::launch_v. Cfg: acc = coluna 0, scr = hv, logits = coluna 0 com passo zs floats por coluna.
-extern "C" __global__ void __launch_bounds__(NT, 1) s6_hscr_v2(Cfg C) { hscrN_body<2>(C); }
-extern "C" __global__ void __launch_bounds__(NT, 1) s6_hscr_v3(Cfg C) { hscrN_body<3>(C); }
-extern "C" __global__ void __launch_bounds__(NT, 1) s6_hscr_v4(Cfg C) { hscrN_body<4>(C); }
-extern "C" __global__ void __launch_bounds__(NT, 1) s6_hscr_v6(Cfg C) { hscrN_body<6>(C); }
-extern "C" __global__ void __launch_bounds__(NT, 1) s6_hscr_v8(Cfg C) { hscrN_body<8>(C); }
+// s6/head.rs: HeadScr::launch_v. Cfg: acc = coluna 0, scr = hv, logits = coluna 0 com passo zs floats por coluna; no
+// s6_hscr5_v{nc}, k' em flags >> 16.
+extern "C" __global__ void __launch_bounds__(NT, 1) s6_hscr_v2(Cfg C) { hscrN_body<2, false>(C); }
+extern "C" __global__ void __launch_bounds__(NT, 1) s6_hscr_v3(Cfg C) { hscrN_body<3, false>(C); }
+extern "C" __global__ void __launch_bounds__(NT, 1) s6_hscr_v4(Cfg C) { hscrN_body<4, false>(C); }
+extern "C" __global__ void __launch_bounds__(NT, 1) s6_hscr_v6(Cfg C) { hscrN_body<6, false>(C); }
+extern "C" __global__ void __launch_bounds__(NT, 1) s6_hscr_v8(Cfg C) { hscrN_body<8, false>(C); }
+extern "C" __global__ void __launch_bounds__(NT, 1) s6_hscr5_v2(Cfg C) { hscrN_body<2, true>(C); }
+extern "C" __global__ void __launch_bounds__(NT, 1) s6_hscr5_v3(Cfg C) { hscrN_body<3, true>(C); }
+extern "C" __global__ void __launch_bounds__(NT, 1) s6_hscr5_v4(Cfg C) { hscrN_body<4, true>(C); }
+extern "C" __global__ void __launch_bounds__(NT, 1) s6_hscr5_v6(Cfg C) { hscrN_body<6, true>(C); }
+extern "C" __global__ void __launch_bounds__(NT, 1) s6_hscr5_v8(Cfg C) { hscrN_body<8, true>(C); }
 
 // A cabeca inteira fora do s6_run (logits pedidos depois de um passo com triagem: `Model::logits`, o sampling do host):
 // mesma particao e mesma conta do s6_run, x = o `a` da camada NLAY que ficou em acc + OA. Grade nsm x NT.

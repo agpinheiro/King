@@ -1233,7 +1233,6 @@ __device__ __noinline__ void moe_nc(const Cfg& C, const LP* lp, u32* A_, u8* hcb
 // KQ: KV q4_0 (kvq4.cuh), mais duas (s6_run_q4 / s6_run_long_q4); a f16 compila como antes.
 template <bool LG, bool KQ, int NC = 1>
 __device__ __forceinline__ void s6_body(const Cfg& C) {
-    static_assert(NC == 1 || LG || !KQ, "NC > 1: caminho curto so com KV f16; o longo com f16 ou q4_0");
     extern __shared__ __align__(16) u8 smem[];
     u8* hcb = smem; float* xp = (float*)(smem + HCB); float* x64 = xp + 2048; u8* xi8 = (u8*)(x64 + 2176);
     float* lo = (float*)(xi8 + 2720); float* ms = lo + 272; u32* tls = (u32*)(ms + 1152); u8* xq8 = (u8*)(tls + (NLAY + 1) * NST);
@@ -1907,7 +1906,7 @@ __device__ __forceinline__ void s6_body(const Cfg& C) {
                         for (int j = 0; j < NC; j++) red_s64((u64*)(A_ + j * CW + OY) + t * 32 + lane, fx(v[j] * rs[j])); }
                     __syncthreads(); stage(L, 1, 1);   // scratch consumido: hc_up do MoE
                 } else {   // ---------------- atencao, NC colunas: a coluna j esta na posicao pos + j
-                    // curto (KV f16): scores / softmax / P*V das n + j posicoes aqui; longo (f16 ou q4_0): o attn_gqa (e o QSA) de
+                    // curto (f16 ou q4_0): scores / softmax / P*V das n + j posicoes aqui; longo (f16 ou q4_0): o attn_gqa (e o QSA) de
                     // cada coluna em sequencia, com a regiao de acumuladores da coluna e um scr por coluna (SJ: sx + (j - 1) zs)
                     const int kvh = g >> 3;
                     auto SJ = [&](int j) { return j ? C.sx + (size_t)(j - 1) * (LG ? (size_t)C.zs : (size_t)1024) : C.scr; };
@@ -1969,12 +1968,20 @@ __device__ __forceinline__ void s6_body(const Cfg& C) {
                                 const bool w = c == 0 && (g & 7) == 0;
                                 q4_warp<8>(r, lane, w ? kv_nib(KB, C.max_ctx, kvh, pj) : nullptr, kv_sc(KB, C.max_ctx, kvh, pj));
 #pragma unroll
-                                for (int i = 0; i < 8; i++) k[lane * 8 + i] = r[i]; }
+                                for (int i = 0; i < 8; i++) k[lane * 8 + i] = r[i];
+                                if constexpr (!LG) { if (rot) {   // curto q4_0: o q da coluna rodado no lugar (o warp 1 do passo T = 1)
+                                    float* q = S + j * 256;
+#pragma unroll
+                                    for (int i = 0; i < 8; i++) r[i] = q[lane * 8 + i];
+                                    fwht_warp<8>(r, lane);
+#pragma unroll
+                                    for (int i = 0; i < 8; i++) q[lane * 8 + i] = r[i]; } } }
                             else if (wid >= 8 && wid < 8 + NC) { const int j = wid - 8; const u32 pj = pos + j; const float* VN = SJ(j) + 512 + kvh * 256;
                                 float r[2] = {__ldcg(VN + c * 64 + 2 * lane), __ldcg(VN + c * 64 + 2 * lane + 1)};
                                 if (rot) fwht_warp<2>(r, lane);
                                 const bool w = (g & 7) == 0;
-                                q4_warp<2>(r, lane, w ? kv_nib(VB, C.max_ctx, kvh, pj) + 32 * c : nullptr, kv_sc(VB, C.max_ctx, kvh, pj) + 2 * c); }
+                                q4_warp<2>(r, lane, w ? kv_nib(VB, C.max_ctx, kvh, pj) + 32 * c : nullptr, kv_sc(VB, C.max_ctx, kvh, pj) + 2 * c);
+                                if constexpr (!LG) { S[4096 + j * 64 + 2 * lane] = r[0]; S[4096 + j * 64 + 2 * lane + 1] = r[1]; } }   // curto: o v novo como o cache guarda
                         }
                         if constexpr (LG) {   // o q pronto da minha cabeca (rodado com KV q4_0) para o attn_gqa_part das colunas: scr da coluna
                                               // + 1024 + 256 g (o espaco dos scores do caminho curto); visivel depois da barreira EKV
@@ -1999,6 +2006,25 @@ __device__ __forceinline__ void s6_body(const Cfg& C) {
                     for (int j = 0; j < NC; j++) {   // fase B: scores das n + j posicoes
                         const int nj = n + j, pj = (int)pos + j;
                         float* G3 = j ? C.sx + (NC - 1) * 1024 + ((j - 1) * 16 + g) * MAXP : C.scr + 1024 + g * MAXP;
+                        if constexpr (KQ) {   // q4_0: a conta do passo T = 1 na posicao pj (q e k novo rodados em S)
+                            const int qo = 32 * (lane >> 2) + 4 * (lane & 3);
+                            const float4 q0 = ld4(S + j * 256 + qo), q1 = ld4(S + j * 256 + qo + 16);
+                            const float sk = dot44(ld4(S + 2048 + j * 256 + qo), q0) + dot44(ld4(S + 2048 + j * 256 + qo + 16), q1);
+                            const unsigned char* KN4 = kv_nib(PTR(void*, st), C.max_ctx, kvh, 0); const __half* KS4 = kv_sc(PTR(void*, st), C.max_ctx, kvh, 0);
+                            for (int m = wid; 4 * m + c < nj; m += 4 * NWP) {
+                                unsigned v[4]; unsigned short dv[4];
+#pragma unroll
+                                for (int b = 0; b < 4; b++) { const size_t i = 4 * (m + b * NWP) + c < nj ? 4 * (m + b * NWP) + c : pj;
+                                    v[b] = __ldcs((const unsigned*)(KN4 + i * 128) + lane); dv[b] = __ldcs((const unsigned short*)KS4 + i * 8 + (lane >> 2)); }
+#pragma unroll
+                                for (int b = 0; b < 4; b++) { const int i = 4 * (m + b * NWP) + c;
+                                    if (i < nj) {
+                                        const float kk[8] = {q4n(v[b], 0), q4n(v[b], 8), q4n(v[b], 16), q4n(v[b], 24), q4n(v[b], 4), q4n(v[b], 12), q4n(v[b], 20), q4n(v[b], 28)};
+                                        float s = dot8(kk, q0, q1) * __half2float(__ushort_as_half(dv[b]));
+                                        s = wsum(i == pj ? sk : s); if (lane == 0) G3[i] = s * 0.0625f; } }
+                            }
+                            continue;
+                        }
                         const float4 q0 = ld4(S + j * 256 + lane * 8), q1 = ld4(S + j * 256 + lane * 8 + 4);
                         const float sk = dot44(ld4(S + 2048 + j * 256 + lane * 8), q0) + dot44(ld4(S + 2048 + j * 256 + lane * 8 + 4), q1);
                         for (int m = wid; 4 * m + c < nj; m += 4 * NWP) {
@@ -2037,6 +2063,39 @@ __device__ __forceinline__ void s6_body(const Cfg& C) {
                             for (int i = 0; i < MAXP / NT; i++) if (i * NT + tid < nj) pr[i * NT + tid] = s[i] * z;
                         }
                         __syncthreads();
+                        if constexpr (KQ) {   // q4_0: o P*V do passo T = 1 na posicao pj; a celula pj vem da smem (S + 4096 + 64 j)
+                            float a8[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+                            const int sub = lane >> 3, l7 = lane & 7, do_ = 32 * (l7 >> 2) + 4 * (l7 & 3);
+                            const unsigned char* VN4 = kv_nib(PTR(void*, cst), C.max_ctx, kvh, 0) + 32 * c + 4 * l7; const __half* VS4 = kv_sc(PTR(void*, cst), C.max_ctx, kvh, 0) + 2 * c + (l7 >> 2);
+                            const float* vn = S + 4096 + j * 64 + do_;
+                            for (int r = wid; 4 * r < nj; r += 4 * NWP) {
+                                unsigned v[4]; unsigned short dv[4];
+#pragma unroll
+                                for (int b = 0; b < 4; b++) { const int i = 4 * (r + b * NWP) + sub; const size_t ii = i < nj ? i : pj;
+                                    v[b] = __ldcs((const unsigned*)(VN4 + ii * 128)); dv[b] = __ldcs((const unsigned short*)VS4 + ii * 8); }
+#pragma unroll
+                                for (int b = 0; b < 4; b++) { const int i = 4 * (r + b * NWP) + sub; const float p = i < nj ? pr[i < nj ? i : 0] : 0.f; const bool nw = i == pj;
+                                    const float pd = p * __half2float(__ushort_as_half(dv[b]));
+#pragma unroll
+                                    for (int k = 0; k < 4; k++) { a8[k] = nw ? FMA(p, vn[k], a8[k]) : FMA(pd, q4n(v[b], 8 * k), a8[k]); a8[4 + k] = nw ? FMA(p, vn[16 + k], a8[4 + k]) : FMA(pd, q4n(v[b], 8 * k + 4), a8[4 + k]); } }
+                            }
+#pragma unroll
+                            for (int k = 0; k < 8; k++) { a8[k] += __shfl_xor_sync(0xffffffffu, a8[k], 8); a8[k] += __shfl_xor_sync(0xffffffffu, a8[k], 16); }
+                            if (lane < 8)
+#pragma unroll
+                                for (int k = 0; k < 4; k++) { pa[wid * 64 + do_ + k] = a8[k]; pa[wid * 64 + do_ + 16 + k] = a8[4 + k]; }
+                            __syncthreads();
+                            float* o = S + 5120 + j * 64;
+                            if (tid < 64) { float v = 0.f; for (int w = 0; w < NWP; w++) v += pa[w * 64 + tid]; o[tid] = v; }
+                            if (rot) {   // desfaz a rotacao de V nas minhas 64 dims antes do gate
+                                __syncthreads();
+                                if (wid == 0) { float r2[2] = {o[2 * lane], o[2 * lane + 1]}; fwht_warp<2>(r2, lane); o[2 * lane] = r2[0]; o[2 * lane + 1] = r2[1]; }
+                                __syncthreads();
+                            }
+                            if (tid < 64) o[tid] = o[tid] * sig(S[4608 + j * 64 + tid]);
+                            __syncthreads();
+                            continue;
+                        }
                         {   // o[minhas 64 dims] = sum_i p_i V[i]; a celula pos + j vem da smem
                             float a8[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
                             const int sub = lane >> 3, d8 = (lane & 7) * 8; const __half* vb = V16 + c * 64 + d8; const float* vn = S + 4096 + j * 64 + d8;
@@ -2158,6 +2217,12 @@ extern "C" __global__ void __launch_bounds__(NT, 1) s6_run3(Cfg C) { s6_body<fal
 extern "C" __global__ void __launch_bounds__(NT, 1) s6_run4(Cfg C) { s6_body<false, false, 4>(C); }
 extern "C" __global__ void __launch_bounds__(NT, 1) s6_run6(Cfg C) { s6_body<false, false, 6>(C); }
 extern "C" __global__ void __launch_bounds__(NT, 1) s6_run8(Cfg C) { s6_body<false, false, 8>(C); }
+// caminho curto (pos + NC <= MAXP) com KV q4_0: as contas do s6_run_q4 coluna a coluna
+extern "C" __global__ void __launch_bounds__(NT, 1) s6_run_q4_2(Cfg C) { s6_body<false, true, 2>(C); }
+extern "C" __global__ void __launch_bounds__(NT, 1) s6_run_q4_3(Cfg C) { s6_body<false, true, 3>(C); }
+extern "C" __global__ void __launch_bounds__(NT, 1) s6_run_q4_4(Cfg C) { s6_body<false, true, 4>(C); }
+extern "C" __global__ void __launch_bounds__(NT, 1) s6_run_q4_6(Cfg C) { s6_body<false, true, 6>(C); }
+extern "C" __global__ void __launch_bounds__(NT, 1) s6_run_q4_8(Cfg C) { s6_body<false, true, 8>(C); }
 // caminho longo (pos >= MAXP), KV f16 e q4_0
 extern "C" __global__ void __launch_bounds__(NT, 1) s6_run_long2(Cfg C) { s6_body<true, false, 2>(C); }
 extern "C" __global__ void __launch_bounds__(NT, 1) s6_run_long3(Cfg C) { s6_body<true, false, 3>(C); }

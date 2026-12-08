@@ -585,7 +585,7 @@ hi<|im_end|>
         bos: meta("tokenizer.ggml.bos_token_id").and_then(GV::as_u64).map_or(String::new(), |b| tok.decode(&[b as u32])),
         eos: tok.decode(&[eos]),
     });
-    // KING_SPEC=1: decodificacao especulativa (f16 em qualquer posicao, q4_0 so acima de 2048; um bloco que cruzaria 2048 vira T = 1)
+    // KING_SPEC=1: decodificacao especulativa (f16 e q4_0 em qualquer posicao; um bloco que cruzaria 2048 vira T = 1)
     // Configuracao que nao sabe verificar T colunas (p. ex. QR_S6_NSM < 82 na 3090): avisa e fica no T = 1, nunca falha o pedido
     let spec_ok = std::env::var("KING_SPEC").is_ok_and(|v| v == "1") && match m.verify_supported() {
         Ok(()) => true,

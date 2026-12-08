@@ -701,7 +701,7 @@ volta a ser interessante se V(4) cair para perto do projetado (9 ms): ai 2 aceit
 
 **VRAM.** A verificacao custa 47 MiB de buffers em ctx 32768 (48 em 262144) mais 20 KiB do anel salvo; o lookup e so RAM. `king-server` padrao (q4_0, ctx 32768) com `KING_SPEC=1`: 3211 MiB livres (nvidia-smi, desktop ~880 MiB). Com `KING_DFLASH2`, +772 MiB (pesos int8, anel do gancho e a cabeca propria de 404 MiB): 2439 livres. **ctx 262144 com `KING_SPEC=1`: 1867 MiB livres, acima dos 1,5 GiB**; ali o DFlash2 se desliga sozinho na carga (sobrariam 1113).
 
-**Servidor, prompts fundos** (`king-server`, q4_0, ctx 32768, 300 tokens; greedy, `temperature` 0,8 com `seed`, e o mesmo pedido de novo pelo cache de prompt): ids **identicos** ao `KING_SPEC=0` nos 12 pedidos, com e sem DFlash2. `deep-edit` 1,45x / 1,63x / 1,64x (258–292 t/s contra 178), `deep-explain` 0,99–1,00x, `deep-new` 1,02–1,03x; o `edit` curto (1,4k, abaixo de 2048 com q4_0) fica no T = 1. `tools/server-check.py` com `KING_SPEC=1`: verde, inclusive `special`.
+**Servidor, prompts fundos** (`king-server`, q4_0, ctx 32768, 300 tokens; greedy, `temperature` 0,8 com `seed`, e o mesmo pedido de novo pelo cache de prompt): ids **identicos** ao `KING_SPEC=0` nos 12 pedidos, com e sem DFlash2. `deep-edit` 1,45x / 1,63x / 1,64x (258–292 t/s contra 178), `deep-explain` 0,99–1,00x, `deep-new` 1,02–1,03x; o `edit` curto (1,4k, abaixo de 2048 com q4_0) fica no T = 1. (Desde a branch `ke-sub2k` o caminho curto tambem verifica com q4_0: ver "Verificacao abaixo de 2048 com KV q4_0".) `tools/server-check.py` com `KING_SPEC=1`: verde, inclusive `special`.
 
 **Contexto longo (M4).** As colunas do caminho longo rodam `attn_gqa` (flash-decoding) uma depois da outra, cada uma com
 uma copia propria do scratch (`Cfg::sx + (j - 1) zs`, zs = tamanho do scr), linhas IX e contador OCG por coluna, fase A
@@ -1725,6 +1725,71 @@ python tools/spec/ab_report.py logs/conf/ab-old-code-1 logs/conf/ab-new-code-1 l
 KING_DFLASH2=E:/models/Qwen4-35B-A3B-Dflash2 KING_GPU_LOCK=E:/DEV/King/logs/gpu.lock sh tools/gpulock.sh \
   target/release/examples/king --kv q4_0 --ctx 32768 -n 800 --spec --temp 0.8 --seeds 7,1,2 --prompt logs/k6/prompts/code-rs10k.txt
 ```
+
+### Verificacao abaixo de 2048 com KV q4_0 (2026-12-08, branch `ke-sub2k`): **chat curto de 1,02-1,09x para 1,15-1,35x, bit a bit**
+
+**A trava.** Com KV q4_0 (o padrao do `king-server`) a especulacao so valia a partir da posicao 2048. Nao era limite de
+numerica nem do QSA: o caminho curto das colunas (`s6_body<LG = false, KQ, NC>`, scores e softmax em registradores ate
+`MAXP` = 2048) so tinha sido escrito para f16. A Fase 1 (M4) fez o longo com f16 e q4_0 e deixou o curto q4_0 de fora:
+um `static_assert(NC == 1 || LG || !KQ)` no `s6.cu`, e o `s6.rs` so carregava `s6_run{NC}` sem q4_0 (`fv[n] = None`),
+entao `spec_fits` dava falso em toda posicao < 2048 e o passo virava T = 1. Num pedido de chat curto isso e quase todo
+o pedido: 2017 de 2400 passos T = 1 (abaixo). O QSA nao entra: abaixo de 2048 ele so grava o anel e os pools depois
+do lancamento (`s6_idx` por coluna, o mesmo de f16), e o KV q4_0 nao muda isso.
+
+**O que entrou** (`s6.cu`, so instancias novas `s6_run_q4_{2,3,4,6,8}`; `s6.rs` as carrega no lugar de `s6_run{NC}`
+quando o KV e q4_0). A fase A das colunas ja gravava K/V q4_0 no cache (era compartilhada com o longo). Faltava, com as
+contas do `s6_run_q4` na posicao pos + j de cada coluna:
+- fase A: com rotacao, o q da coluna rodado no lugar (`fwht_warp<8>` no mesmo warp que quantiza o K dela; no T = 1 e o
+  warp 1) e o v novo como o cache o guarda (rodado, quantizado e dequantizado) em `S + 4096 + 64 j`;
+- fase B: scores sobre os nibbles + escala f16 (`dot8 * d`), a posicao pos + j pelo k dequantizado da smem, as celulas
+  pos .. pos + j - 1 das colunas anteriores pelo cache (como o T = 1 as leria);
+- P*V q4_0 (8 lanes x 4 B por posicao, a celula nova da smem) e a volta da rotacao de V (`fwht_warp<2>`) antes do gate.
+Um bloco que cruzaria 2048 (pos < 2048 < pos + T) continua recusado (`spec_fits`), como com f16.
+
+**Custo para o resto: nenhum.** O SASS de todas as instancias que ja existiam (T = 1 curto e longo, f16 e q4_0, e as
+de colunas) e identico ao do `main` 140d075 (`cuobjdump -sass`, sem os enderecos); REG/STACK iguais. As novas: REG 128, STACK 688 /
+696 / 728 / 768 / 728 (T = 2 / 3 / 4 / 6 / 8), na faixa das `s6_run{NC}` f16 (656 a 744).
+
+**Bit a bit** (`QR_VERIFY_EXACT=1 king --kv q4_0 --ctx 32768 --vcheck ...`, QSA ligado): 0 ids e 0 entradas da cabeca
+diferentes, logits com |dif| 0,0000 em todas as colunas: prompt de 20 (T = 2, 4, 8, 480 passos), ~400, ~1400 e ~1800
+tokens (T = 2, 3, 4, 6, 8, 200 passos cada); rollback com `QR_VREJ=1` e `2` a ~1400 (T = 2, 4, 8), `bad_a` 0.
+`king --spec` com o DFlash2 e o lookup: os 2400 tokens identicos ao T = 1 nos 6 casos abaixo, greedy e T 0,8 semente 7.
+
+**V(T) curto q4_0** (mediana, ms, ctx 32768; o T = 1 no mesmo processo):
+
+| prompt (posicoes) | T = 1 | V(2) | V(3) | V(4) | V(6) | V(8) |
+|---|---|---|---|---|---|---|
+| ~400 (400-600) | 4,924 | 8,469 | 9,988 | 11,475 | 14,573 | 17,048 |
+| ~1400 (1400-1600) | 5,011 | 8,621 | 10,052 | 11,526 | 14,768 | 17,642 |
+| ~1800 (1800-2000) | 5,079 | 8,562 | 10,008 | 11,520 | 14,297 | 16,718 |
+
+Abaixo do fundo q4_0 (V(4) ~12,5 a 29k, abaixo) e quase plano na posicao: ate 2048 a atencao e uma parte pequena do passo.
+
+**Ponta a ponta** (`king --spec`, KV q4_0, ctx 32768, `KING_DFLASH2`, 2400 tokens, `QR_VERIFY_EXACT=1`; base = `main`
+140d075, mesma sessao, intercalado; o pedido "LRU cache com TTL em Python" com o template do server):
+
+| caso | T = 1 | base | esta branch | passos T = 1 (base -> branch) | DFlash2 (branch) |
+|---|---|---|---|---|---|
+| greedy, raciocinio off (prompt 54) | 195,6 | 204,8 (1,04x) | **260,8 (1,33x)** | 2025 -> 191 | 89 %, 3,45 tokens/passo |
+| greedy, raciocinio high (53) | 193,4 | 198,1 (1,02x) | **222,7 (1,15x)** | 2130 -> 915 | 83 %, 3,13 |
+| T 0,8 semente 7, off (`--chat off`) | 191,5 | 198,7 (1,06x) | **252,0 (1,32x)** | 2008 -> 194 | 88 %, 3,45 |
+| T 0,8 semente 7, high (`--chat high`) | 185,3 | 190,7 (1,03x) | **216,9 (1,17x)** | 2097 -> 838 | 83 %, 3,12 |
+| greedy, o texto cru (31 tokens, sem template) | 197,6 | 213,6 (1,09x) | **266,9 (1,35x)** | 2017 -> 285 | 87 %, 3,46 |
+
+(o `--chat` so vale no `--spec` amostrado; no greedy o template foi escrito no arquivo do prompt). Os passos que
+sobram em T = 1 no `off` sao a politica (sonda, rascunho que nao paga) e os blocos que cruzariam 2048. No `high` o
+raciocinio rende menos ao DFlash2 (83 %) e a politica fica mais no T = 1.
+
+**Acima de 2048 e o T = 1: iguais.** SASS identico; medido assim mesmo, intercalado: fundo (deep-edit 29k, q4_0) V(2) /
+V(4) / V(8) base 8,97 / 12,45 / 19,99 e 8,99 / 12,60 / 19,40, branch 8,85 / 12,15 / 18,73 e 8,98 / 12,52 / 19,31
+(ruido); T = 1 fundo 5,410 / 5,452 contra 5,412 / 5,434 ms; `--bench 300` curto, mediana 4887 / 4886 / 4877 contra
+4896 / 4885 / 4892 us.
+
+**Reproduzir** (sob `KING_GPU_LOCK=E:/DEV/King/logs/gpu.lock sh tools/gpulock.sh ...`, com KING_MODEL):
+- `QR_VERIFY_EXACT=1 king --kv q4_0 --ctx 32768 --prompt P --vcheck 2,3,4,6,8 -n 200` com P de ~400 / ~1400 / ~1800
+  tokens (prompt + n + 1 <= 2048: um bloco que cruza 2048 e erro no `verify`), e `QR_VREJ=1` / `2`.
+- `KING_DFLASH2=E:/models/Qwen4-35B-A3B-Dflash2 QR_VERIFY_EXACT=1 king --kv q4_0 --ctx 32768 --prompt P -n 2400 --spec`
+  (greedy, P com o template) e `--prompt MSG --chat off|high --temp 0.8 --seeds 7` (amostrado).
 
 ### Fase 2 — MTP n=1 greedy no `king` CLI (3–4 dias). **Primeiro marco útil.**
 

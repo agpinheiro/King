@@ -119,7 +119,16 @@ O King verifica até 8 tokens de rascunho numa única chamada do King Engine e a
 passo normal daria: a saída é a mesma, token por token, em greedy e com sampling (mesma semente). Há dois rascunhadores:
 a busca no contexto (lookup, só no host) e o drafter [DFlash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)
 (5 camadas em int8 e uma cabeça de lista curta, ~1,0 ms por rascunho; [detalhes](docs/dflash2-aceitacao.md)). A cada
-passo a política escolhe a fonte e quantos tokens rascunhar (0 a 3) pela confiança do drafter em cada token.
+passo a política escolhe a fonte, o tamanho do rascunho do DFlash2 (3, 5 ou 7 tokens, pela aceitação recente) e
+quantos tokens verificar (0 a 7) pela confiança do drafter em cada token. Vale em qualquer posição, com KV f16 ou q4_0.
+
+`king --spec` (2026-12-08, KV q4_0, ctx 32768, greedy, 800 tokens; tokens idênticos ao passo normal nos três):
+
+| prompt | contexto | passo normal | especulativo |
+|---|---|---|---|
+| código novo (Python) | 3,3k | 186,2 t/s | **246,1 t/s** (1,32×) |
+| código novo (Rust) | 11,6k | 184,7 t/s | 198,0 t/s (1,07×) |
+| chat curto | 26 tokens | 201,9 t/s | **227,0 t/s** (1,12×) |
 
 Sessão real no `king-server` (2026-12-07, KV q4_0, ctx 131072, T 0,8, raciocínio off, o contexto crescendo de um
 pedido para o outro):
@@ -130,7 +139,7 @@ pedido para o outro):
 | código novo | 10,6k | 6.755 | **231** | DFlash2 aceita 92 %, 3,52 tokens por verificação |
 | edição | 17k | 6.844 | **304** | lookup: 6,7 tokens por verificação |
 | texto | 24k | 760 | 160 | DFlash2 aceita 70 %; empata com o passo normal |
-| chat curto | < 2,4k | 2.407 | 199 | quase tudo abaixo da posição 2048, onde não há especulação com q4_0 |
+| chat curto | < 2,4k | 2.407 | 199 | quase tudo abaixo da posição 2048, onde ainda não havia especulação com q4_0 (hoje há: tabela acima) |
 
 Prompts de teste a ~29k de contexto (`tools/spec/srv.sh`, 1500 tokens, greedy; o passo normal faz ~181 t/s ali):
 
@@ -140,7 +149,7 @@ Prompts de teste a ~29k de contexto (`tools/spec/srv.sh`, 1500 tokens, greedy; o
 | código novo, raciocínio off / high | 224 / 218 |
 | explicação, raciocínio off / high | 192 / 212 |
 
-Em código o DFlash2 já acerta quase todo rascunho; o que limita é o rascunho de no máximo 3 tokens e o custo da
+Em código o DFlash2 acerta quase todo rascunho; com rascunhos de até 7 tokens, o que limita agora é o custo da
 verificação. Custo de uma verificação de T colunas, em ms (`king --vcheck`):
 
 | | T = 1 | V(2) | V(3) | V(4) | V(6) | V(8) |
@@ -279,6 +288,7 @@ $K --spec --prompt prompt.txt -n 400 --kv q4_0 --ctx 32768   # decodificacao esp
 | `KING_SPEC_CONF=0` | regra antiga de k do DFlash2 (aceitação média por posição), sem a confiança do drafter por token |
 | `KING_SPEC_DFORCE=1` | o DFlash2 em todo passo sem lookup longo, sem a política (só para medir; em raciocínio fica abaixo do passo normal) |
 | `KING_DFLASH2_HEAD=full` | cabeça do DFlash2 cheia (Q6_K inteiro, 404 MiB) em vez da lista curta de 49.422 tokens (94 MiB, 0,17 ms) |
+| `KING_SPEC_DK=7` | maior rascunho do DFlash2 (a política escolhe 3, 5 ou 7 até esse teto; `3` reproduz a regra anterior) |
 | `KING_DFLASH2_HOT=8192` | quantos tokens do contexto entram na lista curta da cabeça do DFlash2 (0 desliga) |
 | `QR_VERIFY_EXACT=1` | força a verificação com as contas do passo T = 1 (flag 128); hoje o caminho padrão também sai bit a bit |
 | `QR_VEPS=0,05` | `king --vcheck`: diferença de logit abaixo da qual uma troca de argmax conta como quase-empate |
@@ -463,9 +473,10 @@ t/s. Só os passos 1 e 2 dizem o número de verdade.
   no contexto e drafter DFlash2 nativo, com política por passo (`KING_SPEC=1`)
 - [x] Política por confiança do drafter (+7 a +13 % em texto novo), cabeça do DFlash2 de lista curta (−0,6 ms por
   rascunho) e sampling especulativo idêntico ao T = 1 com a mesma semente
-- [ ] Rascunhos mais longos quando o DFlash2 está confiante (em código ele aceita ~91 %, e o teto de 3 tokens limita)
-- [ ] Especulação abaixo da posição 2048 com KV q4_0
-- [ ] Prefill mais rápido (hoje ~3–4k t/s; GDN em chunks e lotes maiores)
+- [x] Especulação abaixo da posição 2048 com KV q4_0 (chat curto de 1,02–1,09× para 1,12–1,35× sobre o T = 1)
+- [x] Rascunhos de 3, 5 ou 7 tokens do DFlash2 pela aceitação recente (+1 a +6 % em código, +4 a +7 % em texto novo)
+- [ ] Prefill mais rápido: 4,4–4,9k t/s em 4k hoje, o QEngine chega a ~10k (experts, densos q8_0/q5_K e atenção são o
+  resto; [`docs/prefill-chunks.md`](docs/prefill-chunks.md))
 - [ ] Verificação mais barata: V(4) fundo em 12,50 ms; o degrau de ~1,7 ms ao entrar no modo de colunas está medido e
   decomposto ([`docs/mtp-plan.md`](docs/mtp-plan.md), Fases 1–1g)
 

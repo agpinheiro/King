@@ -13,6 +13,51 @@ Runner próprio em Rust + CUDA, sem runtime C++ no meio e sem crate de binding.
 O nome vem do King de *One Punch Man*: o "King Engine" é o barulho que o coração dele faz e que
 todo mundo confunde com poder. Aqui o motor existe de verdade.
 
+## Quick start
+
+**Requisitos**
+
+| | |
+|---|---|
+| GPU | RTX 3090 (24 GB, `sm_86`). O King Engine precisa de ≥ 65 SMs e a decodificação especulativa dos 82 da 3090 |
+| Driver | NVIDIA recente, com suporte a CUDA 13 |
+| [CUDA Toolkit 13.2](https://developer.nvidia.com/cuda-downloads) | o `build.rs` chama o `nvcc` |
+| [Rust stable](https://rustup.rs) | pelo rustup |
+| Compilador C++ | Windows: [Build Tools do Visual Studio](https://visualstudio.microsoft.com/visual-cpp-build-tools/) (MSVC); Linux: `gcc` |
+| RAM | 32 GB (a tabela PLE do modelo, 10,7 GiB, fica no host) |
+| Disco | ~33 GB para os modelos |
+
+**Modelos** (Hugging Face):
+
+- [unsloth/Qwen4-35B-A3B-GGUF, pasta `UD-IQ4_XS`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-IQ4_XS):
+  os dois shards, 32 GB. É o único arquivo suportado (veja [Uso](#uso)).
+- [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2): o drafter, 754 MB.
+  Opcional, para a decodificação especulativa. Os pesos não declaram licença; o King não os redistribui.
+
+**Passos**
+
+```sh
+git clone https://github.com/agpinheiro/King && cd King
+
+# modelos (pip install -U huggingface_hub)
+hf download unsloth/Qwen4-35B-A3B-GGUF --include "UD-IQ4_XS/*" --local-dir models
+hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir models/Qwen4-35B-A3B-Dflash2
+
+# configuração: copie o exemplo e ajuste no .env
+#   KING_MODEL=models/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf
+#   KING_CTX (32768 no exemplo; com KV q4_0 cabe bem mais, veja Contexto longo)
+#   para a especulativa: KING_SPEC=1 e KING_DFLASH2=models/Qwen4-35B-A3B-Dflash2
+cp .env.example .env
+
+# a primeira compilação leva ~10 min (kernels CUDA)
+cargo build --release -p king-server
+target/release/king-server
+```
+
+A web UI abre em `http://127.0.0.1:8090/`, e a API fala OpenAI (`/v1/chat/completions`) e Anthropic (`/v1/messages`),
+então o Claude Code e clientes OpenAI apontam direto para ela (veja [Servidor](#servidor)). A subida leva ~2 min (a
+tabela PLE vai para o cache de páginas) e recusa carregar sem 1,5 GiB de VRAM livre.
+
 ## Números
 
 Batch 1, decode greedy, 300 tokens, modelo `Qwen4-35B-A3B-UD-IQ4_XS` (2.640 MiB de pesos lidos por

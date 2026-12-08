@@ -175,7 +175,7 @@ pub(super) struct S6 { _m: Module, f: Function, fl: Function, fi: Function, fpoo
                       /// Cabeca com triagem (`s6/head.rs`); None = `QR_HEAD=full` ou sem espaco na smem
                       hs: Option<HeadScr>,
                       epoch: Cell<u32>, flags: i32, eps: f32, max_ctx: u32, nht: u32, ly: Layout,
-                      /// Verificacao de NC colunas: `s6_run{NC}` por NC (2, 3, 4, 6, 8; None com KV q4_0) e os buffers dela
+                      /// Verificacao de NC colunas: `s6_run{NC}` por NC (2, 3, 4, 6, 8; `s6_run_q4_{NC}` com KV q4_0) e os buffers dela
                       fv: [Option<Function>; NCMAX + 1], fvl: [Option<Function>; NCMAX + 1], scr_len: usize, vb: Option<VerBufs>, facc: Function, fcom: Function, fring: Function,
                       /// Verificacao sem commit: (posicao da coluna 0, colunas, rascunhos aceitos pelo s6_accept)
                       pend: Cell<Option<(usize, usize, usize)>>,
@@ -314,7 +314,7 @@ impl<'g> Model<'g> {
         let d_lp = upload(s, &lp).map_err(e)?;
         let kv0 = self.kv.iter().flatten().next().ok_or("S6: sem KV")?;
         let q4 = kv0.ty == KvType::Q4_0;   // s6_run*_q4: KV q4_0 (kvq4.cuh); F_ROT = 8 liga a rotacao de Hadamard
-        // verificacao de NC colunas: uma regiao de acumuladores por coluna; caminho curto so com KV f16, o longo com f16 e q4_0
+        // verificacao de NC colunas: uma regiao de acumuladores por coluna; caminhos curto e longo, KV f16 e q4_0
         let ver = std::env::var("QR_S6_VER").map_or(true, |v| v != "0");
         let scr_len = SCR_IX + if qsa { IXR + IXH + kv_ctx / 4 + 64 } else { 0 };
         let (acc, scr, dbg) = (DevBuf::new(if ver { NCMAX } else { 1 } * (NLAY + 1) * LW * 4).map_err(e)?, f32buf(scr_len)?, f32buf(NLAY * R_LEN)?);
@@ -329,7 +329,8 @@ impl<'g> Model<'g> {
         let (mut fv, mut fvl): ([Option<Function>; NCMAX + 1], [Option<Function>; NCMAX + 1]) = Default::default();
         let vb = if ver {
             for n in NCS {
-                if !q4 { let g = m.function(&format!("s6_run{n}")).map_err(e)?; g.set_max_dynamic_smem(ver_smem(n)).map_err(e)?; fv[n] = Some(g); }
+                let g = m.function(&if q4 { format!("s6_run_q4_{n}") } else { format!("s6_run{n}") }).map_err(e)?;
+                g.set_max_dynamic_smem(ver_smem(n)).map_err(e)?; fv[n] = Some(g);
                 let g = m.function(&if q4 { format!("s6_run_long_q4_{n}") } else { format!("s6_run_long{n}") }).map_err(e)?;
                 g.set_max_dynamic_smem(ver_smem(n)).map_err(e)?; fvl[n] = Some(g);
             }
@@ -350,7 +351,7 @@ impl<'g> Model<'g> {
         eprintln!("King Engine (S6): {} SMs ({NWK} donos + {} aux, {} com o shared expert); copias por colunas {} MiB; VRAM livre {} MiB; KV {:?}; flags {flags} (1 = linhas Q8_0 em int8, 2 = colunas, 4 = atrasos, 8 = rotacao, 16 = QSA, 128 = verificacao bit a bit); cabeca {}; verificacao {}",
                   ly.nsm, ly.nsm - NWK, ly.nsh(), cols.iter().map(|b| b.bytes).sum::<usize>() >> 20, free >> 20, kv0.ty,
                   if hs.is_some() { "com triagem (planos de 4 + 1 bits, 337 MiB)" } else { "cheia" },
-                  vb.as_ref().map_or("desligada (QR_S6_VER=0)".to_string(), |v| format!("de ate {NCMAX} colunas ({} MiB{})", (v.bytes() + (NCMAX - 1) * CW * 4) >> 20, if q4 { ", so acima de 2048 com KV q4_0" } else { "" })));
+                  vb.as_ref().map_or("desligada (QR_S6_VER=0)".to_string(), |v| format!("de ate {NCMAX} colunas ({} MiB)", (v.bytes() + (NCMAX - 1) * CW * 4) >> 20)));
         if free < MIN_FREE { return Err(format!("S6: sobram {} MiB de VRAM (tinha {} antes das copias por colunas); o minimo e 1536", free >> 20, free0 >> 20)); }
         Ok(S6 { _m: m, f, fl, fi, fpool, qsa, ix, lp: d_lp, acc, ctr0, err, scr, dbg, tl, _cols: cols, hs, epoch: Cell::new(0), flags, eps,
                 max_ctx: self.kv.iter().flatten().next().map_or(0, |k| k.max_ctx) as u32, nht: (fw.head_out.rows / 4) as u32, ly, fv, fvl, scr_len, vb, facc, fcom, fring, pend: Cell::new(None), hcol: Cell::new(0),
@@ -506,7 +507,8 @@ impl<'g> Model<'g> {
     /// deles o `s6_accept` aceitou (o rascunho j + 1 e aceito se o id da coluna j for ele, em sequencia).
     /// O estado fica PENDENTE: com a coluna 0 aplicada e as outras guardadas. `spec_commit(c)` (c <= a) aplica as c
     /// seguintes; qualquer outro passo antes disso faz `spec_commit(a)`. Id -1: o sorteio da coluna caiu para o host.
-    /// So caminho curto (posicao final <= S6_MAX_POS), KV f16, cabeca com triagem, x int8 nas linhas Q8_0.
+    /// Caminho curto (posicao final <= S6_MAX_POS) ou longo (pos >= S6_MAX_POS), KV f16 ou q4_0, cabeca com triagem, x int8
+    /// nas linhas Q8_0.
     pub fn verify(&mut self, toks: &[u32], samp: Option<&[crate::sampler::GpuSample]>) -> Res<(Vec<i32>, usize)> {
         self.spec_settle()?;
         let t0 = Instant::now();
@@ -516,12 +518,12 @@ impl<'g> Model<'g> {
         if fw.pending() { return Err("King Engine com um graph pendente do caminho rapido".into()); }
         if fw.s6.get().is_none() { let k = self.s6_build(fw)?; let _ = fw.s6.set(k); }
         let k = fw.s6.get().unwrap();
-        // caminho longo (pos >= S6_MAX_POS: attn_gqa + QSA por coluna) ou curto (pos + n <= S6_MAX_POS, KV f16); nunca cruzando
+        // caminho longo (pos >= S6_MAX_POS: attn_gqa + QSA por coluna) ou curto (pos + n <= S6_MAX_POS); nunca cruzando
         let long = pos >= S6_MAX_POS;
         if !long && pos + n > S6_MAX_POS { return Err(format!("verificacao de {pos} a {}: cruza S6_MAX_POS {S6_MAX_POS} (passo T = 1 ate la)", pos + n)); }
         if pos + n > k.max_ctx as usize { return Err(format!("verificacao ate a posicao {} passa do contexto {}", pos + n, k.max_ctx)); }
         let f = if long { &k.fvl } else { &k.fv }.get(n).and_then(|f| f.as_ref())
-            .ok_or(format!("verificacao de {n} colunas: s6_run{}{n} indisponivel (NC em {NCS:?}; o caminho curto so com KV f16)", if long { "_long" } else { "" }))?;
+            .ok_or(format!("verificacao de {n} colunas: s6_run{}{n} indisponivel (NC em {NCS:?})", if long { "_long" } else { "" }))?;
         let v = k.vb.as_ref().unwrap();
         if k.flags & 3 != 1 || k.ly.nsh() < NSH { return Err(format!("verificacao: precisa de QR_S6_X8R ligado, QR_S6_X8C desligado e {NSH} aux no shared expert")); }
         let h = k.hs.as_ref().ok_or("verificacao: precisa da cabeca com triagem (QR_HEAD=screen)")?;
@@ -667,8 +669,8 @@ impl<'g> Model<'g> {
         Ok(())
     }
 
-    /// Uma verificacao de `t` colunas cabe aqui: King Engine com a variante NC do caminho (curto: pos + t <= S6_MAX_POS, so KV
-    /// f16; longo: pos >= S6_MAX_POS, f16 ou q4_0) e dentro do contexto. Falso = o chamador faz o passo normal.
+    /// Uma verificacao de `t` colunas cabe aqui: King Engine com a variante NC do caminho (curto: pos + t <= S6_MAX_POS;
+    /// longo: pos >= S6_MAX_POS; KV f16 ou q4_0) e dentro do contexto. Falso = o chamador faz o passo normal.
     pub fn spec_fits(&self, t: usize) -> bool {
         let Some(fw) = self.fast.as_ref() else { return false };
         let pos = self.tokens.len();

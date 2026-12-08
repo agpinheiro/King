@@ -224,7 +224,7 @@ impl<'g> Model<'g> {
                 }
                 self.pf_layer(fw, &w, il, t, pos0, qsa)?;
             }
-            self.pmix(fw, &w, &fw.head_hc, t, true, w.c.ptr)?;
+            self.pmix(fw, &w, &fw.head_hc, t, true, w.c.ptr, self.hcq(fw, &w, &fw.head_hc.down) != 0)?;
             // logits pedidos (em grupos de 4 colunas) e o do ultimo token
             let (rows, hc) = (fw.head_out.rows, &fw.head_out);
             if let Some(f) = from {
@@ -290,11 +290,14 @@ impl<'g> Model<'g> {
 
     /// Matmul de T colunas: MMQ (quantiza x e multiplica em tensor cores) quando o tipo tem kernel, senao `gemv_t`.
     /// `y[c*m.rows + r]`; `perm4` como no `Mmq::mm`.
-    fn pmm(&self, fw: &FastW, w: &Ws, m: &FMat, x: u64, x_stride: usize, y: u64, t: usize, perm4: usize) -> Res<()> {
+    fn pmm(&self, fw: &FastW, w: &Ws, m: &FMat, x: u64, x_stride: usize, y: u64, t: usize, perm4: usize) -> Res<()> { self.pmm_q(fw, w, m, x, x_stride, y, t, perm4, false) }
+    /// `pre`: o y do MMQ ja foi quantizado (pelo post_norm; ver `hcq`).
+    #[allow(clippy::too_many_arguments)]
+    fn pmm_q(&self, fw: &FastW, w: &Ws, m: &FMat, x: u64, x_stride: usize, y: u64, t: usize, perm4: usize, pre: bool) -> Res<()> {
         let mq = fw.pf.get().unwrap().mq.as_ref();
         match (mq, &w.mmq) {
             (Some(mq), Some((yq, tmp))) if crate::mmq::supported(m.ty) && m.cols % 256 == 0 && m.cols <= MMQ_KMAX => {
-                mq.quant(&self.s, m.ty, x, x_stride, m.cols, t, t, yq.ptr, None, 0).map_err(e)?;
+                if !pre { mq.quant(&self.s, m.ty, x, x_stride, m.cols, t, t, yq.ptr, None, 0).map_err(e)?; }
                 mq.mm(&self.s, m.ty, m.buf.ptr, m.rows, m.cols, yq.ptr, t, y, m.rows, perm4, (tmp.ptr, MMQ_TMP)).map_err(e)
             }
             _ if perm4 != 0 => Err("pmm: perm4 sem MMQ".into()),
@@ -303,11 +306,23 @@ impl<'g> Model<'g> {
     }
 
     /// HC_MIX de T colunas (o `fhc_mix` do fast.rs com o hc_up fundido em grupos de 4).
-    fn pmix(&self, fw: &FastW, w: &Ws, hc: &FHc, t: usize, normed: bool, out: u64) -> Res<()> {
+    /// Buffer do MMQ onde o post_norm grava o xn ja quantizado para o hc_down `m` (bit a bit igual ao `mq.quant`), ou 0.
+    /// `QR_PF_HCQ=0` desliga.
+    fn hcq(&self, fw: &FastW, w: &Ws, m: &FMat) -> u64 {
+        match (fw.pf.get().unwrap().mq.as_ref(), &w.mmq) {
+            (Some(_), Some((yq, _))) if crate::mmq::supported(m.ty) && !crate::mmq::ds4(m.ty) && m.cols == R_LEN && m.cols <= MMQ_KMAX
+                && std::env::var("QR_PF_HCQ").map_or(true, |v| v != "0") => yq.ptr,
+            _ => 0,
+        }
+    }
+
+    /// `pre`: o xn ja veio quantizado do post_norm (`hcq`).
+    #[allow(clippy::too_many_arguments)]
+    fn pmix(&self, fw: &FastW, w: &Ws, hc: &FHc, t: usize, normed: bool, out: u64, pre: bool) -> Res<()> {
         let s = &self.s;
         if !normed { self.hcm.hc_norm_t(s, w.r.ptr, hc.norm.ptr, w.xn.ptr, t).map_err(e)?; }
         self.tick(w, 0)?;
-        self.pmm(fw, w, &hc.down, w.xn.ptr, R_LEN, w.li.ptr, t, 0)?;
+        self.pmm_q(fw, w, &hc.down, w.xn.ptr, R_LEN, w.li.ptr, t, 0, normed && pre)?;
         if hc.fused && w.mmq.is_some() && fw.pf.get().is_some_and(|k| k.mq.is_some()) {
             // MMQ: hc_split, hc_up (Q6_K permutado) com o hc_pre no fim do matmul (sem o gate na memoria; `QR_PF_HCE=0`
             // grava o gate, desfazendo a permutacao, e roda o hc_pre separado)
@@ -340,7 +355,7 @@ impl<'g> Model<'g> {
 
     fn pf_layer(&self, fw: &FastW, w: &Ws, il: usize, t: usize, pos0: usize, qsa: bool) -> Res<()> {
         let (s, lw, tt) = (&self.s, &fw.layers[il], w.t);
-        self.pmix(fw, w, &lw.hc[0], t, il != 0 && il != self.ple_il, w.a.ptr)?;
+        self.pmix(fw, w, &lw.hc[0], t, il != 0 && il != self.ple_il, w.a.ptr, self.hcq(fw, w, &lw.hc[0].down) != 0)?;
         if let (Some(h), true) = (self.hook.as_ref(), il >= 20 && il <= 36 && il % 4 == 0) { h.rows(s, w.a.ptr, t, pos0, (il - 20) / 4)?; }   // gancho do DFlash2
         let (bo, by) = (w.bb.ptr, Ws::at(&w.bb, tt * 4096));
         match &lw.mixer {
@@ -393,8 +408,9 @@ impl<'g> Model<'g> {
                 self.tick(w, 1)?;
             }
         }
-        self.hcm.hc_post_norm_t(s, w.y.ptr, w.r.ptr, w.inj.ptr, lw.hc[1].norm.ptr, w.xn.ptr, t).map_err(e)?;
-        self.pmix(fw, w, &lw.hc[1], t, true, w.a.ptr)?;
+        let q1 = self.hcq(fw, w, &lw.hc[1].down);
+        self.hcm.hc_post_norm_t(s, w.y.ptr, w.r.ptr, w.inj.ptr, lw.hc[1].norm.ptr, w.xn.ptr, q1, t).map_err(e)?;
+        self.pmix(fw, w, &lw.hc[1], t, true, w.a.ptr, q1 != 0)?;
         let rt = &lw.router;
         if rt.ty == GgmlType::F32 && rt.cols % 16 == 0 && std::env::var("QR_PF_SGEMM").map_or(true, |v| v != "0") {
             // roteador F32 (repacked = linha a linha) num GEMM f32 em tiles 64x64: o peso sai da DRAM uma vez por bloco
@@ -449,9 +465,12 @@ impl<'g> Model<'g> {
             _ => fw.fast.gemv_t_sw(s, m.ty, m.buf.ptr, w.sgu.ptr, 2 * N_FF, w.sh.ptr, m.rows, m.cols, t, true).map_err(e)?,
         }
         self.tick(w, 7)?;
-        let next = if il + 1 < N_LAYER { &fw.layers[il + 1].hc[0].norm } else { &fw.head_hc.norm };
+        let next = if il + 1 < N_LAYER { &fw.layers[il + 1].hc[0] } else { &fw.head_hc };
         let sgate = w.logits_r.ptr + (N_EXPERT * 4) as u64;
-        if il + 1 != self.ple_il { self.hcm.moe_post_norm_t(s, ed, w.wts.ptr, w.sh.ptr, sgate, N_ROUTER, w.r.ptr, w.inj.ptr, next.ptr, w.xn.ptr, t).map_err(e)?; }
+        if il + 1 != self.ple_il {
+            let q = self.hcq(fw, w, &next.down);
+            self.hcm.moe_post_norm_t(s, ed, w.wts.ptr, w.sh.ptr, sgate, N_ROUTER, w.r.ptr, w.inj.ptr, next.norm.ptr, w.xn.ptr, q, t).map_err(e)?;
+        }
         else {
             self.hcm.moe_out_t(s, ed, w.wts.ptr, w.sh.ptr, sgate, N_ROUTER, w.moe.ptr, w.ffn.ptr, t).map_err(e)?;
             self.hcm.hc_post_t(s, w.ffn.ptr, w.r.ptr, w.inj.ptr, w.r.ptr, t).map_err(e)?;

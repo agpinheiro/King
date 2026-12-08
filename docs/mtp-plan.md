@@ -1610,6 +1610,122 @@ para o `rowsm`; acelerar q/k a levou para v/z). Nao e o prefetch de q na L2, nem
 
 **Invariantes:** `s6.cu` e `s6.rs` iguais a `main` (so docs neste branch).
 
+### Politica: tamanho do rascunho do DFlash2 pela confianca (2026-12-07, branch `ke-k6`): **sim +3,7 % em codigo (+7 a +11 % nos trechos de 90 %+), 29k +1,0 %; A/B no server pendente**
+
+Objetivo: em codigo novo com aceitacao alta (sessao do usuario: 2,5k de contexto, 91 %, 3,55 tokens/passo, 243 t/s;
+10,6k, 92 %, 3,52, 231 t/s) a regra do `ke-conf` para em k = 3 porque o rascunho e sempre de 3. Deixar o rascunho crescer
+ate 7 quando o drafter esta seguro, sem perder nos casos de aceitacao baixa.
+
+**Aceitacao por slot.** Traco de coleta (`KING_SPEC_COLLECT=1 KING_SPEC_DK=7`, king-server, q4_0, raciocinio off, greedy e
+T 0,8). Os prompts sao novos (`tools/spec/mk_code.py`): um arquivo do repo com 2k a 10k tokens e um pedido de codigo novo,
+so codigo na resposta. P(aceita j | aceitou j - 1):
+
+| caso | ancoras | 1 | 2 | 3 | 4 | 5 | 6 | 7 | P(r >= 5) | P(r = 7) |
+|---|---|---|---|---|---|---|---|---|---|---|
+| code-py2k (3,3k) T 0 | 1493 | 0,90 | 0,87 | 0,86 | 0,85 | 0,84 | 0,83 | 0,80 | 0,48 | 0,32 |
+| code-py2k T 0,8 | 1496 | 0,90 | 0,87 | 0,85 | 0,85 | 0,83 | 0,84 | 0,79 | 0,47 | 0,31 |
+| code-rs4k (4,6k) T 0 | 1495 | 0,86 | 0,85 | 0,84 | 0,84 | 0,85 | 0,82 | 0,81 | 0,44 | 0,29 |
+| code-rs4k T 0,8 | 1493 | 0,90 | 0,86 | 0,86 | 0,86 | 0,83 | 0,83 | 0,83 | 0,47 | 0,32 |
+| code-rs6k (6,4k) T 0 | 1038 | 0,75 | 0,65 | 0,61 | 0,61 | 0,59 | 0,58 | 0,59 | 0,11 | 0,04 |
+| code-rs6k T 0,8 | 1292 | 0,77 | 0,70 | 0,68 | 0,65 | 0,62 | 0,68 | 0,67 | 0,15 | 0,07 |
+| code-rs10k (11,6k) T 0 | 1493 | 0,86 | 0,81 | 0,79 | 0,79 | 0,80 | 0,81 | 0,77 | 0,35 | 0,22 |
+| code-rs10k T 0,8 | 1497 | 0,85 | 0,83 | 0,83 | 0,80 | 0,81 | 0,78 | 0,81 | 0,38 | 0,24 |
+| todos | 11297 | 0,86 | 0,82 | 0,81 | 0,81 | 0,81 | 0,81 | 0,79 | 0,37 | 0,24 |
+
+- Em codigo, a aceitacao condicional e **plana do slot 1 ao 7**: o drafter nao piora no fundo do bloco. Um rascunho de 7
+  e aceito inteiro em ~1 de cada 4 passos.
+- **Dado p1, a calibracao e a mesma em todos os slots**: P(aceita | p1 >= 0,99) = 0,99-1,00 do slot 1 ao 7; no balde
+  0,8-0,9, 0,66-0,75. O que cai com o slot e a frequencia de p1 alto, nao a aceitacao dado p1.
+- A tabela P1_PRIOR passa a ter 7 linhas. As 2 do `ke-conf` foram refeitas com os 20 fluxos (12 antigos e 8 de codigo); as
+  5 novas saem so do traco de codigo.
+- Nestes prompts a aceitacao media e ~85 % por slot, abaixo dos 91-92 % da sessao do usuario. Nos trechos de 90-95 % o
+  ganho e maior (abaixo).
+
+**Custos** (q4_0, `king --vcheck 2,3,4,6,8 -n 240`; todos bit a bit com o T = 1):
+
+| | V(1) | V(2) | V(3) | V(4) | V(6) | V(8) |
+|---|---|---|---|---|---|---|
+| code-py2k (3,3k) | 5,33 | 8,77 | 10,41 | 12,05 | 15,48 | 18,32 |
+| code-rs10k (11,6k) | 5,41 | 8,83 | 10,43 | 12,13 | 15,42 | 18,50 |
+
+- Rascunho (`dflash_run --w int8 --head list --bench 500`, propose + observe): dk 3 **1,050 ms**, dk 5 **1,245**,
+  dk 7 **1,544**. Cada slot a mais custa ~0,12-0,15 ms.
+- V(8) - V(4) = 6,3 ms por 4 slots. Com lambda ~ 0,25 tok/ms, k = 7 paga quando os slots 5-7 rendem juntos mais de ~1,6
+  token esperado.
+
+**A regra (`spec.rs`, `pick_dk` e `plan_conf`; so host).**
+1. O tamanho do rascunho dsz em {3, 5, 7} e escolhido **antes** de rascunhar. O teto e `KING_SPEC_DK`, padrao 7 na regra
+   por confianca.
+   - A estimativa das aceitacoes do proximo rascunho e a media movel (DK_EMA = 0,5) das aceitacoes calibradas por slot
+     dos rascunhos anteriores.
+   - O slot alem do ultimo rascunhado repete o ultimo.
+2. dsz maximiza valor(melhor k ate dsz) - lambda * custo_rascunho(dsz). O valor e o mesmo do `ke-conf`,
+   E_k - lambda * V(k + 1). Em empate fica o menor.
+3. Depois de rascunhar, o k do passo sai como antes: confianca do proprio rascunho, k em {0} U KS ate dsz.
+4. O custo do rascunho e aprendido online por tamanho: media movel 0,1, prior 1,05 + 0,12 * (dsz - 3) ms. O portao de
+   rascunhar usa o custo do tamanho escolhido.
+5. `KING_SPEC_DK=3` prende o tamanho em 3, o que reproduz o `ke-conf`.
+6. A linha `especulativo:` do king-server agora mostra V(6) e V(8), quantos rascunhos de 3/5/7 houve e o custo medido de
+   cada tamanho.
+
+**Simulacao** (`tools/spec/sim_k6.py`, razao contra a regra do `main` = dk 3 fixo). Codigo com o V(T) de codigo; os 12
+fluxos do `ke-conf` (deep-new, deep-explain, chat, deep-edit a ~29k) com o V(T) fundo:
+
+| regra | codigo (geo) | code-py2k T 0 | code-rs10k T 0,8 | 29k (geo) | pior caso |
+|---|---|---|---|---|---|
+| **ema 0,5 (escolhida)** | **+3,7 %** | +6,5 % | +5,4 % | **+1,0 %** | 0,997 (chat T 0,8, deep-edit) |
+| dk 7 fixo | +2,4 % | +7,5 % | +3,4 % | -0,7 % | 0,948 (code-rs6k), 0,956 (chat, explain) |
+| oraculo (confianca do proprio passo) | +6,1 % | +9,6 % | +6,9 % | | |
+
+Por janela de 64 passos, agrupadas pela aceitacao que a regra do `main` teria nos slots 1-3 (`--win 64`):
+
+| aceitacao do `main` | < 0,70 | 0,70-0,80 | 0,80-0,85 | 0,85-0,90 | 0,90-0,95 | >= 0,95 |
+|---|---|---|---|---|---|---|
+| janelas | 21 | 36 | 26 | 33 | 26 | 22 |
+| ema 0,5 x `main` | +1,7 % | +1,0 % | +2,6 % | +4,8 % | **+7,4 %** | **+10,9 %** |
+
+O regime da sessao do usuario (91-92 %) cai nas duas ultimas colunas. O overhead do server (V(1) 6,28 e V(4) 13,83 na
+sessao, ~1-1,7 ms acima do vcheck) pesa igual em todo passo e favorece k maior: com V(1) 6,28 e +1,73 ms nos outros V, a
+faixa de 90-95 % sobe para ~+10 % no sim.
+
+**A/B no king-server e identidade: pendentes.** Os scripts estao prontos (`logs/k6/ab.sh`, rodadas 1 e 2
+intercaladas; `logs/k6/id.sh`), mas o `gpu.lock` compartilhado ficou preso (diretorio de 23:23:23 sem dono vivo, GPU
+ociosa) e nenhuma medida de GPU deste branch rodou depois do traco e do vcheck. Numeros de t/s do server ainda nao existem.
+
+**Descartado**
+- **dk 7 ou 5 fixo:** perde ate 5 % em code-rs6k, chat e deep-explain, onde a aceitacao baixa paga o rascunho longo a toa.
+- **Proximo tamanho pelo ultimo rascunho so, sem media:** chat -2,5 % no sim. EMA 0,3 e 0,7 ficaram abaixo de 0,5.
+- **Kernels de T = 5 e T = 7 (k = 4 e 6):** +0,1 % no sim; nao pagam o codigo.
+- **Calibracao propria por slot:** a curva por p1 e a mesma em todos os slots; as linhas novas so servem de prior.
+
+**Invariantes:** 0 warnings; `cargo test --release --workspace` verde.
+- `cargo test --release -p king-model --lib spec` tem 15 testes, 2 novos:
+  - `conf_dk_by_confidence`: p1 0,999 leva o tamanho de 3 a 7 e k a 7; p1 0,6 fica em 3; `KING_SPEC_DK=3` prende em 3.
+  - `conf_dk_cost_per_size`.
+- `conf_calibration_learns` ignora os 3 ultimos passos, porque no fim da sequencia o rascunho tem menos de 3 slots.
+- Verificacao, kernels e drafter iguais ao `main`.
+
+**Reproducao**
+```sh
+# prompts de codigo e traco de coleta (dk = 7, todo passo T = 1)
+python tools/spec/mk_code.py logs/k6/prompts
+KING_PROMPTS="logs/k6/prompts;E:/DEV/King/logs/at/prompts" KING_CASES=code-py2k,code-rs4k,code-rs6k,code-rs10k,new \
+KING_SPEC_COLLECT=1 KING_SPEC_DK=7 KING_SPEC_TRACE=logs/conf/trk6.txt KING_GPU_LOCK=E:/DEV/King/logs/gpu.lock \
+  sh tools/gpulock.sh sh tools/spec/srv.sh target/release/king-server.exe ck6 1500
+python tools/spec/slots.py logs/conf/ck6.json logs/conf/trk6.txt
+python tools/spec/sim_k6.py logs/conf/ck6.json logs/conf/trk6.txt --vt codigo --rules fix3,fix7,ema0.5,orac
+python tools/spec/sim_k6.py logs/conf/ck6.json logs/conf/trk6.txt --vt codigo --rules fix3,ema0.5 --win 64
+python tools/spec/sim_k6.py E:/DEV/King/logs/conf/collect1.json E:/DEV/King/logs/conf/trace1.txt --vt fundo --rules fix3,fix7,ema0.5
+# A/B intercalado: rodada impar antigo -> novo, par novo -> antigo; uma subida por binario e grupo (codigo; casos do ke-conf)
+KING_PROMPTS="logs/k6/prompts;E:/DEV/King/logs/at/prompts" KING_CASES=code-py2k,code-rs4k,code-rs6k,code-rs10k \
+KING_GPU_LOCK=E:/DEV/King/logs/gpu.lock sh tools/gpulock.sh sh tools/spec/srv.sh <king-server> ab-new-code-1 1500
+KING_GPU_LOCK=E:/DEV/King/logs/gpu.lock sh tools/gpulock.sh sh tools/spec/srv.sh <king-server> ab-new-deep-1 1500
+python tools/spec/ab_report.py logs/conf/ab-old-code-1 logs/conf/ab-new-code-1 logs/conf/ab-old-code-2 logs/conf/ab-new-code-2
+# identidade com o T = 1 (o king --spec confere token a token), greedy e amostrado
+KING_DFLASH2=E:/models/Qwen4-35B-A3B-Dflash2 KING_GPU_LOCK=E:/DEV/King/logs/gpu.lock sh tools/gpulock.sh \
+  target/release/examples/king --kv q4_0 --ctx 32768 -n 800 --spec --temp 0.8 --seeds 7,1,2 --prompt logs/k6/prompts/code-rs10k.txt
+```
+
 ### Fase 2 — MTP n=1 greedy no `king` CLI (3–4 dias). **Primeiro marco útil.**
 
 - Carregar o `blk.40` do GGUF principal. Q5_K por linhas usa o leitor que já existe. Os tensores lidos por colunas

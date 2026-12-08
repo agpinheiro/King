@@ -124,8 +124,10 @@ impl Spec {
         let mode = SrcMode::from_env()?;
         if mode == SrcMode::Dflash && dfl.is_none() { return Err("KING_SPEC_SRC=dflash sem o DFlash2 (KING_DFLASH2)".into()); }
         let dfl = if mode == SrcMode::Lookup { None } else { dfl };
-        // KING_SPEC_DK: tamanho do rascunho do DFlash2 (padrao 3; 7 para coletar o traco)
-        let dk = std::env::var("KING_SPEC_DK").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
+        // KING_SPEC_DK: o maior rascunho do DFlash2. Na regra por confianca (padrao) o tamanho e escolhido por passo em
+        // {3, 5, 7} ate ele (padrao 7); na regra antiga (KING_SPEC_CONF=0) e o tamanho fixo (padrao 3). 7 para coletar o traco.
+        let conf = std::env::var("KING_SPEC_CONF").map_or(true, |v| v != "0");
+        let dk = std::env::var("KING_SPEC_DK").ok().and_then(|v| v.parse().ok()).unwrap_or(if conf { 7 } else { 3 });
         let mut pol = Policy::new(Cost::from_env(), dfl.is_some(), dk);
         pol.collect = std::env::var("KING_SPEC_COLLECT").is_ok_and(|v| v == "1");
         pol.lookup = mode != SrcMode::Dflash;
@@ -168,7 +170,8 @@ impl Spec {
 
     /// Informa a politica: `a` aceitos (ou o que foi usado, se o chamador parou antes).
     pub fn learn(&mut self, p: &Plan, a: usize) {
-        let ms = if p.src == Src::Dflash { self.dfl.as_ref().map_or(0.0, |d| d.ms()) } else { 0.0 };
+        // o custo do rascunho tambem quando ele foi feito e o passo ficou no T = 1 (regra por confianca, k = 0)
+        let ms = if p.src == Src::Dflash || self.pol.drafted { self.dfl.as_ref().map_or(0.0, |d| d.ms()) } else { 0.0 };
         self.pol.learn(p, a, ms);
     }
 }

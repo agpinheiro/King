@@ -27,6 +27,8 @@ const N_FF: usize = 512;
 const R_LEN: usize = HC * N_EMBD;
 /// Linhas do `output.weight` por chunk no modo Streaming (~27 MiB de Q6_K).
 const HEAD_CHUNK: usize = 16384;
+/// Teto de colunas por bloco do prefill (`QR_PREFILL_T`, `set_prefill_t`); o padrao e 1024.
+pub const PREFILL_T_MAX: usize = 2048;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Mode { Resident, Streaming }
@@ -113,7 +115,7 @@ pub struct Model<'g> {
     pub router: std::rc::Rc<Cell<[f32; N_EXPERT]>>,
     /// `QR_VRAM=1`: (livre, pedido) da ultima marca de `vram_mark`.
     vmark: Cell<Option<(usize, usize)>>,
-    /// Colunas por bloco do prefill (`QR_PREFILL_T`, padrao e maximo 1024): o workspace e ~330 KiB por coluna.
+    /// Colunas por bloco do prefill (`QR_PREFILL_T`, padrao 1024, teto `PREFILL_T_MAX`): o workspace e ~330 KiB por coluna.
     pf_t: Cell<usize>,
     /// O retrato do estado (`save_state`, ~63 MiB) fica na RAM pinned em vez da VRAM (`QR_SNAP_HOST=1`).
     snap_host: Cell<bool>,
@@ -161,7 +163,7 @@ impl<'g> Model<'g> {
             gdn: (0..N_LAYER).map(|_| None).collect(), kv: (0..N_LAYER).map(|_| None).collect(),
             tokens: vec![], b: Bufs::new()?, max_ctx, hp, dev, s, min_free: Cell::new(usize::MAX), fast: None, timing: Default::default(), head_stale: Cell::new(false), hook: None, topk: Default::default(), router: std::rc::Rc::new(Cell::new([0.0; N_EXPERT])),
             vmark: Cell::new(None),
-            pf_t: Cell::new(std::env::var("QR_PREFILL_T").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1024).clamp(1, 1024)),
+            pf_t: Cell::new(std::env::var("QR_PREFILL_T").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1024).clamp(1, PREFILL_T_MAX)),
             snap_host: Cell::new(std::env::var("QR_SNAP_HOST").is_ok_and(|v| v == "1")),
         };
         m.vram_mark("contexto, modulos, PLE, buffers");
@@ -572,8 +574,8 @@ impl<'g> Model<'g> {
 
     /// Memoria livre da GPU em bytes.
     pub fn free_vram(&self) -> Res<usize> { Ok(self.dev.mem_info().map_err(e)?.0) }
-    /// Colunas por bloco do prefill (1..=1024); menos = workspace menor e prefill mais lento.
-    pub fn set_prefill_t(&self, t: usize) { self.pf_t.set(t.clamp(1, 1024)); }
+    /// Colunas por bloco do prefill (1..=PREFILL_T_MAX); menos = workspace menor e prefill mais lento.
+    pub fn set_prefill_t(&self, t: usize) { self.pf_t.set(t.clamp(1, PREFILL_T_MAX)); }
     pub fn prefill_t(&self) -> usize { self.pf_t.get() }
     /// Retrato do estado na RAM pinned (vale no proximo `save_state`): ~63 MiB de VRAM a menos, alguns ms por restauracao.
     pub fn set_snap_host(&self, on: bool) { self.snap_host.set(on); }

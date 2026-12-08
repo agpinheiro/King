@@ -58,7 +58,7 @@ fn main() -> Result<(), String> {
     let mut seeds: Vec<u64> = vec![7];
     let mut chat = None::<String>;
     let mut mkdiff = None::<String>;
-    let (mut pfcheck, mut pfbench, mut pflen) = (None::<String>, None::<String>, vec![1024usize]);
+    let (mut pfcheck, mut pfbench, mut pflen, mut pfprefix) = (None::<String>, None::<String>, vec![1024usize], 0usize);
     while let Some(k) = a.next() {
         let mut v = || a.next().ok_or(format!("{k} precisa de valor"));
         match k.as_str() {
@@ -83,6 +83,7 @@ fn main() -> Result<(), String> {
             "--chat" => chat = Some(v()?),
             "--seeds" => seeds = v()?.split(',').map(|x| x.parse().map_err(|_| "--seeds".to_string())).collect::<Result<_, _>>()?,
             "--vcheck" => vcheck = v()?.split(',').map(|x| x.parse().map_err(|_| "--vcheck".to_string())).collect::<Result<_, _>>()?,
+            "--pfprefix" => pfprefix = v()?.parse().map_err(|_| "--pfprefix")?,
             "--pflen" => pflen = v()?.split(',').map(|x| x.parse().map_err(|_| "--pflen".to_string())).collect::<Result<_, _>>()?,
             // SAFETY: ainda single-thread (nada foi lancado); o Model le QR_KV ao criar os caches.
             "--kv" => unsafe { std::env::set_var("QR_KV", v()?) },
@@ -164,15 +165,17 @@ fn main() -> Result<(), String> {
     }
 
     if let Some(path) = pfbench {
-        // velocidade do prefill: `--pflen` tokens do arquivo, uma vez para aquecer e outra medida
+        // velocidade do prefill: `--pflen` tokens do arquivo, uma vez para aquecer e outra medida. `--pfprefix N`: como numa
+        // sessao, os N primeiros tokens entram antes (fora da medida) e o prefill medido e o dos `--pflen` seguintes.
         let text = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
         let text: String = text.chars().filter(|&c| c as u32 != 13).collect();
         let all = tok.encode(&text, true);
         for &pflen in &pflen {
-        if all.len() < pflen || pflen > ctx { return Err(format!("{} tokens no arquivo, --pflen {pflen}, ctx {ctx}", all.len())); }
-        let p = &all[..pflen];
+        if all.len() < pfprefix + pflen || pfprefix + pflen > ctx { return Err(format!("{} tokens no arquivo, --pfprefix {pfprefix} + --pflen {pflen}, ctx {ctx}", all.len())); }
+        let p = &all[pfprefix..pfprefix + pflen];
         for run in 0..2 {
             m.reset()?;
+            if pfprefix > 0 { m.prefill(&all[..pfprefix], None, &mut |_, _| Ok(()))?; }
             let (id, st) = m.prefill(p, None, &mut |_, _| Ok(()))?;
             println!("prefill {} tokens (T = {}): {:.3} s = {:.1} t/s  workspace {:.1} MiB  argmax {id}{}", st.tokens, st.chunk, st.secs, st.tokens as f64 / st.secs,
                      st.ws_bytes as f64 / 1048576.0, if run == 0 { "  (aquecimento)" } else { "" });
@@ -194,12 +197,18 @@ fn main() -> Result<(), String> {
         let cos = |a: &[f32], b: &[f32]| { let (mut d, mut x, mut y) = (0f64, 0f64, 0f64); for (&u, &v) in a.iter().zip(b) { d += u as f64 * v as f64; x += (u as f64).powi(2); y += (v as f64).powi(2); } d / (x.sqrt() * y.sqrt()).max(1e-300) };
         let mad = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(&u, &v)| (u - v).abs()).fold(0f32, f32::max);
         let mut res = vec![];
-        // QR_PFCHECK_T=1,4,128: o mesmo prefill com varios T (o primeiro e o token a token)
+        // QR_PFCHECK_T=1,4,128: o mesmo prefill com varios T (o primeiro e o token a token). Um item VAR=valor (p. ex.
+        // QR_PF_GDN=0) troca essa variavel no lugar do T; do segundo item em diante a comparacao e tambem contra o primeiro.
         let ts: Vec<String> = std::env::var("QR_PFCHECK_T").map(|v| v.split(',').map(String::from).collect()).unwrap_or_else(|_| vec![String::new()]);
         for k in 0..=ts.len() {
             let pf = k > 0;
-            // SAFETY: single-thread; QR_PREFILL_T e lido a cada prefill.
-            if pf && !ts[k - 1].is_empty() { unsafe { std::env::set_var("QR_PREFILL_T", &ts[k - 1]) } }
+            // SAFETY: single-thread; as variaveis do prefill sao lidas a cada prefill (o T vai direto ao modelo).
+            if pf && !ts[k - 1].is_empty() {
+                match ts[k - 1].split_once('=') {
+                    Some((var, val)) => unsafe { std::env::set_var(var, val) },
+                    None => m.set_prefill_t(ts[k - 1].parse().map_err(|_| format!("QR_PFCHECK_T: {}", ts[k - 1]))?),
+                }
+            }
             m.reset()?;
             let t0 = Instant::now();
             let next = if pf { m.prefill(p, None, &mut |_, _| Ok(()))?.0 } else { let mut x = 0; for &t in p { x = m.decode(t)?; } x };
@@ -211,8 +220,8 @@ fn main() -> Result<(), String> {
             eprintln!("{}: {pflen} tokens em {secs:.2} s ({:.1} t/s)", if pf { "prefill" } else { "token a token" }, pflen as f64 / secs);
             res.push((next, lg, gd, gen_, secs));
         }
-        for k in 1..res.len() {
-        let (a, b) = (&res[0], &res[k]);
+        for (r, k) in (1..res.len()).map(|k| (0, k)).chain((2..res.len()).map(|k| (1, k))) {
+        let (a, b) = (&res[r], &res[k]);
         let agree = a.3.iter().zip(&b.3).filter(|(x, y)| x == y).count();
         let first = a.3.iter().zip(&b.3).position(|(x, y)| x != y);
         let gconv = a.2.iter().zip(&b.2).map(|(x, y)| cos(&x.0, &y.0)).fold(1f64, f64::min);
@@ -220,7 +229,8 @@ fn main() -> Result<(), String> {
         // erro relativo do estado S: max |d| / max |S| por camada, o pior das camadas GDN
         let grel = a.2.iter().zip(&b.2).map(|(x, y)| mad(&x.1, &y.1) / x.1.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-30)).fold(0f32, f32::max);
         let top5 = |l: &[f32]| { let mut ix: Vec<usize> = (0..l.len()).collect(); ix.sort_by(|&i, &j| l[j].partial_cmp(&l[i]).unwrap()); ix.truncate(5); ix };
-        println!("pfcheck len {pflen} kv {:?} mk {} T {}: top1 {} vs {} {}; top5 {:?} vs {:?}", king_model::attn::KvType::from_env()?, m.mk_level(), if ts[k - 1].is_empty() { "padrao" } else { &ts[k - 1] }, a.0, b.0, if a.0 == b.0 { "IGUAL" } else { "DIFERENTE" }, top5(&a.1), top5(&b.1));
+        println!("pfcheck len {pflen} kv {:?} mk {} T {}{}: top1 {} vs {} {}; top5 {:?} vs {:?}", king_model::attn::KvType::from_env()?, m.mk_level(), if ts[k - 1].is_empty() { "padrao" } else { &ts[k - 1] },
+                 if r == 0 { String::new() } else { format!(" contra {}", ts[0]) }, a.0, b.0, if a.0 == b.0 { "IGUAL" } else { "DIFERENTE" }, top5(&a.1), top5(&b.1));
         println!("  logits cos {:.7} max|d| {:.4}; GDN conv cos min {:.7}, S cos min {:.7}, S erro rel max {:.2e}", cos(&a.1, &b.1), mad(&a.1, &b.1), gconv, gs, grel);
         println!("  greedy {n}: {agree}/{n} iguais, primeira divergencia {}; velocidade token a token {:.1} t/s, prefill {:.1} t/s",
                  first.map_or("nenhuma".to_string(), |i| i.to_string()), pflen as f64 / a.4, pflen as f64 / b.4);

@@ -61,9 +61,13 @@ __device__ void hc_post_b(const float* y, const float* R, const float* inject, f
 // hc_post (in-place) seguido do hc_norm do proximo HC_MIX: um bloco por stream, 256 threads, mesma ordem de soma do
 // hc_norm (bit a bit igual aos dois kernels em sequencia).
 // MOE: `y` = down [8][2048] e o y do hc_post sai de moe_out inline (ffn[e] = sum_k wts[k]*down[k][e] + sigmoid(sgate)*shexp[e]).
+// yq != 0 (prefill): xn tambem sai quantizado para o MMQ do hc_down (block_q8_1_mmq D4, coluna `col` de `ycols`), bit a
+// bit igual ao mmq_quant_d4 sobre o xn gravado: grupos de 32 valores = um warp (i = 256 j + 32 warp + lane).
+struct q8_1_mmq { float d4[4]; signed char qs[128]; };
 template <bool MOE>
 __device__ void hc_post_norm_b(const float* y, float* R, const float* inject, const float* g, float* xn, float eps,
-                               const float* wts = nullptr, const float* shexp = nullptr, const float* sgate = nullptr) {
+                               const float* wts = nullptr, const float* shexp = nullptr, const float* sgate = nullptr,
+                               q8_1_mmq* yq = nullptr, int ycols = 0, int col = 0) {
     __shared__ float sh[32];
     const int s = blockIdx.x;
     float* r = R + s * NE;
@@ -101,7 +105,21 @@ __device__ void hc_post_norm_b(const float* y, float* R, const float* inject, co
     ss = block_sum(ss, sh);
     const float k = rsqrtf(ss / NE + eps);
     #pragma unroll
-    for (int j = 0; j < NE / 256; j++) { const int i = threadIdx.x + j * 256; xn[s * NE + i] = v[j] * k * gg[j]; }
+    for (int j = 0; j < NE / 256; j++) {
+        const int i = threadIdx.x + j * 256;
+        const float x = v[j] * k * gg[j];
+        xn[s * NE + i] = x;
+        if (yq) {
+            float amax = fabsf(x);
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+            const float d_inv = 127.0f / amax;
+            const int kk = s * NE + i;
+            q8_1_mmq* b = yq + (long long)(kk / 128) * ycols + col;
+            b->qs[kk % 128] = (signed char)roundf(x * d_inv);
+            if ((threadIdx.x & 31) == 0) b->d4[(kk % 128) / 32] = 1.0f / d_inv;
+        }
+    }
 }
 
 // Roteador: softmax sobre 256 logits, top-8, pesos renormalizados.
@@ -197,10 +215,10 @@ extern "C" __global__ void hc_pre_t(const float* xn, const float* gate, float* a
     hc_pre_b(xn + (size_t)blockIdx.y * sx, gate + (size_t)blockIdx.y * sg, a + (size_t)blockIdx.y * sa); }
 extern "C" __global__ void hc_post_t(const float* y, const float* R, const float* inject, float* Rnew, int sy, int sr, int si) {
     const size_t b = blockIdx.y; hc_post_b(y + b * sy, R + b * sr, inject + b * si, Rnew + b * sr); }
-extern "C" __global__ void hc_post_norm_t(const float* y, float* R, const float* inject, const float* g, float* xn, float eps, int sy, int sr, int si, int sx) {
-    const size_t b = blockIdx.y; hc_post_norm_b<false>(y + b * sy, R + b * sr, inject + b * si, g, xn + b * sx, eps); }
-extern "C" __global__ void moe_post_norm_t(const float* down, const float* wts, const float* shexp, const float* sgate, float* R, const float* inject, const float* g, float* xn, float eps, int ssg, int sr, int si, int sx) {
-    const size_t b = blockIdx.y; hc_post_norm_b<true>(down + b * N_USED * NE, R + b * sr, inject + b * si, g, xn + b * sx, eps, wts + b * N_USED, shexp + b * NE, sgate + b * ssg); }
+extern "C" __global__ void hc_post_norm_t(const float* y, float* R, const float* inject, const float* g, float* xn, float eps, int sy, int sr, int si, int sx, q8_1_mmq* yq, int ycols) {
+    const size_t b = blockIdx.y; hc_post_norm_b<false>(y + b * sy, R + b * sr, inject + b * si, g, xn + b * sx, eps, nullptr, nullptr, nullptr, yq, ycols, (int)b); }
+extern "C" __global__ void moe_post_norm_t(const float* down, const float* wts, const float* shexp, const float* sgate, float* R, const float* inject, const float* g, float* xn, float eps, int ssg, int sr, int si, int sx, q8_1_mmq* yq, int ycols) {
+    const size_t b = blockIdx.y; hc_post_norm_b<true>(down + b * N_USED * NE, R + b * sr, inject + b * si, g, xn + b * sx, eps, wts + b * N_USED, shexp + b * NE, sgate + b * ssg, yq, ycols, (int)b); }
 extern "C" __global__ void moe_route_t(const float* logits, int* ids, float* wts, int sl, int si, int sw) {
     const size_t b = blockIdx.y; moe_route_b(logits + b * sl, ids + b * si, wts + b * sw); }
 extern "C" __global__ void dot_f32_t(const float* w, const float* x, float* out, unsigned n, int sx) {

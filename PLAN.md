@@ -301,6 +301,16 @@ q4_0/4096 fora da faixa de 0,5%, ambos para baixo. Recall 95.951 tokens: 103 s (
 Petersburg, soirée de Anna Pávlovna Schérer). Decode intocado (mediana ctx 4096 5,32 ms contra 5,29 do main na mesma sessão).
 Workspace 203 MiB a T = 512 (por chamada, liberado).
 
+*Prefill em chunks (branch `ke-pf`, 2026-12-08, [`docs/prefill-chunks.md`](docs/prefill-chunks.md)):* GDN em chunks de 64
+(WY/UT em `mma` f16 com partição alto + baixo onde importa, portado do QEngine), `hc_pre` fundido no MMQ do `hc_up`, `xn`
+quantizado no `post_norm` para o `hc_down`, bloco de até 2048 colunas (automático no `king-server` se sobram 1,5 GiB).
+A/B intercalado, t/s, `140d075` → bloco 1024 → bloco 2048: 512 3352 → 3653 → 3643; 4096 3803 → 4358 → **4658**; 16k
+3606 → 4099 → **4452**; 32k 3466 → 3929 → **4193**; sessão 16k + 8k 3374 → 3830 → **4124**.
+PPL warpeace ctx 4096, 24 chunks (49128 tokens): `140d075` 5,1150; GDN em chunks 5,1142; bloco 2048 5,1086; tudo ligado 5,1142 (bloco 1024) / 5,1168 (2048). Piso de caos: só trocar a ordem da soma do roteador dá
+5,1057 com o mesmo afastamento por token (mean|ΔNLL| 0,25, top-1 88 %). HC fundido e `xn` quantizado bit a bit.
+Perfil depois (`QR_PF_PROF`, 4k, T 1024): experts 26 %, HC 26 %, densos 15 %,
+atenção 11 %, GDN 9 % (antes 18 %), roteador 4 %. Golden 906/1000, igual ao `140d075` (o golden e so decode). Falta ~2x para os ~10k do QEngine.
+
 **F6 — MTP e servidor.** Cabeça `blk.40` com verificação de 2–3 tokens no mesmo passo (pesos densos
 lidos uma vez); endpoint OpenAI `/v1/chat/completions` com streaming, depois `/v1/messages`.
 Só aqui avaliar requantizar a parte densa (2,0 GiB em Q5/Q6/Q8): cada GiB a menos é +40% de teto,

@@ -1610,7 +1610,7 @@ para o `rowsm`; acelerar q/k a levou para v/z). Nao e o prefetch de q na L2, nem
 
 **Invariantes:** `s6.cu` e `s6.rs` iguais a `main` (so docs neste branch).
 
-### Politica: tamanho do rascunho do DFlash2 pela confianca (2026-12-07, branch `ke-k6`): **codigo +4 a +10 % no king-server, texto novo curto +5 a +7 %, saida identica; chat/high T 0,8 a confirmar**
+### Politica: tamanho do rascunho do DFlash2 pela confianca (2026-12-07, branch `ke-k6`): **king-server: codigo +1 a +6 %, texto novo curto +5 a +7 %, resto neutro; saida identica ao T = 1**
 
 Objetivo: em codigo novo com aceitacao alta (sessao do usuario: 2,5k de contexto, 91 %, 3,55 tokens/passo, 243 t/s;
 10,6k, 92 %, 3,52, 231 t/s) a regra do `ke-conf` para em k = 3 porque o rascunho e sempre de 3. Deixar o rascunho crescer
@@ -1689,22 +1689,23 @@ sessao, ~1-1,7 ms acima do vcheck) pesa igual em todo passo e favorece k maior: 
 faixa de 90-95 % sobe para ~+10 % no sim.
 
 **A/B no king-server** (2026-12-08, sobre o `main` d810dae com o `ke-sub2k`; base = d810dae, novo = este branch; q4_0,
-ctx 32768; duas rodadas intercaladas, a 1a antigo -> novo e a 2a novo -> antigo; `logs/k6/ab.sh`; t/s rodada 1 / 2):
+ctx 32768; duas rodadas intercaladas, a 1a antigo -> novo e a 2a novo -> antigo; `logs/k6/ab.sh`; t/s rodada 1 / 2;
+x = rodada 2, porque na rodada 1 o antigo de codigo subiu lento, com V(1) 5,74-6,18 ms contra 5,42-5,59 na rodada 2):
 
 | caso | antes | depois | x | tok/passo antes -> depois |
 |---|---|---|---|---|
-| code-py2k T 0 | 226,2 / 247,2 | 261,0 / 261,0 | **1,103** | 2,86 -> 3,31 |
-| code-py2k T 0,8 | 232,9 / 243,7 | 253,0 / 252,2 | 1,060 | 2,88 -> 3,28 |
-| code-rs4k T 0 | 230,5 / 247,8 | 255,7 / 255,1 | 1,068 | 2,66 -> 2,79 |
-| code-rs4k T 0,8 | 224,7 / 236,2 | 247,7 / 247,6 | 1,075 | 2,67 -> 2,99 |
-| code-rs6k T 0 | 190,8 / 205,9 | 204,9 / 208,4 | 1,042 | 1,68 -> 1,68 |
-| code-rs6k T 0,8 | 192,1 / 202,8 | 206,7 / 207,3 | 1,048 | 1,93 -> 2,14 |
-| code-rs10k T 0 | 214,1 / 226,9 | 233,5 / 234,0 | 1,060 | 2,58 -> 2,79 |
-| code-rs10k T 0,8 | 209,5 / 221,2 | 229,9 / 230,2 | 1,068 | 2,48 -> 2,68 |
-| curto: new (63 tok) T 0 | 276,4 / 277,1 | 297,3 / 296,8 | 1,073 | 3,01 -> 3,52 |
-| curto: new T 0,8 | 244,8 / 247,2 | 259,9 / 257,4 | 1,052 | 2,33 -> 2,64 |
-| curto: chat off T 0 (< 2048) | 198,2 / 200,5 | 198,9 / 200,3 | 1,001 | 1,41 -> 1,37 |
-| curto: chat off T 0,8 | 195,1 / 197,7 | 194,0 / 197,9 | 0,998 | 1,40 -> 1,42 |
+| code-py2k T 0 | 226,2 / 247,2 | 261,0 / 261,0 | **1,056** | 2,86 -> 3,31 |
+| code-py2k T 0,8 | 232,9 / 243,7 | 253,0 / 252,2 | 1,035 | 2,88 -> 3,28 |
+| code-rs4k T 0 | 230,5 / 247,8 | 255,7 / 255,1 | 1,029 | 2,66 -> 2,79 |
+| code-rs4k T 0,8 | 224,7 / 236,2 | 247,7 / 247,6 | 1,048 | 2,67 -> 2,99 |
+| code-rs6k T 0 | 190,8 / 205,9 | 204,9 / 208,4 | 1,012 | 1,68 -> 1,68 |
+| code-rs6k T 0,8 | 192,1 / 202,8 | 206,7 / 207,3 | 1,022 | 1,93 -> 2,14 |
+| code-rs10k T 0 | 214,1 / 226,9 | 233,5 / 234,0 | 1,031 | 2,58 -> 2,79 |
+| code-rs10k T 0,8 | 209,5 / 221,2 | 229,9 / 230,2 | 1,041 | 2,48 -> 2,68 |
+| curto: new (63 tok) T 0 | 276,4 / 277,1 | 297,3 / 296,8 | 1,071 | 3,01 -> 3,52 |
+| curto: new T 0,8 | 244,8 / 247,2 | 259,9 / 257,4 | 1,041 | 2,33 -> 2,64 |
+| curto: chat off T 0 (< 2048) | 198,2 / 200,5 | 198,9 / 200,3 | 0,999 | 1,41 -> 1,37 |
+| curto: chat off T 0,8 | 195,1 / 197,7 | 194,0 / 197,9 | 1,001 | 1,40 -> 1,42 |
 
 Casos do `ke-conf` (29k + chat high), **so a rodada 2**: na rodada 1 o lado novo inteiro rodou com a GPU mais lenta,
 V(1) 5,97-6,18 ms e V(4) 13,3-14,1 contra 5,5-5,7 e 12,2-12,9 em todas as outras subidas. O V(1) e o passo T = 1, que
@@ -1720,16 +1721,26 @@ nao depende da politica.
 | deep-edit off T 0 / T 0,8 | 374,3 / 361,5 | 373,1 / 360,3 | 0,997 / 0,997 |
 
 - Ids iguais entre antes e depois em todos os pedidos (greedy e T 0,8 com semente).
-- **chat high T 0,8 caiu nas duas rodadas** (175,1 e 175,9 contra 191,0 e 190,9). O pedido rodou com V(1) 5,83-6,12 e
-  V(4) 13,3-14,4, contra 5,50 / 12,2 no antigo, e o custo do rascunho de 3 ficou em 1,28 ms em vez de 1,05.
-  - Tokens/passo iguais (1,37 -> 1,36) e 94 % dos rascunhos foram de 3: a politica escolheu como a antiga.
-  - O passo inteiro ficou mais lento, o que aponta para a GPU (clock/temperatura) e nao para a regra. Mas o efeito se
-    repetiu: falta uma 3a rodada so desses casos, com clock e temperatura registrados (`logs/k6/ab3.sh`).
+- **chat high T 0,8 caiu nas duas rodadas** (175,1 e 175,9 contra 191,0 e 190,9). **Uma 3a rodada mostrou que e a subida
+  do server, nao a regra** (`logs/k6/ab3.sh`, so chat high e deep-explain, ordem antigo, novo, novo, antigo):
+
+  | subida | deep-explain off T 0 / T 0,8 | deep-explain high T 0 / T 0,8 | chat high T 0 / T 0,8 | V(1) |
+  |---|---|---|---|---|
+  | antigo 1 | 192,7 / 186,7 | 215,2 / 198,0 | 190,3 / 193,3 | 5,47-5,61 |
+  | novo 2 | 193,5 / 188,1 | 216,5 / 198,7 | 191,1 / **192,4** | 5,47-5,70 |
+  | novo 3 | 172,4 / 172,7 | 199,1 / 184,1 | 171,6 / 177,2 | **5,80-6,23** |
+  | antigo 4 | 193,8 / 186,8 | 214,2 / 197,7 | 188,7 / 192,7 | 5,46-5,62 |
+
+  - Logo depois do antigo, o novo empata nos 6 casos (0,996-1,008 com o antigo 1), chat high T 0,8 inclusive.
+  - A subida "novo 3" e lenta em tudo, inclusive no passo T = 1, que nao depende da regra. Subidas lentas assim
+    pegaram os dois binarios: antigo-code-1, novo-deep-1, o fim do novo-deep-2 e o novo 3.
+  - Entre subidas boas, o antigo e o novo ficam dentro de 1 % em chat high e deep-explain.
 
 **Identidade** (`king --spec`, `QR_VERIFY_EXACT=1`, 800 tokens, binario novo; `logs/k6/id.sh`): tokens identicos ao
 T = 1 em greedy e em T 0,8 com as sementes 7, 1 e 2, em code-py2k (3,3k), code-rs10k (11,6k) e deep-new (29k). Rascunhos
-de 5 e 7 aparecem em todos (p. ex. code-py2k greedy: 187/44/50, 3,96 tokens/passo, 1,34x). O chat curto (< 2048) nao foi
-conferido no CLI: o `id.sh` passou o texto em `--prompt`, que espera um arquivo.
+de 5 e 7 aparecem em todos (p. ex. code-py2k greedy: 187/44/50, 3,96 tokens/passo, 1,34x). O chat curto (< 2048, 26 tokens de prompt) foi
+conferido depois (`ID_PROMPTS=" " sh logs/k6/id.sh`): 1500 tokens identicos ao T = 1 em greedy (232 t/s, 1,15x) e
+nas 3 sementes de T 0,8 (1,00-1,03x).
 
 **Descartado**
 - **dk 7 ou 5 fixo:** perde ate 5 % em code-rs6k, chat e deep-explain, onde a aceitacao baixa paga o rascunho longo a toa.
@@ -1737,7 +1748,7 @@ conferido no CLI: o `id.sh` passou o texto em `--prompt`, que espera um arquivo.
 - **Kernels de T = 5 e T = 7 (k = 4 e 6):** +0,1 % no sim; nao pagam o codigo.
 - **Calibracao propria por slot:** a curva por p1 e a mesma em todos os slots; as linhas novas so servem de prior.
 
-**Invariantes:** 0 warnings. `cargo test --release --workspace` nao terminou: foi interrompido por falta de memoria no host.
+**Invariantes:** 0 warnings; `cargo test --release --workspace` verde, com KING_MODEL.
 - `cargo test --release -p king-model --lib spec` tem 15 testes, 2 novos:
   - `conf_dk_by_confidence`: p1 0,999 leva o tamanho de 3 a 7 e k a 7; p1 0,6 fica em 3; `KING_SPEC_DK=3` prende em 3.
   - `conf_dk_cost_per_size`.

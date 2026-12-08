@@ -3,14 +3,15 @@
 //! Por bloco, camada a camada, o forward de um token (`flayer` do fast.rs) com T colunas:
 //! - densos, HC, shared e experts em MMQ (`crate::mmq`, tensor cores int8 portados do llama.cpp; experts em tiles de ate J
 //!   pares por expert); `QR_MMQ=0` volta ao `Fast::gemv_t` / `group4`. Roteador F32 em `pf_sgemm_nt`;
-//! - GDN: `gdn_decode_t` (a recorrencia de T tokens dentro do kernel);
+//! - GDN: em chunks de 64 tokens (`gdn_chunk_t`, forma WY/UT em tensor cores, portada do QEngine) a partir de 64 tokens no
+//!   bloco; abaixo disso `gdn_decode_t` (a recorrencia de T tokens dentro do kernel, bit a bit com o decode);
 //! - atencao: `prep_t` grava K/V das T posicoes, depois `pf_fa` (prefill.cu): flash-attention causal com mma f16, um warp por
 //!   par de tokens (`QR_PF_FA=0`: `pf_attn`, escalar, um bloco por (cabeca kv, token));
 //! - QSA (King Engine com o indexer ligado): k_raw, pools que fecham, anel e, acima de 2048, top-512 pools + cauda por token,
 //!   com a mesma conta do s6.cu. O estado do indexer fica como o decode token a token deixaria.
 //! Depois do prefill o decode continua por qualquer caminho: estados GDN, KV, historico da PLE e indexer sao os mesmos.
 use super::*;
-use crate::gdn::gdn_decode_t;
+use crate::gdn::{gdn_chunk_t, gdn_decode_t};
 use crate::mmq::Mmq;
 use std::time::Instant;
 
@@ -26,6 +27,10 @@ const FA_SMEM: usize = FA_WARPS * 2 * 16 * 264 * 2;
 /// PLE (key/value) e projecao do indexer como GEMM f32 (`pf_sgemm_bf16`)? `QR_PF_GEMM=0` volta aos matvec por token.
 fn gemm_on() -> bool { std::env::var("QR_PF_GEMM").map_or(true, |v| v != "0") }
 fn fa_on() -> bool { std::env::var("QR_PF_FA").map_or(true, |v| v != "0") }
+/// GDN em chunks de 64 tokens (`gdn_chunk_t`, WY/UT em tensor cores) a partir de quantos tokens no bloco; abaixo disso, a
+/// recorrencia token a token (`gdn_decode_t`, bit a bit com o decode). `QR_PF_GDN=0` desliga, `QR_PF_GDN=n` muda o piso
+/// (no minimo 64: o rascunho mora no xn).
+fn gdn_chunk_min() -> usize { std::env::var("QR_PF_GDN").ok().and_then(|v| v.parse().ok()).map_or(64, |n: usize| if n == 0 { usize::MAX } else { n.max(64) }) }
 const NCAT: usize = 10;
 const CATS: [&str; NCAT] = ["hc (mix/norm/post)", "densos (gemv_t)", "GDN recorrencia", "atencao", "indexer QSA", "roteador", "experts", "shared", "PLE", "cabeca/logits"];
 
@@ -58,6 +63,8 @@ fn moe_g(npair: usize) -> usize {
 /// Buffers de um bloco de T tokens (f32 salvo indicado). `big` [T][20480] e `bb` [T][8192] sao reaproveitados por fase:
 /// big = qkvz | qkv ; (conv | q_normed+q_rope | gate do hc nao fundido), depois saida dos experts, e key/value da PLE;
 /// bb = saida do delta | entrada do ssm_out (ou pregate | gated), depois gate;up dos experts, e o ple_embd.
+/// GDN em chunks: o rascunho (`gdn::chunk_scratch`) mora em xn (T, A) e logits_r (b, gamma), livres entre o
+/// hc_pre e o hc_post_norm (cabe com T >= 64: 8 KiB e 392 B por token de T arredondado para 64).
 struct Ws {
     t: usize,
     r: DevBuf, xn: DevBuf, li: DevBuf, lo: DevBuf, inj: DevBuf, a: DevBuf, y: DevBuf, big: DevBuf, bb: DevBuf, ba: DevBuf, kn: DevBuf,
@@ -333,7 +340,11 @@ impl<'g> Model<'g> {
                 self.pmm(fw, w, ba, w.a.ptr, N_EMBD, w.ba.ptr, t, 0)?;
                 self.tick(w, 1)?;
                 let st = self.gdn[il].as_ref().unwrap();
-                gdn_decode_t(&self.gdn_k, s, gw, st, Ws::at(&w.big, tt * 12288), bo, w.big.ptr, w.ba.ptr, by, t).map_err(e)?;
+                if t >= gdn_chunk_min() {
+                    let (a, b) = crate::gdn::chunk_scratch(t);
+                    assert!(a <= w.xn.bytes && b <= w.logits_r.bytes);
+                    gdn_chunk_t(&self.gdn_k, s, gw, st, Ws::at(&w.big, tt * 12288), bo, w.big.ptr, w.ba.ptr, by, t, w.xn.ptr, w.logits_r.ptr).map_err(e)?;
+                } else { gdn_decode_t(&self.gdn_k, s, gw, st, Ws::at(&w.big, tt * 12288), bo, w.big.ptr, w.ba.ptr, by, t).map_err(e)?; }
                 self.tick(w, 2)?;
                 self.pmm(fw, w, out, by, 4096, w.y.ptr, t, 0)?;
                 self.tick(w, 1)?;

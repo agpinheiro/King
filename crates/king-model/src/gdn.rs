@@ -10,13 +10,23 @@ pub const HEAD: usize = 128;
 pub const CONV_STATE_LEN: usize = N_CH * 3;
 pub const S_LEN: usize = N_HEADS * HEAD * HEAD;
 
-/// Os tres kernels da camada (o `Module` precisa viver tanto quanto as funcoes).
-pub struct GdnKernels { _m: Module, conv: Function, delta: Function, norm: Function, conv_t: Function, conv_st_t: Function, prep_t: Function, delta_t: Function, norm_t: Function }
+/// Os kernels da camada (os `Module` precisam viver tanto quanto as funcoes).
+pub struct GdnKernels { _m: Module, _mc: Module, conv: Function, delta: Function, norm: Function, conv_t: Function, conv_st_t: Function, prep_t: Function, delta_t: Function, norm_t: Function,
+    ch_prep: Function, ch_scan: Function }
+/// Forma em chunks (kernels/gdn_chunk.cu): tokens por chunk e smem dinamica do prep e do scan (static_assert no .cu).
+pub const CHUNK: usize = 64;
+const CHUNK_PREP_SMEM: u32 = 50176;
+const CHUNK_SCAN_SMEM: u32 = 99088;
 impl GdnKernels {
     pub fn new() -> king_cuda::Result<Self> {
         let m = Module::load(cubin::GDN)?;
+        let mc = Module::load(cubin::GDN_CHUNK)?;
+        let (ch_prep, ch_scan) = (mc.function("gdn_chunk_prep")?, mc.function("gdn_chunk_scan")?);
+        ch_prep.set_max_dynamic_smem(CHUNK_PREP_SMEM)?;
+        ch_scan.set_max_dynamic_smem(CHUNK_SCAN_SMEM)?;
         Ok(Self { conv: m.function("gdn_conv")?, delta: m.function("gdn_delta")?, norm: m.function("gdn_norm")?,
-                   conv_t: m.function("gdn_conv_t")?, conv_st_t: m.function("gdn_conv_st_t")?, prep_t: m.function("gdn_prep_t")?, delta_t: m.function("gdn_delta_t")?, norm_t: m.function("gdn_norm_t")?, _m: m })
+                   conv_t: m.function("gdn_conv_t")?, conv_st_t: m.function("gdn_conv_st_t")?, prep_t: m.function("gdn_prep_t")?, delta_t: m.function("gdn_delta_t")?, norm_t: m.function("gdn_norm_t")?,
+                   ch_prep, ch_scan, _m: m, _mc: mc })
     }
 }
 
@@ -104,6 +114,41 @@ pub fn gdn_decode_t(k: &GdnKernels, st: &Stream, w: &GdnWeights, state: &GdnStat
     Ok(())
 }
 
+/// Rascunho de `gdn_chunk_t` para `nt` tokens, em bytes: (T e A em f16; b, gamma, gamma_C / gamma e gamma_C em f32).
+pub fn chunk_scratch(nt: usize) -> (usize, usize) {
+    let p = N_HEADS * nt.div_ceil(CHUNK);
+    (p * 2 * CHUNK * CHUNK * 2, p * (3 * CHUNK + 4) * 4)
+}
+
+/// `gdn_decode_t` na forma em chunks de 64 tokens (WY/UT, mma f16 com acumulacao f32; kernels/gdn_chunk.cu): mesma
+/// conv, mesmas normas, mesma saida e estado a menos do arredondamento (operandos f16; o residuo dos pseudo-valores e a
+/// atualizacao do estado com operandos partidos em alto + baixo). `scr` e `fsc` sao o rascunho de `chunk_scratch(nt)`.
+pub fn gdn_chunk_t(k: &GdnKernels, st: &Stream, w: &GdnWeights, state: &GdnState, c: u64, o: u64, qkvz: u64, ba: u64, y: u64,
+                   nt: usize, scr: u64, fsc: u64) -> king_cuda::Result<()> {
+    let (mut qkv, mut z) = (qkvz, qkvz + (N_CH * 4) as u64);
+    let (mut cs, mut cw, mut cp, mut n_) = (state.conv.ptr, w.conv_w.ptr, c, nt as i32);
+    let (mut bap, mut dt, mut sa_, mut s, mut op) = (ba, w.dt_bias.ptr, w.ssm_a.ptr, state.s.ptr, o);
+    let (mut nw, mut yp, mut eps) = (w.norm.ptr, y, w.eps);
+    let nch = nt.div_ceil(CHUNK);
+    let (mut sc, mut g, mut nc) = (scr, fsc, nch as i32);
+    unsafe {
+        st.launch(k.conv_t, Launch { grid: ((N_CH / 64) as u32, nt.div_ceil(32) as u32, 1), block: (64, 1, 1), smem: 0 },
+                  &mut [arg!(qkv), arg!(cs), arg!(cw), arg!(cp), arg!(n_)])?;
+        st.launch(k.conv_st_t, Launch { grid: ((N_CH / 256) as u32, 1, 1), block: (256, 1, 1), smem: 0 }, &mut [arg!(qkv), arg!(cs), arg!(n_)])?;
+        st.launch(k.prep_t, Launch { grid: (16, nt as u32, 1), block: (128, 1, 1), smem: 0 },
+                  &mut [arg!(cp), arg!(bap), arg!(dt), arg!(sa_)])?;
+        // gdn_chunk_prep(const float* c, const float* ba, int m, half* scr, float* fsc), grid (32, chunks)
+        st.launch(k.ch_prep, Launch { grid: (N_HEADS as u32, nch as u32, 1), block: (256, 1, 1), smem: CHUNK_PREP_SMEM },
+                  &mut [arg!(cp), arg!(bap), arg!(n_), arg!(sc), arg!(g)])?;
+        // gdn_chunk_scan(const float* c, const half* scr, const float* fsc, int nch, int m, float* S, float* o), grid (32, 2)
+        st.launch(k.ch_scan, Launch { grid: (N_HEADS as u32, 2, 1), block: (128, 1, 1), smem: CHUNK_SCAN_SMEM },
+                  &mut [arg!(cp), arg!(sc), arg!(g), arg!(nc), arg!(n_), arg!(s), arg!(op)])?;
+        st.launch(k.norm_t, Launch { grid: (N_HEADS as u32, nt as u32, 1), block: (128, 1, 1), smem: 0 },
+                  &mut [arg!(op), arg!(z), arg!(nw), arg!(yp), arg!(eps)])?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -172,6 +217,31 @@ mod tests {
                              ssm_a: upload(&st, &v(N_HEADS, 1.0).iter().map(|x| -x.abs() - 0.1).collect::<Vec<_>>()).unwrap(),
                              norm: upload(&st, &v(HEAD, 1.0)).unwrap(), eps: 1e-6 };
         for nt in [1, 2, 37, 300] { chunk_vs_seq(&k, &st, &w, &mut v, nt); }
+        for nt in [1, 37, 64, 300, 1024] { wy_vs_seq(&k, &st, &w, &mut v, nt); }
+    }
+
+    /// Forma em chunks (`gdn_chunk_t`, operandos f16) contra `gdn_decode_t` (bit a bit com o decode): mesma conv, saida e
+    /// estado S perto o bastante (cosseno e erro relativo ao maior valor).
+    fn wy_vs_seq(k: &GdnKernels, st: &Stream, w: &GdnWeights, v: &mut impl FnMut(usize, f32) -> Vec<f32>, nt: usize) {
+        let (qkvz, ba) = (v(nt * 12288, 1.0), v(nt * 64, 2.0));
+        let (c0, s0) = (v(CONV_STATE_LEN, 1.0), v(S_LEN, 0.1));
+        let run = |chunk: bool| {
+            let b = GdnState::from_host(st, &c0, &s0).unwrap();
+            let (dqt, dbt, c, o, y) = (upload(st, &qkvz).unwrap(), upload(st, &ba).unwrap(), DevBuf::new(nt * N_CH * 4).unwrap(), DevBuf::new(nt * 4096 * 4).unwrap(), DevBuf::new(nt * 4096 * 4).unwrap());
+            if chunk {
+                let (a, b2) = chunk_scratch(nt);
+                let (scr, g) = (DevBuf::new(a).unwrap(), DevBuf::new(b2).unwrap());
+                gdn_chunk_t(k, st, w, &b, c.ptr, o.ptr, dqt.ptr, dbt.ptr, y.ptr, nt, scr.ptr, g.ptr).unwrap();
+            } else { gdn_decode_t(k, st, w, &b, c.ptr, o.ptr, dqt.ptr, dbt.ptr, y.ptr, nt).unwrap(); }
+            (download(st, &y, nt * 4096).unwrap(), download(st, &b.conv, CONV_STATE_LEN).unwrap(), download(st, &b.s, S_LEN).unwrap())
+        };
+        let (a, b) = (run(false), run(true));
+        for (tag, x, z) in [("y", &a.0, &b.0), ("conv", &a.1, &b.1), ("S", &a.2, &b.2)] {
+            let (m, cs) = compare(z, x);
+            let rel = m / x.iter().fold(0f32, |p, q| p.max(q.abs()));
+            eprintln!("gdn wy {nt} {tag:<5} cos={cs:.9} max_abs={m:.3e} rel={rel:.2e}");
+            assert!(cs > 0.99999 && rel < 5e-3, "{tag}: cos {cs} rel {rel}");
+        }
     }
 
     fn chunk_vs_seq(k: &GdnKernels, st: &Stream, w: &GdnWeights, v: &mut impl FnMut(usize, f32) -> Vec<f32>, nt: usize) {

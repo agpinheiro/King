@@ -4,7 +4,8 @@
 
 # King
 
-**Decode do Qwen4-35B-A3B a ~197 tokens/s numa única RTX 3090, e até ~360 t/s com decodificação especulativa.**
+**Decode do Qwen4-35B-A3B a ~197 tokens/s numa única RTX 3090; com decodificação especulativa, 230–245 t/s escrevendo
+código e 300–360 t/s editando.**
 Runner próprio em Rust + CUDA, sem runtime C++ no meio e sem crate de binding.
 
 </div>
@@ -62,28 +63,37 @@ KLD médio é 0,009, o mesmo piso que o llama.cpp tem entre o próprio batched e
 ### Decodificação especulativa
 
 O King verifica até 8 tokens de rascunho numa única chamada do King Engine e aceita o maior prefixo igual ao que o
-passo normal daria: a saída é a mesma, token por token. Há dois rascunhadores: a busca no contexto (lookup, só no
-host) e o drafter [DFlash2](docs/dflash2-aceitacao.md) (5 camadas em int8, ~0,9 ms por rascunho).
+passo normal daria: a saída é a mesma, token por token, em greedy e com sampling (mesma semente). Há dois rascunhadores:
+a busca no contexto (lookup, só no host) e o drafter [DFlash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)
+(5 camadas em int8 e uma cabeça de lista curta, ~1,0 ms por rascunho; [detalhes](docs/dflash2-aceitacao.md)). A cada
+passo a política escolhe a fonte e quantos tokens rascunhar (0 a 3) pela confiança do drafter em cada token.
 
-`king-server`, KV q4_0, prompt de ~29k tokens, 2026-12-07. Nessa profundidade o passo normal faz ~181 t/s.
+Sessão real no `king-server` (2026-12-07, KV q4_0, ctx 131072, T 0,8, raciocínio off, o contexto crescendo de um
+pedido para o outro):
 
-| tarefa | t/s | de onde vem |
-|---|---|---|
-| editar um arquivo que está no contexto | **360** (1,99×) | lookup: ~7,4 tokens aceitos por verificação |
-| código novo | 196 | lookup (com o DFlash2 junto: 182–193) |
-| explicação com raciocínio | 180 | lookup (com o DFlash2 junto: 159–174) |
-| sessão real, DFlash2 em todo passo (33k de contexto, 10.785 tokens gerados) | 204,5 | DFlash2 aceita 72 %, 3,16 tokens por verificação |
+| pedido | contexto | tokens gerados | t/s | de onde vem |
+|---|---|---|---|---|
+| código novo | 2,5k | 8.107 | **243** | DFlash2 aceita 91 %, 3,55 tokens por verificação |
+| código novo | 10,6k | 6.755 | **231** | DFlash2 aceita 92 %, 3,52 tokens por verificação |
+| edição | 17k | 6.844 | **304** | lookup: 6,7 tokens por verificação |
+| texto | 24k | 760 | 160 | DFlash2 aceita 70 %; empata com o passo normal |
+| chat curto | < 2,4k | 2.407 | 199 | quase tudo abaixo da posição 2048, onde não há especulação com q4_0 |
 
-Nesses prompts de teste o DFlash2 aceita só 48–65 % e quase não ajuda; na sessão real aceitou 72 %. A sessão real
-foi medida antes do último ganho na verificação (V(4) fundo 13,8 → 12,5 ms).
+Prompts de teste a ~29k de contexto (`tools/spec/srv.sh`, 1500 tokens, greedy; o passo normal faz ~181 t/s ali):
 
-O que limita código novo e raciocínio é o custo da verificação: com ~3 tokens aceitos por passo, o DFlash2 rende pouco
-acima do passo normal. Custo de uma verificação de T colunas, em ms (`king --vcheck`):
+| tarefa | t/s |
+|---|---|
+| editar um arquivo que está no contexto | 340–360 |
+| código novo, raciocínio off / high | 224 / 218 |
+| explicação, raciocínio off / high | 192 / 212 |
+
+Em código o DFlash2 já acerta quase todo rascunho; o que limita é o rascunho de no máximo 3 tokens e o custo da
+verificação. Custo de uma verificação de T colunas, em ms (`king --vcheck`):
 
 | | T = 1 | V(2) | V(3) | V(4) | V(6) | V(8) |
 |---|---|---|---|---|---|---|
-| contexto fundo (q4_0, 29k) | 5,4 | 8,97 | 10,75 | 12,51 | 16,17 | 19,37 |
-| contexto curto (f16) | 4,8 | 8,01 | 9,28 | 10,47 | 13,18 | 15,48 |
+| contexto fundo (q4_0, 32k) | 5,40 | 8,94 | 10,75 | 12,50 | 16,11 | 19,34 |
+| contexto curto (4k) | 4,80 | 8,01 | 9,34 | 10,45 | 13,20 | 15,56 |
 
 O histórico das fases e dos perfis está em [`docs/mtp-plan.md`](docs/mtp-plan.md). Os estudos dos concorrentes estão em
 [`docs/qengine-estudo.md`](docs/qengine-estudo.md) e [`docs/llamampere-estudo.md`](docs/llamampere-estudo.md).
@@ -126,6 +136,24 @@ O gargalo hoje é a latência de cálculo por warp, não a banda.
 Requisitos: RTX 3090 (`sm_86`; a RTX 5090, `sm_120`, compila e carrega, mas não foi medida), CUDA 13.2, Rust stable e
 Windows 11 com MSVC ou Linux com gcc. O `build.rs` chama o `nvcc` e gera os cubins. O King Engine é o padrão e usa um bloco
 cooperativo por SM do dispositivo, com no mínimo 65 SMs; numa placa com menos o `king` avisa e roda o CUDA graph.
+
+### Download
+
+| arquivo | onde | tamanho | |
+|---|---|---|---|
+| `Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf` e `-00002-of-00002.gguf` | [unsloth/Qwen4-35B-A3B-GGUF, pasta `UD-IQ4_XS`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-IQ4_XS) | 32 GB | obrigatório |
+| `config.json` e `model.safetensors` do DFlash2 | [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) | 754 MB | opcional, para a decodificação especulativa |
+
+Com o [CLI do Hugging Face](https://huggingface.co/docs/huggingface_hub/guides/cli) (`pip install -U huggingface_hub`):
+
+```sh
+hf download unsloth/Qwen4-35B-A3B-GGUF --include "UD-IQ4_XS/*" --local-dir E:/models
+hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir E:/models/Qwen4-35B-A3B-Dflash2
+```
+
+Depois aponte `KING_MODEL` para o primeiro shard e `KING_DFLASH2` para a pasta do DFlash2 (`.env`, veja
+[Servidor](#servidor)). Os pesos do DFlash2 não declaram licença: o King não os redistribui, cada um baixa do
+repositório original.
 
 **Modelo suportado: só o `Qwen4-35B-A3B-UD-IQ4_XS`** da Unsloth, os dois shards da pasta
 [`UD-IQ4_XS`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-IQ4_XS) de
@@ -194,7 +222,10 @@ $K --spec --prompt prompt.txt -n 400 --kv q4_0 --ctx 32768   # decodificacao esp
 | `KING_SPEC_SRC=both` / `lookup` / `dflash` | fontes de rascunho do `king --spec` e do king-server (padrao `both`; sem o DFlash2 carregado, `both` = lookup) |
 | `KING_SPEC_DMIN=6` | casamento minimo do lookup para ele ter preferencia sobre o DFlash2 |
 | `KING_SPEC_V="v1,v2,v3,v4,v6,v8"` | custo medido de uma verificacao de T = 1, 2, 3, 4, 6 e 8 colunas (ms), para a politica escolher k |
-| `KING_SPEC_DFORCE=1` | o DFlash2 em todo passo sem lookup longo, sem o teste de custo da política (na sessão real do autor, 204 t/s contra ~180) |
+| `KING_SPEC_CONF=0` | regra antiga de k do DFlash2 (aceitação média por posição), sem a confiança do drafter por token |
+| `KING_SPEC_DFORCE=1` | o DFlash2 em todo passo sem lookup longo, sem a política (só para medir; em raciocínio fica abaixo do passo normal) |
+| `KING_DFLASH2_HEAD=full` | cabeça do DFlash2 cheia (Q6_K inteiro, 404 MiB) em vez da lista curta de 49.422 tokens (94 MiB, 0,17 ms) |
+| `KING_DFLASH2_HOT=8192` | quantos tokens do contexto entram na lista curta da cabeça do DFlash2 (0 desliga) |
 | `QR_VERIFY_EXACT=1` | força a verificação com as contas do passo T = 1 (flag 128); hoje o caminho padrão também sai bit a bit |
 | `QR_VEPS=0,05` | `king --vcheck`: diferença de logit abaixo da qual uma troca de argmax conta como quase-empate |
 
@@ -259,12 +290,13 @@ prioridade: flag > variável de ambiente > arquivo.
   igual ao que o T = 1 daria; greedy e sampling dão os mesmos tokens que sem ele (cada coluna sorteia com o uniforme que
   o T = 1 usaria e a penalidade sobre o histórico com os rascunhos). Parar no meio do bloco (stop, `stop`, `max_tokens`,
   orçamento de raciocínio) fecha a verificação no token da parada. Com KV q4_0 só vale acima da posição 2048.
-- A política escolhe, a cada passo, entre lookup, DFlash2 e T = 1 pelo custo medido online (V(1) e V(T)) e pela
-  aceitação de cada fonte; quando o DFlash2 não está sendo usado, ele rascunha sem verificar a cada 16 passos (~1 %)
-  para a estimativa não envelhecer. `KING_SPEC_DFORCE=1` usa o DFlash2 em todo passo. Uma linha `especulativo:` por
-  pedido no log traz a aceitação por fonte e o V(1)/V(4) estimados.
-- Com `KING_DFLASH2` o drafter carrega na subida (~375–770 MiB: pesos int8, anel do gancho e uma cópia da cabeça) e só
-  fica se sobrar 1,5 GiB livre, o que na 3090 com o desktop limita o `--ctx` a ~131072. Se o sorteio de uma coluna cair
+- A política escolhe, a cada passo, entre lookup, DFlash2 e T = 1 pelo custo medido online (V(1) e V(T)). Para o
+  DFlash2 ela escolhe k de 0 a 3 pela probabilidade do top-1 de cada token rascunhado, com a aceitação por faixa
+  calibrada durante o uso; quando o rascunho não vem pagando, o drafter roda só a cada 8 passos. Uma linha
+  `especulativo:` por pedido no log traz a aceitação por fonte e o V(1)/V(4) estimados, e a linha `prompt` mostra os
+  parâmetros de sampling recebidos.
+- Com `KING_DFLASH2` o drafter carrega na subida (o log mostra ~180 MiB: pesos int8, anel do gancho e a cabeça da lista
+  curta) e só fica se sobrar 1,5 GiB livre; na 3090 com o desktop, ctx 131072 + DFlash2 deixa ~2 GiB livres. Se o sorteio de uma coluna cair
   no host (candidatos demais), aquele token sai do sorteio do host sobre a cabeça cheia: mesma lei, não necessariamente
   o mesmo bit.
 - `"king_debug": true` devolve o prompt renderizado e os ids gerados. `python tools/server-check.py` confere tudo pela API.
@@ -370,8 +402,13 @@ t/s. Só os passos 1 e 2 dizem o número de verdade.
 - [x] King Engine como padrão (o CUDA graph fica como alternativa, `QR_MK=0`)
 - [x] Decodificação especulativa: verificação de até 8 colunas bit a bit numa chamada, rollback do GDN/KV/QSA, lookup
   no contexto e drafter DFlash2 nativo, com política por passo (`KING_SPEC=1`)
-- [ ] Verificação mais barata: V(4) fundo em 12,51 ms; para código novo passar de ~250 t/s ela precisa chegar perto de
-  ~9–10 ms ([`docs/mtp-plan.md`](docs/mtp-plan.md), Fases 1–1f)
+- [x] Política por confiança do drafter (+7 a +13 % em texto novo), cabeça do DFlash2 de lista curta (−0,6 ms por
+  rascunho) e sampling especulativo idêntico ao T = 1 com a mesma semente
+- [ ] Rascunhos mais longos quando o DFlash2 está confiante (em código ele aceita ~91 %, e o teto de 3 tokens limita)
+- [ ] Especulação abaixo da posição 2048 com KV q4_0
+- [ ] Prefill mais rápido (hoje ~3–4k t/s; GDN em chunks e lotes maiores)
+- [ ] Verificação mais barata: V(4) fundo em 12,50 ms; o degrau de ~1,7 ms ao entrar no modo de colunas está medido e
+  decomposto ([`docs/mtp-plan.md`](docs/mtp-plan.md), Fases 1–1g)
 
 A cabeça MTP do próprio modelo não é usada: nas fases 0 e 0b do plano a verificação ainda era cara demais para ela
 pagar. Os rascunhadores são o lookup e o DFlash2; as medidas estão em [`docs/mtp-plan.md`](docs/mtp-plan.md).

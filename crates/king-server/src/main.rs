@@ -18,7 +18,7 @@ mod ui;
 use api::{chunk, error_json, Done, Ev, Finish, Info, Out, Req};
 use king_cuda::PinnedBuf;
 use king_gguf::{Gguf, Value as GV};
-use king_model::forward::{resident_bytes, GpuSample, Mode, Model, Snapshot};
+use king_model::forward::{resident_bytes, GpuSample, Mode, Model, Snapshot, PREFILL_T_MAX};
 use king_model::spec::Plan;
 use king_model::spec_df::{Dfl, Spec};
 use king_tok::{StreamDecoder, Tokenizer};
@@ -467,7 +467,7 @@ const MIN_FREE: usize = 1536 << 20;
 /// Depois da carga: com tudo ligado, o retrato do estado e o workspace do maior prefill ainda deixam `MIN_FREE` livres? Se
 /// nao, solta primeiro o que custa menos: o retrato vai para a RAM pinned (alguns ms por pedido que volta ao cache), depois
 /// o bloco do prefill encolhe de 1024 ate 128 colunas (prefill mais lento; o decode nao muda). Se nem assim couber, erro
-/// com o contexto que cabe. O padrao (ctx 32768) fica com tudo ligado.
+/// com o contexto que cabe. O padrao (ctx 32768) fica com tudo ligado. O caminho inverso (bloco maior) e `prefill_t_up`.
 fn vram_policy(m: &Model, ctx: usize, per_pos: usize) -> Res<()> {
     let free = m.free_vram()?;
     let snap = m.state_bytes();
@@ -491,6 +491,20 @@ fn vram_policy(m: &Model, ctx: usize, per_pos: usize) -> Res<()> {
         let short = MIN_FREE + ws(t) + if host { 0 } else { snap } - free;
         return Err(format!("ctx {ctx} nao cabe: com o retrato na RAM e o prefill em blocos de {t} sobrariam {} MiB livres, o minimo e {}; cabe ~{} (--ctx)",
                            mib(free.saturating_sub(ws(t))), mib(MIN_FREE), ctx.saturating_sub(short.div_ceil(per_pos))));
+    }
+    Ok(())
+}
+
+/// Depois de tudo carregado (retrato, DFlash2): se o workspace do bloco de PREFILL_T_MAX colunas ainda deixa `MIN_FREE`
+/// livres, o prefill sobe para ele (~+310 MiB de workspace, prefill ~9 % mais rapido; ver docs/prefill-chunks.md).
+/// `QR_PREFILL_T` fixa o bloco e desliga isto.
+fn prefill_t_up(m: &Model) -> Res<()> {
+    let t = m.prefill_t();
+    if std::env::var_os("QR_PREFILL_T").is_some() || t >= PREFILL_T_MAX { return Ok(()); }
+    let ws = |t: usize| m.prefill_ws_bytes(t).unwrap_or(0) + (32 << 20);
+    if m.free_vram()? >= MIN_FREE + ws(PREFILL_T_MAX) {
+        m.set_prefill_t(PREFILL_T_MAX);
+        eprintln!("VRAM: prefill em blocos de {PREFILL_T_MAX} colunas ({} MiB a mais de workspace)", (ws(PREFILL_T_MAX) - ws(t)) >> 20);
     }
     Ok(())
 }
@@ -597,6 +611,7 @@ hi<|im_end|>
         eprintln!("especulativo: fontes {:?}{}", sp.mode, if sp.dfl.is_some() { " (com DFlash2)" } else { "" });
         Some(sp)
     } else { None };
+    prefill_t_up(&m)?;
     let mut eng = Engine { m, tok, snap, lg, cand: Vec::new(), ctx, stops, sp, spec };
 
     let server = Server::http(format!("{host}:{port}")).map_err(|e| format!("{host}:{port}: {e}"))?;

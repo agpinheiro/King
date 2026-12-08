@@ -1,4 +1,4 @@
-//! Prefill em lote: o prompt entra em blocos de T tokens (QR_PREFILL_T, padrao e teto 1024) em vez de um `decode` por token.
+//! Prefill em lote: o prompt entra em blocos de T tokens (QR_PREFILL_T, padrao 1024, teto 2048; o king-server sobe para 2048 se a VRAM deixa) em vez de um `decode` por token.
 //!
 //! Por bloco, camada a camada, o forward de um token (`flayer` do fast.rs) com T colunas:
 //! - densos, HC, shared e experts em MMQ (`crate::mmq`, tensor cores int8 portados do llama.cpp; experts em tiles de ate J
@@ -153,7 +153,7 @@ impl<'g> Model<'g> {
         let fw = self.fast.as_ref()?;
         let qsa = fw.s6.get().is_some_and(|k| k.qsa);
         let max_ctx = self.kv.iter().flatten().next()?.max_ctx;
-        Some(Ws::plan(t.clamp(1, 1024), qsa.then_some(max_ctx)))
+        Some(Ws::plan(t.clamp(1, PREFILL_T_MAX), qsa.then_some(max_ctx)))
     }
 
     /// Liga o prefill em lote? (caminho rapido e `QR_PREFILL` != 0)

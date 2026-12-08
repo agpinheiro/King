@@ -29,6 +29,9 @@ const FA_SMEM: usize = FA_WARPS * 2 * 16 * 264 * 2;
 /// PLE (key/value) e projecao do indexer como GEMM f32 (`pf_sgemm_bf16`)? `QR_PF_GEMM=0` volta aos matvec por token.
 fn gemm_on() -> bool { std::env::var("QR_PF_GEMM").map_or(true, |v| v != "0") }
 fn fa_on() -> bool { std::env::var("QR_PF_FA").map_or(true, |v| v != "0") }
+/// `pf_fa` com um token so (listas do QSA, par misto, token impar) na conta transposta (`fa_one`, 32 mma por tile)?
+/// `QR_PF_FA1=0` volta ao `fa_pair` com as 8 linhas repetidas (bit 4 do kvm).
+fn fa1_on() -> bool { std::env::var("QR_PF_FA1").map_or(true, |v| v != "0") }
 /// GDN em chunks de 64 tokens (`gdn_chunk_t`, WY/UT em tensor cores) a partir de quantos tokens no bloco; abaixo disso, a
 /// recorrencia token a token (`gdn_decode_t`, bit a bit com o decode). `QR_PF_GDN=0` desliga, `QR_PF_GDN=n` muda o piso
 /// (no minimo 64: o rascunho mora no xn).
@@ -473,7 +476,7 @@ impl<'g> Model<'g> {
                     self.attn.decode_t(s, qrb, w.big.ptr, kv, w.pos.ptr, bo, by, t).map_err(e)?;
                 } else {
                     let (mut q, mut x, mut kc, mut vc, mut mc, mut pp, mut clp, mut nclp) = (qrb, w.big.ptr, kv.k.ptr, kv.v.ptr, kv.max_ctx as u32, w.pos.ptr, cl, ncl);
-                    let (mut sc, mut kvm, mut pg, mut gt) = (1.0f32 / 16.0, kv.kvm(), bo, by);
+                    let (mut sc, mut kvm, mut pg, mut gt) = (1.0f32 / 16.0, kv.kvm() | if fa1_on() { 0 } else { 4 }, bo, by);
                     if fa_on() {
                         let mut tt = t as i32;
                         // SAFETY: pf_fa(as do pf_attn, int T); grid (N_KV, pares / FA_WARPS).
@@ -658,13 +661,14 @@ mod tests {
             } else { (upload(&s, &q4kv).unwrap(), upload(&s, &q4kv.iter().rev().copied().collect::<Vec<_>>()).unwrap()) };
             // V do q4: a ordem invertida embaralha nibbles e escalas; as escalas precisam continuar finitas
             if kvm != 0 { let mut v = q4kv.clone(); v[..N_KV * max_ctx * 128].reverse(); s.copy_htod(&vc, &v).unwrap(); }
-            let outs: Vec<Vec<f32>> = [false, true].iter().map(|&use_fa| {
+            // pf_attn; pf_fa (token so no fa_one); pf_fa com o bit 4 (token so no fa_pair)
+            let outs: Vec<Vec<f32>> = [None, Some(0), Some(4)].iter().map(|&fa_bits| {
                 let (pg, gt) = (DevBuf::new(t * 4096 * 4).unwrap(), DevBuf::new(t * 4096 * 4).unwrap());
                 let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5) = (dq.ptr, dqkv.ptr, kc.ptr, vc.ptr, max_ctx as u32, dpos.ptr);
                 let (mut a6, mut a7, mut a8, mut a9, mut a10, mut a11, mut a12) =
-                    (if lists { dcl.ptr } else { 0 }, if lists { dncl.ptr } else { 0 }, 1.0f32 / 16.0, kvm, pg.ptr, gt.ptr, t as i32);
+                    (if lists { dcl.ptr } else { 0 }, if lists { dncl.ptr } else { 0 }, 1.0f32 / 16.0, kvm | fa_bits.unwrap_or(0), pg.ptr, gt.ptr, t as i32);
                 unsafe {
-                    if use_fa {
+                    if fa_bits.is_some() {
                         s.launch(fa, Launch { grid: (N_KV as u32, t.div_ceil(2).div_ceil(FA_WARPS) as u32, 1), block: (32 * FA_WARPS as u32, 1, 1), smem: FA_SMEM as u32 },
                             &mut [arg!(a0), arg!(a1), arg!(a2), arg!(a3), arg!(a4), arg!(a5), arg!(a6), arg!(a7), arg!(a8), arg!(a9), arg!(a10), arg!(a11), arg!(a12)]).unwrap();
                     } else {
@@ -676,10 +680,12 @@ mod tests {
                 v.extend(download(&s, &gt, t * 4096).unwrap());
                 v
             }).collect();
-            let (mx, cs) = compare(&outs[1], &outs[0]);
             let scale = outs[0].iter().fold(0f32, |a, b| a.max(b.abs()));
-            eprintln!("pf_fa kvm {kvm} listas {lists}: cos {cs:.7} max|d| {mx:.3e} (max {scale:.3})");
-            assert!(cs > 0.99999 && mx < 1e-2 * scale, "pf_fa kvm {kvm}: cos {cs} max {mx}");
+            for (k, name) in [(1, "fa_one"), (2, "fa_pair")] {
+                let (mx, cs) = compare(&outs[k], &outs[0]);
+                eprintln!("pf_fa ({name}) kvm {kvm} listas {lists}: cos {cs:.7} max|d| {mx:.3e} (max {scale:.3})");
+                assert!(cs > 0.99999 && mx < 1e-2 * scale, "pf_fa ({name}) kvm {kvm}: cos {cs} max {mx}");
+            }
         }
     }
 

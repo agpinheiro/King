@@ -161,18 +161,23 @@ const L_PRIOR: f64 = 1.0;
 /// P(aceita j | aceitou j - 1, p1_j) da regra por confianca.
 const P1_EDGES: [f32; 8] = [0.3, 0.5, 0.65, 0.8, 0.9, 0.95, 0.98, 0.995];
 const NB: usize = P1_EDGES.len() + 1;
-/// Slots com calibracao propria: 1, 2, 3 e 4+.
-const CSLOTS: usize = 4;
+/// Slots com calibracao propria: 1 a 7.
+const CSLOTS: usize = KMAX;
 fn p1_bin(p: f32) -> usize { P1_EDGES.iter().take_while(|&&e| p >= e).count() }
-/// O prior da calibracao: a aceitacao medida por (slot, balde de p1) em 12 fluxos de 29k (deep-new, deep-explain e deep-edit
+/// O prior da calibracao: a aceitacao medida por (slot, balde de p1); no ke-conf (slots 1-4) em 12 fluxos de 29k (deep-new, deep-explain e deep-edit
 /// sem e com raciocinio, chat com raciocinio; greedy e T 0,8; 2026-12-07, tools/spec/sim_conf.py), ~30 mil slots. Fica
 /// perto da diagonal (p1 ja e quase calibrado) e e o mesmo em T 0 e T 0,8: a temperatura muda quantos slots tem p1 alto,
 /// nao a aceitacao dado p1.
+/// Slots 1 a 7 (ke-k6, 2026-12-07): os 12 fluxos acima mais 8 de codigo novo com 3k-12k de contexto (tools/spec/mk_code.py,
+/// raciocinio off, T 0 e 0,8), ~80 mil slots. A curva quase nao muda de slot para slot: dado p1, o slot 7 aceita como o 2.
 const P1_PRIOR: [[f64; NB]; CSLOTS] = [
-    [0.14, 0.35, 0.52, 0.66, 0.75, 0.84, 0.90, 0.97, 0.995],
-    [0.19, 0.28, 0.42, 0.57, 0.68, 0.81, 0.88, 0.94, 0.99],
-    [0.13, 0.27, 0.43, 0.52, 0.69, 0.77, 0.91, 0.91, 0.99],
-    [0.14, 0.26, 0.40, 0.52, 0.70, 0.79, 0.85, 0.92, 0.98],
+    [0.13, 0.34, 0.50, 0.64, 0.74, 0.83, 0.90, 0.96, 0.995],
+    [0.18, 0.29, 0.42, 0.56, 0.68, 0.79, 0.86, 0.94, 0.99],
+    [0.14, 0.28, 0.43, 0.53, 0.68, 0.76, 0.87, 0.92, 0.99],
+    [0.15, 0.28, 0.41, 0.53, 0.70, 0.78, 0.84, 0.92, 0.99],
+    [0.10, 0.27, 0.40, 0.56, 0.67, 0.79, 0.85, 0.93, 0.99],
+    [0.11, 0.29, 0.40, 0.52, 0.69, 0.80, 0.84, 0.95, 0.99],
+    [0.19, 0.29, 0.45, 0.51, 0.72, 0.79, 0.86, 0.93, 0.99],
 ];
 /// Peso do prior (observacoes) e esquecimento por observacao no balde.
 const P1_W: f64 = 20.0;
@@ -182,6 +187,13 @@ const P1_DECAY: f64 = 0.995;
 const C_GATE: u32 = 8;
 const C_GATE_FRAC: f64 = 0.75;
 const C_GAIN_A: f64 = 0.1;
+/// Tamanhos de rascunho do DFlash2 que a regra por confianca escolhe por passo (ate `dk`): o custo do rascunho cresce
+/// com o tamanho (5 camadas sobre um bloco de dk + 1 linhas e a cabeca de dk linhas) e so paga com confianca alta.
+const DKS: [usize; 3] = [3, 5, 7];
+/// Custo inicial do rascunho por tamanho (ms: propose + ingestao rateada, lista curta, int8; o laco corrige online).
+/// Peso do ultimo rascunho na estimativa da aceitacao por slot do proximo (o que escolhe o tamanho).
+const DK_EMA: f64 = 0.5;
+fn d_cost0(dk: usize) -> f64 { 1.05 + 0.12 * dk.saturating_sub(3) as f64 }
 
 /// Uma continuacao proposta em `hist.len() == at` (o lookup inteiro, ate KMAX, ou o rascunho inteiro do DFlash2), esperando
 /// os tokens emitidos para ser resolvida: quantas posicoes teriam sido aceitas se ela inteira tivesse sido verificada.
@@ -242,7 +254,13 @@ pub struct Policy {
     /// ganho medio de ter rascunhado (tokens - lam ms, antes de pagar o rascunho), o portao do rascunho
     c_gain: f64,
     /// o `plan` deste passo chamou o DFlash2 (o custo dele entra no `lam`)
-    drafted: bool,
+    pub(crate) drafted: bool,
+    /// custo do rascunho por tamanho (ms, media movel 0,1 por tamanho) e quantos de cada
+    pub d_costk: [f64; KMAX + 1],
+    pub dk_n: [u64; KMAX + 1],
+    /// tamanho do ultimo rascunho e a estimativa da aceitacao calibrada por slot do proximo (media movel dos rascunhos)
+    last_dk: usize,
+    prev_acc: Vec<f64>,
     /// KING_SPEC_COLLECT=1: toda posicao rascunha o lookup e o DFlash2 sem verificar nada (passo T = 1 sempre): o traco
     /// cobre todas as posicoes e a simulacao pode andar por qualquer politica.
     pub collect: bool,
@@ -258,7 +276,8 @@ impl Policy {
                      .and_then(|f| std::fs::OpenOptions::new().create(true).append(true).open(f).ok()),
                  collect: false, conf: std::env::var("KING_SPEC_CONF").map_or(true, |v| v != "0"),
                  c_tried: [[P1_W; NB]; CSLOTS], c_accd: P1_PRIOR.map(|r| r.map(|x| x * P1_W)),
-                 lam: 0.0, c_gain: 1.0, drafted: false }
+                 lam: 0.0, c_gain: 1.0, drafted: false,
+                 d_costk: std::array::from_fn(d_cost0), dk_n: [0; KMAX + 1], last_dk: 0, prev_acc: vec![] }
     }
 
     /// O melhor k em `KS` (ate `kmax`) para a aceitacao por posicao `acc/tried` e o custo extra `extra` (ms): (k, tokens/ms).
@@ -401,14 +420,23 @@ impl Policy {
         let look = || if d.is_empty() { Plan::none() } else { Plan { src: Src::Lookup, draft: d.to_vec() } };
         if self.lam <= 0.0 { self.lam = 1.0 / self.cost.v(1); }
         let lam = self.lam;
-        let want = self.c_gain > C_GATE_FRAC * lam * self.d_cost || self.d_skip >= C_GATE;
+        let dsz = self.pick_dk(lam);
+        let want = self.c_gain > C_GATE_FRAC * lam * self.d_costk[dsz] || self.d_skip >= C_GATE;
         if !want { self.d_skip += 1; return look(); }
         self.d_skip = 0;
-        let (mut dd, cf) = dflash(self.dk);
+        let (mut dd, cf) = dflash(dsz);
         if dd.is_empty() { return look(); }
         self.drafted = true;
+        self.last_dk = dd.len();
+        self.dk_n[dd.len()] += 1;
         let acc = if cf.len() >= dd.len() { self.conf_acc(&cf[..dd.len()]) }
                   else { (0..=dd.len()).map(|j| if j == 0 { 0.0 } else { self.d_accd[j] / self.d_tried[j] }).collect() };
+        self.prev_acc = if self.prev_acc.len() < 2 { acc.clone() } else {
+            // media 0,5 com a estimativa anterior, slot a slot (o ultimo slot de cada uma repetido alem dela): com so o ultimo
+            // rascunho o tamanho oscilava a toa no chat (sim: 0,975x contra 1,000x)
+            let x = |v: &[f64], j: usize| v[j.min(v.len() - 1)];
+            (0..=KMAX).map(|j| DK_EMA * x(&acc, j) + (1.0 - DK_EMA) * x(&self.prev_acc, j)).collect()
+        };
         self.push(hist, Src::Dflash, 0, &dd, cf);
         let (k, dv) = self.best_k_lam(&acc, dd.len(), lam);
         self.c_gain = (1.0 - C_GAIN_A) * self.c_gain + C_GAIN_A * (dv - (1.0 - lam * self.cost.v(1)));
@@ -424,12 +452,30 @@ impl Policy {
         Plan { src: Src::Dflash, draft: dd }
     }
 
+    /// O tamanho do proximo rascunho do DFlash2 (em `DKS`, ate `dk`): a aceitacao calibrada dos slots dos ultimos rascunhos
+    /// (media movel `DK_EMA`) faz as vezes da do proximo (a confianca do drafter anda em trechos: codigo previsivel, texto
+    /// livre), com o ultimo slot repetido alem dela, e o tamanho maximiza o valor do melhor k ate ele (tokens - lam * V(k + 1)) menos
+    /// lam * custo(tamanho). Sem rascunho anterior, 3.
+    fn pick_dk(&self, lam: f64) -> usize {
+        let top = k_fit(self.dk);
+        if self.prev_acc.len() < 2 || top <= 3 { return top.min(3); }
+        let (mut best, mut bd) = (f64::NEG_INFINITY, 3);
+        for &d in DKS.iter().filter(|&&d| d <= top) {
+            let a: Vec<f64> = (0..=d).map(|j| self.prev_acc[j.min(self.prev_acc.len() - 1)]).collect();
+            let v = self.best_k_lam(&a, d, lam).1 - lam * self.d_costk[d];
+            if v > best + 1e-12 { best = v; bd = d; }
+        }
+        bd
+    }
+
     /// O resultado do passo: `a` rascunhos aceitos de `p.draft.len()`, `ms` do rascunho (DFlash2: o custo medido). So
     /// contadores e o custo do DFlash2: a aceitacao por posicao vem do `resolve`, no `plan` seguinte.
     pub fn learn(&mut self, p: &Plan, a: usize, ms: f64) {
         let k = p.draft.len();
         // o preco do ms: tokens/ms deste passo pela tabela online (o rascunho do DFlash2 entra se foi feito)
-        let t = self.cost.v(k + 1) + if self.drafted { self.d_cost } else { 0.0 };
+        let dc = if self.conf && !self.d_force { self.d_costk[self.last_dk] } else { self.d_cost };
+        let t = self.cost.v(k + 1) + if self.drafted { dc } else { 0.0 };
+        if self.drafted && ms > 0.0 { let c = &mut self.d_costk[self.last_dk]; *c = 0.9 * *c + 0.1 * ms; }
         if self.lam > 0.0 && t > 0.0 { self.lam = 0.98 * self.lam + 0.02 * (a + 1) as f64 / t; }
         let i = match p.src {
             Src::None => { self.t1_steps += 1; return; }
@@ -464,8 +510,13 @@ impl Policy {
         let d = |i: usize| -> [u64; 4] { std::array::from_fn(|j| self.stats[i][j] - m0.0[i][j]) };
         let (st, t1) = ([d(0), d(1)], self.t1_steps - m0.1);
         let f = |s: &[u64; 4]| if s[0] == 0 { "0".to_string() } else { format!("{} passos, {} rascunhados, {} aceitos ({:.0} %), {:.2} tokens/passo", s[0], s[1], s[2], 100.0 * s[2] as f64 / s[1].max(1) as f64, s[3] as f64 / s[0] as f64) };
-        format!("lookup {}; dflash2 {}{}; T=1 {} passos; V(1) {:.2} ms, V(4) {:.2} ms", f(&st[0]), f(&st[1]),
-                if self.d_shadow > 0 { format!(" ({} rascunhos sem verificar no total)", self.d_shadow) } else { String::new() }, t1, self.cost.v(1), self.cost.v(4))
+        format!("lookup {}; dflash2 {}{}; T=1 {} passos; V(1) {:.2} ms, V(4) {:.2} ms, V(6) {:.2} ms, V(8) {:.2} ms", f(&st[0]), f(&st[1]),
+                if self.d_shadow > 0 { format!(" ({} rascunhos sem verificar no total)", self.d_shadow) } else { String::new() }, t1,
+                self.cost.v(1), self.cost.v(4), self.cost.v(6), self.cost.v(8))
+            + &if self.dk_n[5] + self.dk_n[7] > 0 {
+                format!("; rascunhos de 3/5/7 no total {}/{}/{} a {:.2}/{:.2}/{:.2} ms", self.dk_n[3], self.dk_n[5], self.dk_n[7],
+                        self.d_costk[3], self.d_costk[5], self.d_costk[7])
+            } else { String::new() }
     }
 }
 
@@ -682,9 +733,50 @@ mod tests {
                 let i = s.len().min(h.len());
                 if right { s[i..(i + k).min(s.len())].to_vec() } else { vec![u32::MAX; k] }
             }, p1);
-            let tail = &ks[ks.len() - 50..ks.len() - 1];
+            // os ultimos passos ficam de fora: perto do fim da sequencia o "drafter" devolve menos de 3 tokens
+            let tail = &ks[ks.len() - 50..ks.len() - 3];
             if right { assert!(tail.iter().all(|&k| k == 3), "{tail:?}"); } else { assert!(tail.iter().all(|&k| k == 0), "{tail:?}"); }
         }
+    }
+
+    /// Tamanho do rascunho por passo (ke-k6): com o drafter seguro o tamanho sobe de 3 para 7 e o k vai junto; inseguro,
+    /// fica em 3 (o rascunho de 7 custa mais e os slots alem do 3 nao pagam).
+    #[test]
+    fn conf_dk_by_confidence() {
+        for (p1, want) in [(0.999f32, 7usize), (0.6, 3)] {
+            let mut p = Policy::new(Cost::measured(), true, 7);
+            p.lookup = false;
+            let mut asked = vec![];
+            let mut ks = vec![];
+            for i in 0..40u32 {
+                let pl = p.plan(&[1, 2, 100 + i], &mut |k| { asked.push(k); ((0..k as u32).collect(), vec![(p1, 1.0); k]) });
+                ks.push(pl.draft.len());
+                p.learn(&pl, pl.draft.len(), d_cost0(asked.last().copied().unwrap_or(3)));
+            }
+            assert_eq!(asked[0], 3, "sem rascunho anterior: 3");
+            assert!(asked[1..].iter().all(|&k| k == want), "p1 {p1}: {asked:?}");
+            if want == 7 { assert!(ks[1..].iter().all(|&k| k == 7), "{ks:?}"); }
+        }
+        // dk = 3 (KING_SPEC_DK=3) prende o tamanho em 3
+        let mut p = Policy::new(Cost::measured(), true, 3);
+        p.lookup = false;
+        for i in 0..5u32 {
+            let pl = p.plan(&[1, 2, 100 + i], &mut |k| { assert_eq!(k, 3); ((0..k as u32).collect(), vec![(0.999, 1.0); k]) });
+            p.learn(&pl, 3, 1.0);
+        }
+    }
+
+    /// O custo do rascunho e aprendido por tamanho.
+    #[test]
+    fn conf_dk_cost_per_size() {
+        let mut p = Policy::new(Cost::measured(), true, 7);
+        p.lookup = false;
+        for i in 0..60u32 {
+            let pl = p.plan(&[1, 2, 100 + i], &mut |k| ((0..k as u32).collect(), vec![(0.999, 1.0); k]));
+            p.learn(&pl, pl.draft.len(), 2.5);
+        }
+        assert!((p.d_costk[7] - 2.5).abs() < 0.05, "{:?}", p.d_costk);
+        assert!((p.d_costk[3] - d_cost0(3)).abs() < 0.2, "{:?}", p.d_costk);
     }
 
     /// KING_SPEC_DFORCE continua verificando os dk rascunhos, qualquer que seja a confianca.

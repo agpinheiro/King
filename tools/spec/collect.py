@@ -6,12 +6,14 @@ import http.client, json, os, re, sys
 
 PORT, TRACE, OUT = int(sys.argv[1]), sys.argv[2], sys.argv[3]
 NMAX = int(sys.argv[4]) if len(sys.argv) > 4 else 1500
-PROMPTS = os.environ.get("KING_PROMPTS", "E:/DEV/King/logs/at/prompts")
+# KING_PROMPTS: pastas separadas por ';' (a primeira que tiver o arquivo vale)
+PROMPTS = os.environ.get("KING_PROMPTS", "E:/DEV/King/logs/at/prompts").split(";")
 SHORT = "Plan a 5-day trip to Lisbon for a couple who like food and history: day by day, with a budget estimate."
 
 def user(w):
     if w == "chat": return SHORT
-    t = open(f"{PROMPTS}/{w}.txt", encoding="utf-8").read()
+    f = next((f"{d}/{w}.txt" for d in PROMPTS if os.path.exists(f"{d}/{w}.txt")), f"{PROMPTS[0]}/{w}.txt")
+    t = open(f, encoding="utf-8").read()
     return re.search(r"<\|im_start\|>user\n(.*?)<\|im_end\|>", t, re.S).group(1)
 
 def post(body):
@@ -23,6 +25,9 @@ def size(): return os.path.getsize(TRACE) if TRACE != "-" and os.path.exists(TRA
 
 ALL = [(w, e, t) for w in ["deep-new", "deep-explain"] for e in ["off", "high"] for t in [0.0, 0.8]] + \
       [("chat", "high", 0.0), ("chat", "high", 0.8), ("deep-edit", "off", 0.0), ("deep-edit", "off", 0.8)]
+# KING_CASES=a,b,...: outros prompts (os de codigo do tools/spec/mk_code.py), raciocinio off, T 0 e 0,8
+if os.environ.get("KING_CASES"):
+    ALL = [(w, "off", t) for w in os.environ["KING_CASES"].split(",") for t in [0.0, 0.8]]
 sel = sys.argv[5].split(",") if len(sys.argv) > 5 else None
 res = []
 for w, e, t in ALL:

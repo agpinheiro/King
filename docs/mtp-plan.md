@@ -1486,6 +1486,94 @@ KING_SPEC_CONF=1 KING_DFLASH2=E:/models/Qwen4-35B-A3B-Dflash2 KING_GPU_LOCK=E:/D
   target/release/examples/king --kv q4_0 --ctx 32768 -n 600 --spec --prompt E:/DEV/King/logs/at/prompts/deep-new.txt
 ```
 
+### Fase 1g: o degrau de entrar no NC > 1 (2026-12-07, branch `ke-v2prof`): **degrau medido e decomposto; nenhuma correcao bit a bit ficou mais rapida, kernel inalterado**
+
+Objetivo: achar e cortar o custo fixo de entrar no modo de verificacao (NC > 1). O V(T) cresce ~1,8 ms por coluna a partir
+de T = 2, mas o V(2) fica ~3,5 ms acima do T = 1: sobram ~1,7 ms de "degrau" que nao sao conta de coluna. Exigencia:
+bit a bit contra o T = 1 e T = 1 sem piorar (SASS e tempo). **Resultado: o degrau esta medido e decomposto abaixo, mas a
+unica correcao que ganhou no perfil perdeu sem ele e foi revertida. Nada mudou em `s6.cu` nem em `s6.rs`.**
+
+**O degrau sem perfil** (`--vcheck 2,3,4,6,8`, 240 passos, ms, media de 2 rodadas intercaladas; `main` fd7c019; desktop em 1455 MiB):
+degrau = (V(2) - T1) - (V(3) - V(2)).
+
+| | T = 1 | V(2) | V(3) | V(4) | V(2) - T1 | V(3) - V(2) | degrau |
+|---|---|---|---|---|---|---|---|
+| fundo (q4_0, ctx 32768, deep-edit 29k) | 5,397 | 8,943 | 10,749 | 12,499 | 3,546 | 1,806 | **1,740** |
+| curto (f16, ctx 4096) | 4,795 | 8,011 | 9,344 | 10,452 | 3,216 | 1,333 | **1,883** |
+
+**Onde esta** (fundo, `QR_S6_PROF=1 QR_S6_PROF_VER=1`, us por lancamento, media dos 64 donos por trecho, somas das 30
+camadas GDN / 10 de atencao; o degrau dentro do lancamento e 1717 us, e o perfil infla o V(2) em ~0,25 ms; ver abaixo):
+
+| trecho | T = 1 | V(2) | V(3) | degrau |
+|---|---|---|---|---|
+| GDN, misturador linhas q/k (`rowsm<13,NC,4>`, q pela L2 contra q em smem + dp4a no T = 1) | 247 | 670 | 655 | **+438** |
+| espera E6 (donos esperando o MoE dos aux), GDN + atencao | 171 | 471 | 471 | **+300** |
+| MoE gate/up + h (G), GDN + atencao | 722 | 1379 | 1616 | **+420** |
+| MoE down (D), GDN + atencao | 316 | 837 | 1164 | **+194** |
+| espera E5 + top-k, router, E4 (GDN + atencao) | 251 | 527 | 584 | +220 |
+| atencao: q + k/v novos e espera do grupo | 147 | 352 | 364 | +192 |
+| GDN conv + regra delta; ssm_out + rms | 558 | 746 | 850 | +83 |
+| cabeca | 379 | 452 | 654 | -128 |
+| resto (HC, difusoes, E1/E2, scores/softmax da atencao) | | | | -2 |
+| **total dentro do lancamento (aux)** | **5239** | **8694** | **10432** | **1717** |
+
+Leitura: o degrau e quase todo **troca de caminho**, nao conta de coluna. Com NC > 1 o misturador e o MoE saem do dp4a
+com o peso na smem/registradores do T = 1 para o `rowsm` (IMMA m16n8k32), que tem n = 8 fixo: para 2 colunas paga 8 e
+o epilogo por sub-bloco. E os aux, que carregam o shared expert, terminam o MoE mais tarde (atraso do fim do MoE dos
+aux 17 / 57 / 97 us em T = 1 / 2 / 3), o que vira +300 us de espera E6 nos donos. Fora do lancamento ha mais ~0,3 ms de
+degrau no perfil (parede menos lancamento: 0,17 / 0,47 / 0,45 ms em T = 1 / 2 / 3: commit, hscr, accept, copias), nao
+decomposto.
+
+Achado lateral (em aberto): ha ~6-7 us por camada GDN de latencia de DRAM no inicio do misturador com NC > 1 que muda de
+lugar conforme o codigo: vai para a primeira operacao que toca a DRAM depois da difusao (adiar as cargas do conv a levou
+para o `rowsm`; acelerar q/k a levou para v/z). Nao e o prefetch de q na L2, nem o de k, nem a forma do GEMV.
+
+**O que foi tentado (revertido)**
+- **`rowsn<TY,G,NC>` para NC <= 3** (o `rows` dp4a do T = 1 com o tile lido uma vez para os registradores e o
+  `unit_dot8` rodando NC vezes; q prefetchado na hcb como no T = 1; v/z tambem pelo `rowsn` com o `stage` do hc_down
+  antes). Bit a bit: `QR_VERIFY_EXACT=1`, `QR_VREJ` 0/1/2, fundo e curto, T = 2, 3, ids e entradas da cabeca iguais,
+  |dif| 0,0000; golden 906/1000; PPL 2,3597; SASS de `s6_run`, `s6_run_long`, `s6_run_q4`, `s6_run_long_q4`, `s6_run4`,
+  `s6_run_long_q4_4` e `_8` identico ao de `main`. Mas o tempo, sem perfil e com binarios limpos:
+
+| | V(2) | V(3) | V(4) | V(6) | V(8) |
+|---|---|---|---|---|---|
+| fundo, `main` | 8,943 | 10,749 | 12,499 | 16,105 | 19,344 |
+| fundo, `rowsn` | 9,185 | 10,837 | 12,499 | 16,108 | 19,316 |
+| curto, `main` | 8,011 | 9,344 | 10,452 | 13,196 | 15,562 |
+| curto, `rowsn` | 8,336 | 9,491 | 10,478 | 13,169 | 15,483 |
+
+  +0,24 / +0,33 ms em V(2), +0,09 / +0,15 em V(3); V(4+) e T = 1 iguais (codigo nao alcancado). Perfil dos dois binarios
+  limpos: o q/k cai 666 -> 503 us como esperado, mas **todo o resto do lancamento sobe**, inclusive as camadas de atencao
+  que o diff nao toca (+125 us): E6 +86, conv +57, hc_down do ffn +36, li/lo +24; dentro do lancamento 8680 -> 8919 us.
+  A causa e a alocacao de registradores: com 512 threads por bloco o teto e 128 registradores, e o corpo NC > 1 ja
+  derrama; o frame de pilha de `s6_run2` foi de 656 para 840 B e o de `s6_run_long_q4_2` de 720 para 832 B
+  (`cuobjdump --dump-resource-usage`). `rowsn` `__noinline__` (856 B: o ABI da chamada salva os vivos) e so q/k pelo
+  `rowsn` (832-840 B) dao o mesmo. Diff em `logs/v2p/rowsn-nc3.diff`.
+- **Por que o perfil mentiu:** as variantes foram comparadas num binario com chave de runtime (`QR_S6_XP`), e a chave
+  sozinha ja muda a alocacao do kernel inteiro: o caminho "base" desse binario (x0) gastava 9121 us dentro do lancamento,
+  contra 8680 do `main` limpo. O `rowsn` ganhava de um base piorado. Alem disso `QR_S6_PROF` infla o V(2) em ~0,25 ms
+  (9,19-9,24 contra 8,94) e quase nao mexe no T = 1.
+- No mesmo binario de chave, todos sem ganho: `rows` por coluna para q/k; sem o prefetch de q na L2; k prefetchado na L2;
+  cargas do conv adiadas; `rowsn` so em v/z; `rowsn` em NC = 4 (V(4) +0,19 ms).
+
+**Licoes para a proxima rodada**
+- A/B de NC > 1 so entre builds limpos e sem `QR_S6_PROF`; o perfil serve para achar o trecho, nao para decidir.
+- Antes da GPU, olhar o STACK de `s6_run2/3` e `s6_run_long_q4_2/3` no cubin (nvcc com os flags do build.rs +
+  `cuobjdump --dump-resource-usage`): mudanca que sobe o STACK paga no lancamento inteiro.
+- O que sobra para cortar o degrau passa por pressao de registradores, nao por GEMV mais rapido: tirar estado vivo do
+  corpo NC > 1 (mover para a smem) ate o STACK cair; reequilibrar o shared expert dos aux no NC > 1 (os +300 us de E6);
+  e decompor os ~0,3 ms fora do lancamento.
+
+**Reproduzir** (cada medida sob `KING_GPU_LOCK=E:/DEV/King/logs/gpu.lock sh tools/gpulock.sh ...`, com KING_MODEL):
+- V(T): `king --kv q4_0 --prompt E:/DEV/King/logs/vt2/prompts/deep-edit.txt --ctx 32768 --vcheck 2,3,4,6,8 -n 240`
+  (fundo) e `king --ctx 4096 --vcheck 2,3,4,6,8 -n 240` (curto).
+- Perfil: o mesmo fundo com `--vcheck 2 -n 96` e `QR_S6_PROF=1` (T = 1) ou `QR_S6_PROF=1 QR_S6_PROF_VER=1` (V(2); V(3)
+  com `--vcheck 3`).
+- Pilha: `nvcc -cubin -gencode=arch=compute_86,code=sm_86 -O3 -std=c++17 -lineinfo -fmad=false -Xcompiler
+  /Zc:preprocessor -I. s6.cu` em `crates/king-cuda/kernels` e `cuobjdump --dump-resource-usage s6.cubin`.
+
+**Invariantes:** `s6.cu` e `s6.rs` iguais a `main` (so docs neste branch).
+
 ### Fase 2 — MTP n=1 greedy no `king` CLI (3–4 dias). **Primeiro marco útil.**
 
 - Carregar o `blk.40` do GGUF principal. Q5_K por linhas usa o leitor que já existe. Os tensores lidos por colunas

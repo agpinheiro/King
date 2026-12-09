@@ -1,4 +1,4 @@
-//! Prefill em lote: o prompt entra em blocos de T tokens (QR_PREFILL_T, padrao 1024, teto 2048; o king-server sobe para 2048 se a VRAM deixa) em vez de um `decode` por token.
+//! Prefill em lote: o prompt entra em blocos de T tokens (QR_PREFILL_T, padrao 1024, teto 4096; o king-server sobe para 4096 ou 2048 se a VRAM deixa) em vez de um `decode` por token.
 //!
 //! Por bloco, camada a camada, o forward de um token (`flayer` do fast.rs) com T colunas:
 //! - densos, HC, shared e experts em MMQ (`crate::mmq`, tensor cores int8 portados do llama.cpp; experts em tiles de ate J
@@ -9,6 +9,8 @@
 //!   par de tokens (`QR_PF_FA=0`: `pf_attn`, escalar, um bloco por (cabeca kv, token));
 //! - QSA (King Engine com o indexer ligado): k_raw, pools que fecham, anel e, acima de 2048, top-512 pools + cauda por token,
 //!   com a mesma conta do s6.cu. O estado do indexer fica como o decode token a token deixaria.
+//! A entrada de cada bloco (PLE do host, posicoes, linhas do token_embd) vai de memoria pinned, e a do bloco seguinte e
+//! montada enquanto a GPU roda o atual (`QR_PF_AHEAD=0`: so depois do sync).
 //! Depois do prefill o decode continua por qualquer caminho: estados GDN, KV, historico da PLE e indexer sao os mesmos.
 use super::*;
 use crate::gdn::{gdn_chunk_t, gdn_decode_t};
@@ -27,17 +29,41 @@ const FA_SMEM: usize = FA_WARPS * 2 * 16 * 264 * 2;
 /// PLE (key/value) e projecao do indexer como GEMM f32 (`pf_sgemm_bf16`)? `QR_PF_GEMM=0` volta aos matvec por token.
 fn gemm_on() -> bool { std::env::var("QR_PF_GEMM").map_or(true, |v| v != "0") }
 fn fa_on() -> bool { std::env::var("QR_PF_FA").map_or(true, |v| v != "0") }
+/// `pf_fa` com um token so (listas do QSA, par misto, token impar) na conta transposta (`fa_one`, 32 mma por tile)?
+/// `QR_PF_FA1=0` volta ao `fa_pair` com as 8 linhas repetidas (bit 4 do kvm).
+fn fa1_on() -> bool { std::env::var("QR_PF_FA1").map_or(true, |v| v != "0") }
 /// GDN em chunks de 64 tokens (`gdn_chunk_t`, WY/UT em tensor cores) a partir de quantos tokens no bloco; abaixo disso, a
 /// recorrencia token a token (`gdn_decode_t`, bit a bit com o decode). `QR_PF_GDN=0` desliga, `QR_PF_GDN=n` muda o piso
 /// (no minimo 64: o rascunho mora no xn).
 fn gdn_chunk_min() -> usize { std::env::var("QR_PF_GDN").ok().and_then(|v| v.parse().ok()).map_or(64, |n: usize| if n == 0 { usize::MAX } else { n.max(64) }) }
 /// hc_pre fundido no fim do matmul do hc_up (MMQ Q6_K)? `QR_PF_HCE=0` volta ao gate na memoria + `hc_pre_t`.
 fn hce_on() -> bool { std::env::var("QR_PF_HCE").map_or(true, |v| v != "0") }
+/// Prompt minimo (tokens) para o prefill pegar as copias por colunas emprestadas (`Model::set_prefill_lend`).
+const LEND_MIN: usize = 2048;
 const NCAT: usize = 10;
 const CATS: [&str; NCAT] = ["hc (mix/norm/post)", "densos (gemv_t)", "GDN recorrencia", "atencao", "indexer QSA", "roteador", "experts", "shared", "PLE", "cabeca/logits"];
 
 pub(super) struct PfK { _m: Module, proj: Function, qk: Function, pool: Function, ring: Function, score: Function, select: Function, attn: Function, fa: Function,
-    group: Function, gather: Function, scatter: Function, sgemm: Function, sgemm_bf: Function, mq: Option<Mmq> }
+    group: Function, gather: Function, scatter: Function, sgemm: Function, sgemm_bf: Function, mq: Option<Mmq>,
+    /// As duas entradas de bloco do host (`PfIn`), guardadas entre prefills: fixar a memoria custa caro.
+    inb: Cell<Option<Box<[PfIn; 2]>>> }
+
+/// Entrada de um bloco montada pelo host em memoria pinned, para a copia nao esperar o stream: PLE [T][2048] f32, posicoes
+/// u32, indices i32 e, sem a tabela na GPU, as linhas do token_embd [T][EROW]. ~8,5 KiB por coluna.
+struct PfIn { t: usize, emb: PinnedBuf, pos: PinnedBuf, tk: PinnedBuf, rows: PinnedBuf }
+impl PfIn {
+    fn new(t: usize) -> Res<Self> {
+        let b = |n: usize| PinnedBuf::new(n).map_err(e);
+        Ok(Self { t, emb: b(t * 2048 * 4)?, pos: b(t * 4)?, tk: b(t * 4)?, rows: b(t * EROW)? })
+    }
+}
+/// A memoria pinned vista como `[T]` (alinhada a pagina; T de 4 bytes).
+fn pin_as<T: Copy>(b: &mut PinnedBuf) -> &mut [T] {
+    // SAFETY: cuMemHostAlloc devolve memoria alinhada a pagina, de `bytes` bytes, viva enquanto `b`.
+    unsafe { std::slice::from_raw_parts_mut(b.as_ptr().cast(), b.bytes / std::mem::size_of::<T>()) }
+}
+/// Monta o bloco seguinte no host enquanto a GPU roda o atual? `QR_PF_AHEAD=0` monta depois do sync, com a GPU parada.
+fn ahead_on() -> bool { std::env::var("QR_PF_AHEAD").map_or(true, |v| v != "0") }
 impl PfK {
     fn new(nsm: usize) -> Res<Self> {
         let m = Module::load(king_cuda::cubin::PREFILL).map_err(e)?;
@@ -45,7 +71,7 @@ impl PfK {
         let attn = f("pf_attn")?;
         attn.set_max_dynamic_smem(ATTN_SMEM as u32).map_err(e)?;
         let mq = if mmq_on() { Some(Mmq::new(nsm).map_err(e)?) } else { None };
-        Ok(Self { mq, fa: f("pf_fa")?, sgemm: f("pf_sgemm_nt")?, sgemm_bf: f("pf_sgemm_bf16")?, group: f("pf_moe_group")?, gather: f("pf_moe_gather")?, scatter: f("pf_moe_scatter")?, proj: f("pf_ix_proj")?, qk: f("pf_ix_qk")?, pool: f("pf_ix_pool")?, ring: f("pf_ix_ring")?, score: f("pf_ix_score")?, select: f("pf_ix_select")?, attn, _m: m })
+        Ok(Self { mq, inb: Cell::new(None), fa: f("pf_fa")?, sgemm: f("pf_sgemm_nt")?, sgemm_bf: f("pf_sgemm_bf16")?, group: f("pf_moe_group")?, gather: f("pf_moe_gather")?, scatter: f("pf_moe_scatter")?, proj: f("pf_ix_proj")?, qk: f("pf_ix_qk")?, pool: f("pf_ix_pool")?, ring: f("pf_ix_ring")?, score: f("pf_ix_score")?, select: f("pf_ix_select")?, attn, _m: m })
     }
 }
 
@@ -69,7 +95,9 @@ fn moe_g(npair: usize) -> usize {
 /// hc_pre e o hc_post_norm (cabe com T >= 64: 8 KiB e 392 B por token de T arredondado para 64).
 struct Ws {
     t: usize,
-    r: DevBuf, xn: DevBuf, li: DevBuf, lo: DevBuf, inj: DevBuf, a: DevBuf, y: DevBuf, big: DevBuf, bb: DevBuf, ba: DevBuf, kn: DevBuf,
+    r: DevBuf, xn: DevBuf, li: DevBuf, lo: DevBuf, inj: DevBuf, a: DevBuf,
+    /// Escala da norma [T][4] que o post_norm grava no lugar do xn quando o hc_up fundido refaz o xn do R (`hck`).
+    hk: DevBuf, y: DevBuf, big: DevBuf, bb: DevBuf, ba: DevBuf, kn: DevBuf,
     logits_r: DevBuf, ids: DevBuf, wts: DevBuf, sgu: DevBuf, sh: DevBuf, moe: DevBuf, ffn: DevBuf, c: DevBuf, toks: DevBuf, pos: DevBuf,
     /// Linhas do `token_embd` do bloco, quando a tabela inteira nao esta na GPU (`FastW::tbl`).
     rows: DevBuf,
@@ -87,51 +115,69 @@ struct Ws {
     prof: Option<RefCell<([f64; NCAT], Instant)>>,
 }
 impl Ws {
-    fn new(t: usize, qsa_ctx: Option<usize>) -> Res<Self> {
+    /// Workspace de `t` colunas. Com `lent` (as copias por colunas do King Engine, `S6::lend`) a arena usa essa memoria antes
+    /// de pedir regioes ao driver (`need`).
+    fn new(t: usize, qsa_ctx: Option<usize>, lent: Option<(u64, usize)>) -> Res<Self> {
         // ~40 buffers que caem juntos: numa arena, a regiao inteira volta ao driver no drop
-        let _arena = king_cuda::Arena::open();
-        let ix = match qsa_ctx {
-            Some(ctx) => { let scs = ctx.div_ceil(4);
-                Some((f32buf(t * IXR)?, f32buf(t * 512)?, f32buf(t * 128)?, f32buf(TS * scs)?, f32buf(t * CLMAX)?, f32buf(t)?, scs)) }
-            None => None,
-        };
-        let g = 2 * t + N_EXPERT;
-        let grp = if std::env::var("QR_PF_GROUP").map_or(true, |v| v != "0") {
-            Some((f32buf(g)?, f32buf(4 * g)?, f32buf(1)?, f32buf(4 * g * N_EMBD)?, f32buf(4 * g * 2 * N_FF)?)) } else { None };
-        let mmq = if mmq_on() { Some((DevBuf::new(crate::mmq::y_bytes(MMQ_KMAX, t)).map_err(e)?, f32buf(MMQ_TMP)?)) } else { None };
-        let (mgrp, grp) = if mmq.is_some() && grp.is_some() && std::env::var("QR_MMQ_MOE").map_or(true, |v| v != "0") {
-            let np = t * N_USED;
-            let mg = crate::mmq::max_tiles(np, 16);
-            (Some([f32buf(mg)?, f32buf(mg)?, f32buf(np)?, f32buf(1)?, DevBuf::new(crate::mmq::y_bytes(N_EMBD, np)).map_err(e)?, f32buf(np * 2 * N_FF)?,
-                   DevBuf::new(crate::mmq::y_bytes(N_FF, np)).map_err(e)?]), None)
-        } else { (None, grp) };
-        Ok(Self { mmq, mgrp, grp, t, r: f32buf(t * R_LEN)?, xn: f32buf(t * R_LEN)?, li: f32buf(t * 260)?, lo: f32buf(t * 256)?, inj: f32buf(t * 4)?,
-            a: f32buf(t * N_EMBD)?, y: f32buf(t * N_EMBD)?, big: f32buf(t * 20480)?, bb: f32buf(t * 8192)?, ba: f32buf(t * 64)?, kn: f32buf(t * 512)?,
-            logits_r: f32buf(t * N_ROUTER)?, ids: f32buf(t * N_USED)?, wts: f32buf(t * N_USED)?, sgu: f32buf(t * 2 * N_FF)?, sh: f32buf(t * N_EMBD)?,
-            moe: f32buf(t * N_EMBD)?, ffn: f32buf(t * N_EMBD)?, c: f32buf(t * N_EMBD)?, toks: f32buf(t)?, pos: f32buf(t)?, rows: DevBuf::new(t * EROW).map_err(e)?,
-            lg: f32buf(4 * 248320)?, out: f32buf(4)?, ix,
-            prof: std::env::var("QR_PF_PROF").is_ok_and(|v| v == "1").then(|| RefCell::new(([0.0; NCAT], Instant::now()))) })
+        let arena = king_cuda::Arena::open();
+        if let Some((base, n)) = lent { arena.lend(base, n); }
+        // do maior para o menor (os grandes no emprestimo, os pequenos dividem regioes), entregues na ordem de `sizes`
+        let sz = Self::sizes(t, qsa_ctx);
+        let mut bufs: Vec<Option<DevBuf>> = (0..sz.len()).map(|_| None).collect();
+        for i in Self::order(&sz) { bufs[i] = Some(DevBuf::new(sz[i]).map_err(e)?); }
+        let mut it = bufs.into_iter().map(Option::unwrap);
+        let mut nb = move || it.next().expect("Ws::sizes");
+        let (grp, mmq, moe) = Self::cfg();
+        let ix = qsa_ctx.map(|ctx| (nb(), nb(), nb(), nb(), nb(), nb(), ctx.div_ceil(4)));
+        let mmq = mmq.then(|| (nb(), nb()));
+        let mgrp = moe.then(|| [nb(), nb(), nb(), nb(), nb(), nb(), nb()]);
+        let grp = (grp && !moe).then(|| (nb(), nb(), nb(), nb(), nb()));
+        let w = Self { mmq, mgrp, grp, t, r: nb(), xn: nb(), li: nb(), lo: nb(), inj: nb(), hk: nb(), a: nb(), y: nb(), big: nb(), bb: nb(), ba: nb(), kn: nb(),
+            logits_r: nb(), ids: nb(), wts: nb(), sgu: nb(), sh: nb(), moe: nb(), ffn: nb(), c: nb(), toks: nb(), pos: nb(), rows: nb(), lg: nb(), out: nb(), ix,
+            prof: std::env::var("QR_PF_PROF").is_ok_and(|v| v == "1").then(|| RefCell::new(([0.0; NCAT], Instant::now()))) };
+        debug_assert_eq!(w.bytes(), sz.iter().sum::<usize>());
+        Ok(w)
     }
-    /// Bytes que `new(t, qsa_ctx)` pede, sem alocar (o teste `ws_plan_matches` confere com `bytes`).
-    fn plan(t: usize, qsa_ctx: Option<usize>) -> usize {
-        let mut f = t * (2 * R_LEN + 260 + 256 + 4 + 2 * N_EMBD + 20480 + 8192 + 64 + 512 + N_ROUTER + 2 * N_USED + 2 * N_FF + 4 * N_EMBD + 2) + 4 * 248320 + 4;
-        if let Some(ctx) = qsa_ctx { f += t * (IXR + 512 + 128 + CLMAX + 1) + TS * ctx.div_ceil(4); }
-        let mut b = t * EROW;
+    /// (experts agrupados, MMQ, experts em MMQ): QR_PF_GROUP, QR_MMQ, QR_MMQ_MOE.
+    fn cfg() -> (bool, bool, bool) {
         let grp = std::env::var("QR_PF_GROUP").map_or(true, |v| v != "0");
         let mmq = mmq_on();
-        if mmq { b += crate::mmq::y_bytes(MMQ_KMAX, t); f += MMQ_TMP; }
-        if mmq && grp && std::env::var("QR_MMQ_MOE").map_or(true, |v| v != "0") {
+        (grp, mmq, mmq && grp && std::env::var("QR_MMQ_MOE").map_or(true, |v| v != "0"))
+    }
+    /// Bytes de cada buffer de `new(t, qsa_ctx)`, na ordem dos campos: ix, mmq, mgrp | grp, depois r .. out.
+    fn sizes(t: usize, qsa_ctx: Option<usize>) -> Vec<usize> {
+        let (grp, mmq, moe) = Self::cfg();
+        let mut v = vec![];
+        if let Some(ctx) = qsa_ctx { v.extend([t * IXR, t * 512, t * 128, TS * ctx.div_ceil(4), t * CLMAX, t].map(|n| 4 * n)); }
+        if mmq { v.extend([crate::mmq::y_bytes(MMQ_KMAX, t), 4 * MMQ_TMP]); }
+        if moe {
             let np = t * N_USED;
-            f += 2 * crate::mmq::max_tiles(np, 16) + np + 1 + np * 2 * N_FF;
-            b += crate::mmq::y_bytes(N_EMBD, np) + crate::mmq::y_bytes(N_FF, np);
+            let mg = crate::mmq::max_tiles(np, 16);
+            v.extend([4 * mg, 4 * mg, 4 * np, 4, crate::mmq::y_bytes(N_EMBD, np), 4 * np * 2 * N_FF, crate::mmq::y_bytes(N_FF, np)]);
         } else if grp {
             let g = 2 * t + N_EXPERT;
-            f += g + 4 * g + 1 + 4 * g * N_EMBD + 4 * g * 2 * N_FF;
+            v.extend([g, 4 * g, 1, 4 * g * N_EMBD, 4 * g * 2 * N_FF].map(|n| 4 * n));
         }
-        4 * f + b
+        v.extend([t * R_LEN, t * R_LEN, t * 260, t * 256, t * 4, t * 4, t * N_EMBD, t * N_EMBD, t * 20480, t * 8192, t * 64, t * 512,
+                  t * N_ROUTER, t * N_USED, t * N_USED, t * 2 * N_FF, t * N_EMBD, t * N_EMBD, t * N_EMBD, t * N_EMBD, t, t].map(|n| 4 * n));
+        v.extend([t * EROW, 4 * 4 * 248320, 4 * 4]);
+        v
+    }
+    /// Ordem de alocacao: do maior para o menor (estavel).
+    fn order(sz: &[usize]) -> Vec<usize> {
+        let mut o: Vec<usize> = (0..sz.len()).collect();
+        o.sort_by_key(|&i| std::cmp::Reverse(sz[i]));
+        o
+    }
+    /// Bytes que `new(t, qsa_ctx)` pede, sem alocar (o teste `ws_plan_matches` confere com `bytes`).
+    fn plan(t: usize, qsa_ctx: Option<usize>) -> usize { Self::sizes(t, qsa_ctx).iter().sum() }
+    /// VRAM que `new(t, qsa_ctx, lent)` pede ao driver (regioes da arena), com `lent` bytes emprestados.
+    fn need(t: usize, qsa_ctx: Option<usize>, lent: usize) -> usize {
+        let sz = Self::sizes(t, qsa_ctx);
+        king_cuda::arena_need(&Self::order(&sz).into_iter().map(|i| sz[i]).collect::<Vec<_>>(), lent)
     }
     fn bytes(&self) -> usize {
-        let mut n = [&self.r, &self.xn, &self.li, &self.lo, &self.inj, &self.a, &self.y, &self.big, &self.bb, &self.ba, &self.kn, &self.logits_r, &self.ids,
+        let mut n = [&self.r, &self.xn, &self.li, &self.lo, &self.inj, &self.hk, &self.a, &self.y, &self.big, &self.bb, &self.ba, &self.kn, &self.logits_r, &self.ids,
             &self.wts, &self.sgu, &self.sh, &self.moe, &self.ffn, &self.c, &self.toks, &self.pos, &self.rows, &self.lg, &self.out].iter().map(|b| b.bytes).sum::<usize>();
         if let Some((a, b, c, d, f, g, _)) = &self.ix { n += a.bytes + b.bytes + c.bytes + d.bytes + f.bytes + g.bytes; }
         if let Some((a, b, c, d, f)) = &self.grp { n += a.bytes + b.bytes + c.bytes + d.bytes + f.bytes; }
@@ -144,7 +190,10 @@ impl Ws {
 
 /// Estatisticas do ultimo prefill.
 #[derive(Clone, Debug, Default)]
-pub struct PrefillStats { pub tokens: usize, pub chunk: usize, pub secs: f64, pub ws_bytes: usize, pub prof: Vec<(&'static str, f64)> }
+pub struct PrefillStats { pub tokens: usize, pub chunk: usize, pub secs: f64, pub ws_bytes: usize, pub prof: Vec<(&'static str, f64)>,
+    /// Segundos do host montando os blocos (PLE, linhas do token_embd). Com `QR_PF_AHEAD` (padrao) so o primeiro bloco deixa
+    /// a GPU esperando; os outros sao montados enquanto ela roda o anterior.
+    pub host: f64 }
 
 impl<'g> Model<'g> {
     /// Bytes do workspace de um prefill de `t` colunas (sem a sobra da arena, < 32 MiB). Depois do primeiro prefill, que
@@ -154,6 +203,28 @@ impl<'g> Model<'g> {
         let qsa = fw.s6.get().is_some_and(|k| k.qsa);
         let max_ctx = self.kv.iter().flatten().next()?.max_ctx;
         Some(Ws::plan(t.clamp(1, PREFILL_T_MAX), qsa.then_some(max_ctx)))
+    }
+
+    /// Blocos de prefill acima de `own` colunas (ate `prefill_t`) usam as copias por colunas do King Engine como workspace
+    /// (`prefill_ws_lent`), em prompts de 2048 tokens ou mais; nos outros o bloco fica em `own`. 0 desliga.
+    /// Com `own` > 0 e o King Engine montado, ja monta o espelho em RAM pinned das copias (~1 s, senao no primeiro prompt longo).
+    pub fn set_prefill_lend(&self, own: usize) -> Res<()> {
+        self.pf_lend.set(own);
+        if own > 0 { if let Some(k) = self.fast.as_ref().and_then(|f| f.s6.get()) { k.mirror(&self.s)?; } }
+        Ok(())
+    }
+
+    /// Bytes das copias por colunas do King Engine (o que `prefill_ws_lent` empresta); 0 sem ele montado.
+    pub fn prefill_lend_bytes(&self) -> usize { self.fast.as_ref().and_then(|f| f.s6.get()).map_or(0, |k| k.lend_bytes()) }
+
+    /// VRAM que o workspace de `t` colunas pede ao driver com as copias por colunas do King Engine emprestadas (`S6::lend`,
+    /// ~560 MiB que so o decode le, restauradas de um espelho em RAM pinned antes do proximo token). None sem o King
+    /// Engine montado.
+    pub fn prefill_ws_lent(&self, t: usize) -> Option<usize> {
+        let fw = self.fast.as_ref()?;
+        let k = fw.s6.get().filter(|_| fw.mk == 2)?;
+        let max_ctx = self.kv.iter().flatten().next()?.max_ctx;
+        Some(Ws::need(t.clamp(1, PREFILL_T_MAX), k.qsa.then_some(max_ctx), k.lend_bytes()))
     }
 
     /// Liga o prefill em lote? (caminho rapido e `QR_PREFILL` != 0)
@@ -179,39 +250,51 @@ impl<'g> Model<'g> {
             if fw.s6.get().is_none() { let k = self.s6_build(fw)?; let _ = fw.s6.set(k); }
             fw.s6.get().unwrap().qsa
         } else { false };
-        let w = Ws::new(self.pf_t.get().min(toks.len()), qsa.then_some(max_ctx))?;
+        // blocos acima de `pf_lend` colunas so com as copias por colunas emprestadas, e so em prompts longos (a volta delas
+        // custa ~25 ms antes do proximo token)
+        // (QR_PF_LEND=n no lugar do `set_prefill_lend`, lido a cada prefill)
+        let own = std::env::var("QR_PF_LEND").ok().and_then(|v| v.parse().ok()).unwrap_or(self.pf_lend.get());
+        let mut t = self.pf_t.get().min(toks.len());
+        let k6 = fw.s6.get().filter(|_| fw.mk == 2);
+        let lend = own > 0 && t > own && toks.len() >= LEND_MIN && k6.is_some();
+        if own > 0 && t > own && !lend { t = own; }
+        let lent = if lend { Some(k6.unwrap().lend(&self.s)?) } else { None };
+        let w = Ws::new(t, qsa.then_some(max_ctx), lent)?;
         self.vram_mark(&format!("workspace do prefill (T = {})", w.t));
         let mut last = 0u32;
-        let mut p = 0;
+        let (n0, ahead) = (self.tokens.len(), ahead_on());
+        // entradas do host: as do ultimo prefill, se cabem
+        let cap = w.t.max(self.pf_t.get().min(PREFILL_T_MAX));
+        let mut ins = match fw.pf.get().unwrap().inb.take() {
+            Some(b) if b[0].t >= w.t => b,
+            _ => Box::new([PfIn::new(cap)?, PfIn::new(cap)?]),
+        };
+        let th = Instant::now();
+        self.pf_stage(toks, n0, 0, w.t.min(toks.len()), &mut ins[0])?;
+        let mut host = th.elapsed().as_secs_f64();
+        let (mut p, mut cur) = (0, 0);
         while p < toks.len() {
             let t = w.t.min(toks.len() - p);
-            let pos0 = self.tokens.len();
-            let mut emb = Vec::with_capacity(t * 2048);
-            for &tk in &toks[p..p + t] { emb.extend(self.ple_embd(tk)?); self.tokens.push(tk); }
+            let (pos0, np) = (self.tokens.len(), p + t);
+            debug_assert_eq!(pos0, n0 + p);
+            self.tokens.extend_from_slice(&toks[p..np]);
             let fw = self.fast.as_ref().unwrap();
-            let s = &self.s;
-            let tp: Vec<u32> = (0..t).map(|i| (pos0 + i) as u32).collect();
-            s.copy_htod(&w.pos, &tp).map_err(e)?;
+            let (s, inb) = (&self.s, &ins[cur]);
+            s.copy_htod(&w.pos, &inb.pos.as_slice()[..t * 4]).map_err(e)?;
+            s.copy_htod(&w.toks, &inb.tk.as_slice()[..t * 4]).map_err(e)?;
             {
                 // sem a tabela na GPU: as t linhas do bloco vao para `w.rows`, e o indice i le a linha i
-                let raw = self.te.raw().map_or(&[][..], |r| r.0);
-                let (tb, ti, v): (u64, Vec<i32>, usize) = match &fw.tbl {
-                    Some(tb) => (tb.ptr, toks[p..p + t].iter().map(|&x| x as i32).collect(), fw.vocab),
-                    None => {
-                        let mut rows = Vec::with_capacity(t * EROW);
-                        for &x in &toks[p..p + t] { let x = if (x as usize) < fw.vocab { x as usize } else { 0 }; rows.extend_from_slice(&raw[x * EROW..(x + 1) * EROW]); }
-                        s.copy_htod(&w.rows, &rows).map_err(e)?;
-                        (w.rows.ptr, (0..t as i32).collect(), t)
-                    }
+                let (tb, v) = match &fw.tbl {
+                    Some(tb) => (tb.ptr, fw.vocab),
+                    None => { s.copy_htod(&w.rows, &inb.rows.as_slice()[..t * EROW]).map_err(e)?; (w.rows.ptr, t) }
                 };
-                s.copy_htod(&w.toks, &ti).map_err(e)?;
                 let (mut tb, mut tkp, mut v, mut r) = (tb, w.toks.ptr, v as i32, w.r.ptr);
                 // SAFETY: embed_q5k_t(const uchar*, const int*, int, float*): coluna = gridDim.y, R_LEN por coluna.
                 unsafe { s.launch(self.embed_t, Launch { grid: (8, t as u32, 1), block: (256, 1, 1), smem: 0 }, &mut [arg!(tb), arg!(tkp), arg!(v), arg!(r)]).map_err(e)?; }
             }
             for il in 0..N_LAYER {
                 if il == self.ple_il {
-                    s.copy_htod(&w.bb, &emb).map_err(e)?;
+                    s.copy_htod(&w.bb, &inb.emb.as_slice()[..t * 2048 * 4]).map_err(e)?;
                     let (key, value) = (w.big.ptr, Ws::at(&w.big, w.t * 8192));
                     if gemm_on() {
                         // key/value da PLE (BF16) como GEMM em f32: o peso sai da DRAM uma vez por bloco, nao por token
@@ -225,6 +308,14 @@ impl<'g> Model<'g> {
                 self.pf_layer(fw, &w, il, t, pos0, qsa)?;
             }
             self.pmix(fw, &w, &fw.head_hc, t, true, w.c.ptr, self.hcq(fw, &w, &fw.head_hc.down) != 0)?;
+            // o bloco seguinte e montado na outra entrada enquanto a GPU roda este (a outra ficou livre no sync do anterior)
+            let tn = w.t.min(toks.len() - np);
+            if ahead && tn > 0 {
+                s.query().map_err(e)?;   // tira do lote do WDDM o que foi enfileirado: a GPU comeca ja
+                let th = Instant::now();
+                self.pf_stage(toks, n0, np, tn, &mut ins[cur ^ 1])?;
+                host += th.elapsed().as_secs_f64();
+            }
             // logits pedidos (em grupos de 4 colunas) e o do ultimo token
             let (rows, hc) = (fw.head_out.rows, &fw.head_out);
             if let Some(f) = from {
@@ -238,7 +329,7 @@ impl<'g> Model<'g> {
                 }
                 self.tick(&w, 9)?;
             }
-            p += t;
+            p = np;
             if p == toks.len() {
                 fw.fast.gemv_t(s, hc.ty, hc.buf.ptr, Ws::at(&w.c, (t - 1) * N_EMBD), N_EMBD, self.b.logits.ptr, rows, hc.cols, 1).map_err(e)?;
                 let (mut x, mut nn, mut pv, mut pi, mut cnt, mut o) = (self.b.logits.ptr, rows as i32, fw.pv.ptr, fw.pi.ptr, fw.cnt.ptr, w.out.ptr);
@@ -250,11 +341,58 @@ impl<'g> Model<'g> {
                 last = id[0] as u32;
                 self.tick(&w, 9)?;
             } else { s.sync().map_err(e)?; }
+            if !ahead && tn > 0 {
+                let th = Instant::now();
+                self.pf_stage(toks, n0, np, tn, &mut ins[cur ^ 1])?;
+                host += th.elapsed().as_secs_f64();
+            }
+            cur ^= 1;
             if from.is_none() { sink(self.tokens.len(), &[])?; }
         }
-        let st = PrefillStats { tokens: toks.len(), chunk: w.t, secs: t0.elapsed().as_secs_f64(), ws_bytes: w.bytes(),
+        self.fast.as_ref().unwrap().pf.get().unwrap().inb.set(Some(ins));
+        let st = PrefillStats { tokens: toks.len(), chunk: w.t, secs: t0.elapsed().as_secs_f64(), ws_bytes: w.bytes(), host,
                                 prof: w.prof.as_ref().map_or(vec![], |p| CATS.iter().copied().zip(p.borrow().0.iter().copied()).collect()) };
         Ok((last, st))
+    }
+
+    /// Monta em `inb` a entrada dos tokens `toks[p..p + t]`, nas posicoes `n0 + p..`: PLE, posicoes, indices e linhas do
+    /// token_embd. O historico da PLE (dois tokens antes) sai de `self.tokens[..n0]` e de `toks`, entao vale para um bloco
+    /// que ainda nao entrou em `self.tokens`.
+    fn pf_stage(&self, toks: &[u32], n0: usize, p: usize, t: usize, inb: &mut PfIn) -> Res<()> {
+        let fw = self.fast.as_ref().unwrap();
+        assert!(t <= inb.t && p + t <= toks.len() && n0 <= self.tokens.len());
+        let (hist, table, hash) = (&self.tokens[..n0], &self.table, &self.hash);
+        let at = move |g: usize| if g < n0 { hist[g] } else { toks[g - n0] };
+        // ~8 us por token (hash, prefetch das 16 linhas, dequant): em ate 8 threads, de 64 tokens no minimo cada
+        let per = t.div_ceil(std::thread::available_parallelism().map_or(1, |n| n.get()).min(8)).max(64);
+        std::thread::scope(|sc| {
+            let hs: Vec<_> = pin_as::<f32>(&mut inb.emb)[..t * 2048].chunks_mut(per * 2048).enumerate().map(|(c, ch)| sc.spawn(move || -> Res<()> {
+                for (i, o) in ch.chunks_exact_mut(2048).enumerate() {
+                    let j = c * per + i;
+                    let g = n0 + p + j;
+                    let prev: Vec<Option<u32>> = (1..3).map(|k| g.checked_sub(k).map(at)).collect();
+                    o.copy_from_slice(&table.gather(&hash.rows(toks[p + j], &prev))?);
+                }
+                Ok(())
+            })).collect();
+            hs.into_iter().try_for_each(|h| h.join().map_err(|_| "pf_stage: thread da PLE".to_string())?)
+        })?;
+        for (j, x) in pin_as::<u32>(&mut inb.pos)[..t].iter_mut().enumerate() { *x = (n0 + p + j) as u32; }
+        let tk = pin_as::<i32>(&mut inb.tk);
+        match &fw.tbl {
+            Some(_) => for j in 0..t { tk[j] = toks[p + j] as i32; },
+            None => {
+                let raw = self.te.raw().map_or(&[][..], |r| r.0);
+                let rows = &mut inb.rows.as_mut_slice()[..t * EROW];
+                for (j, o) in rows.chunks_exact_mut(EROW).enumerate() {
+                    let x = toks[p + j] as usize;
+                    let x = if x < fw.vocab { x } else { 0 };
+                    o.copy_from_slice(&raw[x * EROW..(x + 1) * EROW]);
+                    tk[j] = j as i32;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// QR_PF_PROF=1: sincroniza e soma o tempo desde o ultimo `tick` na categoria `cat`.
@@ -316,6 +454,14 @@ impl<'g> Model<'g> {
         }
     }
 
+    /// Buffer onde o post_norm grava so a escala da norma (sem o xn f32) para o HC_MIX `hc`, ou 0: o xn quantizado vai
+    /// para o hc_down (`hcq`) e o unico outro leitor e o hc_up fundido, que o refaz do R. `QR_PF_HCK=0` desliga.
+    fn hck(&self, fw: &FastW, w: &Ws, hc: &FHc) -> u64 {
+        let mq = fw.pf.get().unwrap().mq.is_some() && w.mmq.is_some();
+        if mq && hc.fused && self.hcq(fw, w, &hc.down) != 0 && crate::mmq::Mmq::hc_fused(hc.up.ty, hc.up.rows) && hce_on()
+            && std::env::var("QR_PF_HCK").map_or(true, |v| v != "0") { w.hk.ptr } else { 0 }
+    }
+
     /// `pre`: o xn ja veio quantizado do post_norm (`hcq`).
     #[allow(clippy::too_many_arguments)]
     fn pmix(&self, fw: &FastW, w: &Ws, hc: &FHc, t: usize, normed: bool, out: u64, pre: bool) -> Res<()> {
@@ -330,7 +476,10 @@ impl<'g> Model<'g> {
             let (mq, (yq, _)) = (fw.pf.get().unwrap().mq.as_ref().unwrap(), w.mmq.as_ref().unwrap());
             if crate::mmq::Mmq::hc_fused(hc.up.ty, hc.up.rows) && hce_on() {
                 mq.quant(s, hc.up.ty, w.lo.ptr, 256, hc.up.cols, t, t, yq.ptr, None, 0).map_err(e)?;
-                mq.mm_hc(s, hc.up.ty, hc.up.buf.ptr, hc.up.rows, hc.up.cols, yq.ptr, t, w.xn.ptr, R_LEN, out, N_EMBD).map_err(e)?;
+                // normed && pre: o post_norm gravou o xn? (senao so a escala, e o xn sai do R)
+                let hk = if normed && pre { self.hck(fw, w, hc) } else { 0 };
+                let (xn, hk) = if hk != 0 { (w.r.ptr, (hk, hc.norm.ptr)) } else { (w.xn.ptr, (0, 0)) };
+                mq.mm_hc(s, hc.up.ty, hc.up.buf.ptr, hc.up.rows, hc.up.cols, yq.ptr, t, xn, R_LEN, out, N_EMBD, hk).map_err(e)?;
             } else {
                 let gate = Ws::at(&w.big, w.t * 12288);
                 self.pmm(fw, w, &hc.up, w.lo.ptr, 256, gate, t, hc.up.rows / 4)?;
@@ -391,7 +540,7 @@ impl<'g> Model<'g> {
                     self.attn.decode_t(s, qrb, w.big.ptr, kv, w.pos.ptr, bo, by, t).map_err(e)?;
                 } else {
                     let (mut q, mut x, mut kc, mut vc, mut mc, mut pp, mut clp, mut nclp) = (qrb, w.big.ptr, kv.k.ptr, kv.v.ptr, kv.max_ctx as u32, w.pos.ptr, cl, ncl);
-                    let (mut sc, mut kvm, mut pg, mut gt) = (1.0f32 / 16.0, kv.kvm(), bo, by);
+                    let (mut sc, mut kvm, mut pg, mut gt) = (1.0f32 / 16.0, kv.kvm() | if fa1_on() { 0 } else { 4 }, bo, by);
                     if fa_on() {
                         let mut tt = t as i32;
                         // SAFETY: pf_fa(as do pf_attn, int T); grid (N_KV, pares / FA_WARPS).
@@ -409,7 +558,7 @@ impl<'g> Model<'g> {
             }
         }
         let q1 = self.hcq(fw, w, &lw.hc[1].down);
-        self.hcm.hc_post_norm_t(s, w.y.ptr, w.r.ptr, w.inj.ptr, lw.hc[1].norm.ptr, w.xn.ptr, q1, t).map_err(e)?;
+        self.hcm.hc_post_norm_t(s, w.y.ptr, w.r.ptr, w.inj.ptr, lw.hc[1].norm.ptr, w.xn.ptr, q1, self.hck(fw, w, &lw.hc[1]), t).map_err(e)?;
         self.pmix(fw, w, &lw.hc[1], t, true, w.a.ptr, q1 != 0)?;
         let rt = &lw.router;
         if rt.ty == GgmlType::F32 && rt.cols % 16 == 0 && std::env::var("QR_PF_SGEMM").map_or(true, |v| v != "0") {
@@ -469,7 +618,7 @@ impl<'g> Model<'g> {
         let sgate = w.logits_r.ptr + (N_EXPERT * 4) as u64;
         if il + 1 != self.ple_il {
             let q = self.hcq(fw, w, &next.down);
-            self.hcm.moe_post_norm_t(s, ed, w.wts.ptr, w.sh.ptr, sgate, N_ROUTER, w.r.ptr, w.inj.ptr, next.norm.ptr, w.xn.ptr, q, t).map_err(e)?;
+            self.hcm.moe_post_norm_t(s, ed, w.wts.ptr, w.sh.ptr, sgate, N_ROUTER, w.r.ptr, w.inj.ptr, next.norm.ptr, w.xn.ptr, q, self.hck(fw, w, next), t).map_err(e)?;
         }
         else {
             self.hcm.moe_out_t(s, ed, w.wts.ptr, w.sh.ptr, sgate, N_ROUTER, w.moe.ptr, w.ffn.ptr, t).map_err(e)?;
@@ -532,7 +681,31 @@ mod tests {
     fn ws_plan_matches() {
         let _dev = Device::new().unwrap();
         for (t, ctx) in [(1, None), (37, Some(4096)), (256, Some(262144)), (1024, None)] {
-            assert_eq!(Ws::plan(t, ctx), Ws::new(t, ctx).unwrap().bytes(), "t {t} ctx {ctx:?}");
+            assert_eq!(Ws::plan(t, ctx), Ws::new(t, ctx, None).unwrap().bytes(), "t {t} ctx {ctx:?}");
+        }
+    }
+
+    /// Com as copias emprestadas: os buffers que `need` poe no emprestimo caem dentro dele, e o resto da VRAM pedida e a de
+    /// `need` (contada pelos buffers fora do emprestimo e pelas regioes que eles abrem).
+    #[test]
+    fn ws_lends() {
+        let _dev = Device::new().unwrap();
+        // de uma arena, como as copias do King Engine (o emprestimo fica dentro da regiao do dono)
+        let lent = { let _ar = king_cuda::Arena::open(); DevBuf::new(560 << 20).unwrap() };
+        for (t, ctx) in [(512, Some(256000)), (2048, Some(256000)), (2048, None)] {
+            let w = Ws::new(t, ctx, Some((lent.ptr, lent.bytes))).unwrap();
+            let mut all: Vec<&DevBuf> = vec![&w.r, &w.xn, &w.li, &w.lo, &w.inj, &w.hk, &w.a, &w.y, &w.big, &w.bb, &w.ba, &w.kn, &w.logits_r, &w.ids,
+                &w.wts, &w.sgu, &w.sh, &w.moe, &w.ffn, &w.c, &w.toks, &w.pos, &w.rows, &w.lg, &w.out];
+            if let Some((a, b, c, d, f, g, _)) = &w.ix { all.extend([a, b, c, d, f, g]); }
+            if let Some((a, b)) = &w.mmq { all.extend([a, b]); }
+            if let Some(m) = &w.mgrp { all.extend(m.iter()); }
+            if let Some((a, b, c, d, f)) = &w.grp { all.extend([a, b, c, d, f]); }
+            let inside = |b: &DevBuf| b.ptr >= lent.ptr && b.ptr + b.bytes as u64 <= lent.ptr + lent.bytes as u64;
+            assert!(all.iter().all(|b| inside(b) || b.ptr + (b.bytes as u64) <= lent.ptr || b.ptr >= lent.ptr + lent.bytes as u64));
+            let out: usize = all.iter().filter(|b| !inside(b)).map(|b| b.bytes).sum();
+            let need = Ws::need(t, ctx, lent.bytes);
+            eprintln!("t {t} ctx {ctx:?}: plan {} MiB, need {} MiB (sem emprestimo {}), fora {} MiB", Ws::plan(t, ctx) >> 20, need >> 20, Ws::need(t, ctx, 0) >> 20, out >> 20);
+            assert!(out <= need && need < out + (32 << 20), "t {t} ctx {ctx:?}: fora {out}, need {need}");
         }
     }
 
@@ -576,13 +749,14 @@ mod tests {
             } else { (upload(&s, &q4kv).unwrap(), upload(&s, &q4kv.iter().rev().copied().collect::<Vec<_>>()).unwrap()) };
             // V do q4: a ordem invertida embaralha nibbles e escalas; as escalas precisam continuar finitas
             if kvm != 0 { let mut v = q4kv.clone(); v[..N_KV * max_ctx * 128].reverse(); s.copy_htod(&vc, &v).unwrap(); }
-            let outs: Vec<Vec<f32>> = [false, true].iter().map(|&use_fa| {
+            // pf_attn; pf_fa (token so no fa_one); pf_fa com o bit 4 (token so no fa_pair)
+            let outs: Vec<Vec<f32>> = [None, Some(0), Some(4)].iter().map(|&fa_bits| {
                 let (pg, gt) = (DevBuf::new(t * 4096 * 4).unwrap(), DevBuf::new(t * 4096 * 4).unwrap());
                 let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5) = (dq.ptr, dqkv.ptr, kc.ptr, vc.ptr, max_ctx as u32, dpos.ptr);
                 let (mut a6, mut a7, mut a8, mut a9, mut a10, mut a11, mut a12) =
-                    (if lists { dcl.ptr } else { 0 }, if lists { dncl.ptr } else { 0 }, 1.0f32 / 16.0, kvm, pg.ptr, gt.ptr, t as i32);
+                    (if lists { dcl.ptr } else { 0 }, if lists { dncl.ptr } else { 0 }, 1.0f32 / 16.0, kvm | fa_bits.unwrap_or(0), pg.ptr, gt.ptr, t as i32);
                 unsafe {
-                    if use_fa {
+                    if fa_bits.is_some() {
                         s.launch(fa, Launch { grid: (N_KV as u32, t.div_ceil(2).div_ceil(FA_WARPS) as u32, 1), block: (32 * FA_WARPS as u32, 1, 1), smem: FA_SMEM as u32 },
                             &mut [arg!(a0), arg!(a1), arg!(a2), arg!(a3), arg!(a4), arg!(a5), arg!(a6), arg!(a7), arg!(a8), arg!(a9), arg!(a10), arg!(a11), arg!(a12)]).unwrap();
                     } else {
@@ -594,10 +768,12 @@ mod tests {
                 v.extend(download(&s, &gt, t * 4096).unwrap());
                 v
             }).collect();
-            let (mx, cs) = compare(&outs[1], &outs[0]);
             let scale = outs[0].iter().fold(0f32, |a, b| a.max(b.abs()));
-            eprintln!("pf_fa kvm {kvm} listas {lists}: cos {cs:.7} max|d| {mx:.3e} (max {scale:.3})");
-            assert!(cs > 0.99999 && mx < 1e-2 * scale, "pf_fa kvm {kvm}: cos {cs} max {mx}");
+            for (k, name) in [(1, "fa_one"), (2, "fa_pair")] {
+                let (mx, cs) = compare(&outs[k], &outs[0]);
+                eprintln!("pf_fa ({name}) kvm {kvm} listas {lists}: cos {cs:.7} max|d| {mx:.3e} (max {scale:.3})");
+                assert!(cs > 0.99999 && mx < 1e-2 * scale, "pf_fa ({name}) kvm {kvm}: cos {cs} max {mx}");
+            }
         }
     }
 

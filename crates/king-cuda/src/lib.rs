@@ -257,8 +257,9 @@ static LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::ne
 /// Bytes pedidos em `DevBuf`s vivos.
 pub fn live_bytes() -> usize { LIVE.load(std::sync::atomic::Ordering::Relaxed) }
 
-/// Regiao de uma arena: um `cuMemAlloc` dividido entre varios `DevBuf` (`live` deles vivos), do escopo `scope`.
-struct Region { base: u64, cap: usize, used: usize, live: usize, scope: usize }
+/// Regiao de uma arena: um `cuMemAlloc` dividido entre varios `DevBuf` (`live` deles vivos), do escopo `scope`. `own` falso:
+/// memoria emprestada (`Arena::lend`), que nao volta ao driver.
+struct Region { base: u64, cap: usize, used: usize, live: usize, scope: usize, own: bool }
 /// Regioes vivas e o escopo aberto (0 = nenhum: `DevBuf::new` vai direto ao driver).
 static ARENA: std::sync::Mutex<(Vec<Region>, usize, usize)> = std::sync::Mutex::new((Vec::new(), 0, 0));
 /// Regiao minima de uma arena.
@@ -268,22 +269,57 @@ const REGION: usize = 32 << 20;
 /// cada. O driver arredonda toda alocacao grande a 2 MiB: nos ~700 tensores do modelo isso eram ~1 GiB de VRAM. Cada
 /// regiao e liberada quando o ultimo `DevBuf` dela cai; so as do escopo atual recebem alocacoes novas (as de um escopo
 /// anterior nao reaproveitam buracos). Para o que vive junto (pesos, caches, um workspace), nao para temporarios soltos.
-pub struct Arena { prev: usize }
+pub struct Arena { prev: usize, id: usize }
 impl Arena {
     pub fn open() -> Self {
         let mut a = ARENA.lock().unwrap();
         let id = a.2 + 1;
         a.2 = id;
         let prev = std::mem::replace(&mut a.1, id);
-        Self { prev }
+        Self { prev, id }
+    }
+    /// Empresta `[base, base + cap)` (memoria de outro dono, que o chamador garante sem uso ate o ultimo `DevBuf` dela cair)
+    /// como regiao deste escopo: os `DevBuf::new` a usam antes de pedir regioes novas ao driver, e ela nunca e liberada.
+    pub fn lend(&self, base: u64, cap: usize) {
+        ARENA.lock().unwrap().0.push(Region { base, cap, used: 0, live: 0, scope: self.id, own: false });
     }
 }
-impl Drop for Arena { fn drop(&mut self) { ARENA.lock().unwrap().1 = self.prev; } }
+impl Drop for Arena {
+    fn drop(&mut self) {
+        let mut a = ARENA.lock().unwrap();
+        a.1 = self.prev;
+        // emprestimo que ninguem usou: sai ja (os usados saem com o ultimo `DevBuf`)
+        let id = self.id;
+        a.0.retain(|r| r.own || r.scope != id || r.live > 0);
+    }
+}
+
+/// A regiao (de `regs`: (cap, used)) em que um pedido de `b` bytes sobra menos espaco.
+fn fit(regs: impl Iterator<Item = (usize, usize)>, b: usize) -> Option<usize> {
+    regs.enumerate().filter(|&(_, (cap, used))| cap - used >= b).min_by_key(|&(_, (cap, used))| cap - used).map(|(i, _)| i)
+}
+/// Bytes que uma arena nova pede ao driver para os pedidos `sizes` (na ordem), com `lent` bytes emprestados (`Arena::lend`)
+/// antes deles: a mesma conta de `DevBuf::new`, sem alocar.
+pub fn arena_need(sizes: &[usize], lent: usize) -> usize {
+    let mut regs: Vec<(usize, usize)> = if lent > 0 { vec![(lent, 0)] } else { vec![] };
+    let mut need = 0;
+    for &n in sizes {
+        let b = n.max(1).next_multiple_of(256);
+        let i = fit(regs.iter().copied(), b).unwrap_or_else(|| {
+            let cap = b.max(REGION).next_multiple_of(2 << 20);
+            need += cap;
+            regs.push((cap, 0));
+            regs.len() - 1
+        });
+        regs[i].1 += b;
+    }
+    need
+}
 
 /// Bytes das regioes de arena vivas e quanto delas ja foi dado a `DevBuf`s (a diferenca e a sobra das regioes).
 pub fn arena_bytes() -> (usize, usize) {
     let a = ARENA.lock().unwrap();
-    (a.0.iter().map(|r| r.cap).sum(), a.0.iter().map(|r| r.used).sum())
+    (a.0.iter().filter(|r| r.own).map(|r| r.cap).sum(), a.0.iter().filter(|r| r.own).map(|r| r.used).sum())
 }
 
 impl DevBuf {
@@ -295,14 +331,14 @@ impl DevBuf {
             if scope != 0 {
                 let b = bytes.max(1).next_multiple_of(256);
                 // a regiao do escopo em que o pedido sobra menos espaco
-                let best = (0..a.0.len()).filter(|&i| a.0[i].scope == scope && a.0[i].cap - a.0[i].used >= b).min_by_key(|&i| a.0[i].cap - a.0[i].used);
-                let i = match best {
-                    Some(i) => i,
+                let ix: Vec<usize> = (0..a.0.len()).filter(|&i| a.0[i].scope == scope).collect();
+                let i = match fit(ix.iter().map(|&i| (a.0[i].cap, a.0[i].used)), b) {
+                    Some(j) => ix[j],
                     None => {
                         let cap = b.max(REGION).next_multiple_of(2 << 20);
                         let mut base = 0;
                         unsafe { ck(cuMemAlloc_v2(&mut base, cap))?; }
-                        a.0.push(Region { base, cap, used: 0, live: 0, scope });
+                        a.0.push(Region { base, cap, used: 0, live: 0, scope, own: true });
                         a.0.len() - 1
                     }
                 };
@@ -322,10 +358,12 @@ impl Drop for DevBuf {
         // `ManuallyDrop` de vistas (`DevBuf { ptr, bytes }` montado a mao) nunca chega aqui; so o que `new` contou
         LIVE.fetch_sub(self.bytes, std::sync::atomic::Ordering::Relaxed);
         let mut a = ARENA.lock().unwrap();
-        match a.0.iter().position(|r| self.ptr >= r.base && self.ptr < r.base + r.cap as u64) {
+        // um emprestimo fica dentro da regiao do dono (`Arena::lend` de um `DevBuf` de arena): ele vem primeiro
+        let has = |r: &Region| self.ptr >= r.base && self.ptr < r.base + r.cap as u64;
+        match a.0.iter().position(|r| !r.own && has(r)).or_else(|| a.0.iter().position(has)) {
             Some(i) => {
                 a.0[i].live -= 1;
-                if a.0[i].live == 0 { let r = a.0.swap_remove(i); unsafe { cuMemFree_v2(r.base); } }
+                if a.0[i].live == 0 { let r = a.0.swap_remove(i); if r.own { unsafe { cuMemFree_v2(r.base); } } }
             }
             None => unsafe { cuMemFree_v2(self.ptr); },
         }
@@ -405,6 +443,38 @@ mod tests {
         s.copy_dtoh(&mut rb, &b).unwrap();
         s.sync().unwrap();
         assert!(ra == va && rb == vb);
+    }
+
+    /// `Arena::lend`: o que cabe no emprestimo cai dentro dele (o resto em regioes novas, como `arena_need` conta), e o
+    /// emprestimo sai da arena sem ser liberado quando o ultimo `DevBuf` dele cai.
+    #[test]
+    fn arena_lends_without_freeing() {
+        let _dev = Device::new().unwrap();
+        let s = Stream::new().unwrap();
+        const M: usize = 1 << 20;
+        // o dono numa arena (como as copias do King Engine): o emprestimo fica dentro de uma regiao viva
+        let own = { let _ar = Arena::open(); DevBuf::new(4 * M).unwrap() };
+        let inside = |b: &DevBuf| b.ptr >= own.ptr && b.ptr + b.bytes as u64 <= own.ptr + own.bytes as u64;
+        assert_eq!(arena_need(&[3 * M, 40 * M, M], 4 * M), 40 * M);
+        assert_eq!(arena_need(&[M], 0), REGION);
+        {
+            let ar = Arena::open();
+            ar.lend(own.ptr, own.bytes);
+            let v = [DevBuf::new(3 * M).unwrap(), DevBuf::new(40 * M).unwrap(), DevBuf::new(M).unwrap()];
+            drop(ar);
+            assert!(inside(&v[0]) && !inside(&v[1]) && inside(&v[2]));
+        }
+        // emprestimo devolvido: uma arena nova nao o usa, e a memoria segue valida
+        { let _ar = Arena::open(); assert!(!inside(&DevBuf::new(M).unwrap())); }
+        { let ar = Arena::open(); ar.lend(own.ptr, own.bytes); }   // sem uso: sai no drop da arena
+        { let _ar = Arena::open(); assert!(!inside(&DevBuf::new(M).unwrap())); }
+        assert_eq!(ARENA.lock().unwrap().0.iter().filter(|r| r.base == own.ptr).map(|r| (r.own, r.live)).collect::<Vec<_>>(), [(true, 1)]);
+        let v = vec![5u8; 4 * M];
+        s.copy_htod(&own, &v).unwrap();
+        let mut r = vec![0u8; 4 * M];
+        s.copy_dtoh(&mut r, &own).unwrap();
+        s.sync().unwrap();
+        assert!(r == v);
     }
 
     /// Captura `c = a + b` com copia DtoH para memoria pinned; muda a entrada e relanca: o graph le o dado novo.

@@ -496,16 +496,27 @@ fn vram_policy(m: &Model, ctx: usize, per_pos: usize) -> Res<()> {
     Ok(())
 }
 
-/// Depois de tudo carregado (retrato, DFlash2): se o workspace do bloco de PREFILL_T_MAX colunas ainda deixa `min_free()`
-/// livres, o prefill sobe para ele (~+310 MiB de workspace, prefill ~9 % mais rapido; ver docs/prefill-chunks.md).
-/// `QR_PREFILL_T` fixa o bloco e desliga isto.
+/// Depois de tudo carregado (retrato, DFlash2): o prefill sobe para o maior bloco (PREFILL_T_MAX = 4096, senao 2048) cujo
+/// workspace ainda deixa `min_free()` livres (~310 MiB por 1024 colunas; 2048 da ~9 % e 4096 mais 1-4 % sobre o 1024,
+/// ver docs/prefill-chunks.md). `QR_PREFILL_T` fixa o bloco e desliga isto.
 fn prefill_t_up(m: &Model) -> Res<()> {
     let t = m.prefill_t();
     if std::env::var_os("QR_PREFILL_T").is_some() || t >= PREFILL_T_MAX { return Ok(()); }
     let ws = |t: usize| m.prefill_ws_bytes(t).unwrap_or(0) + (32 << 20);
-    if m.free_vram()? >= min_free() + ws(PREFILL_T_MAX) {
-        m.set_prefill_t(PREFILL_T_MAX);
-        eprintln!("VRAM: prefill em blocos de {PREFILL_T_MAX} colunas ({} MiB a mais de workspace)", (ws(PREFILL_T_MAX) - ws(t)) >> 20);
+    let free = m.free_vram()?;
+    if let Some(up) = [PREFILL_T_MAX, 2048].into_iter().find(|&u| u > t && free >= min_free() + ws(u)) {
+        m.set_prefill_t(up);
+        eprintln!("VRAM: prefill em blocos de {up} colunas ({} MiB a mais de workspace)", (ws(up) - ws(t)) >> 20);
+        return Ok(());
+    }
+    // sem espaco: em prompts longos o workspace usa as copias por colunas do King Engine (restauradas da RAM depois)
+    if std::env::var("KING_PF_LEND").is_ok_and(|v| v == "0") { return Ok(()); }
+    let lent = |u: usize| m.prefill_ws_lent(u).map(|b| b + (32 << 20));
+    if let Some(up) = [PREFILL_T_MAX, 2048].into_iter().find(|&u| u > t && lent(u).is_some_and(|b| free >= min_free() + b)) {
+        m.set_prefill_t(up);
+        m.set_prefill_lend(t)?;
+        eprintln!("VRAM: prefill em blocos de {up} colunas nos prompts de 2048 tokens ou mais, com as copias por colunas do King Engine emprestadas ao workspace ({} MiB de VRAM, {} MiB de RAM pinned, ~25 ms por pedido); nos outros, {t}",
+                  lent(up).unwrap() >> 20, m.prefill_lend_bytes() >> 20);
     }
     Ok(())
 }

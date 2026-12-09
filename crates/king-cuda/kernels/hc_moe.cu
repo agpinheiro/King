@@ -63,11 +63,13 @@ __device__ void hc_post_b(const float* y, const float* R, const float* inject, f
 // MOE: `y` = down [8][2048] e o y do hc_post sai de moe_out inline (ffn[e] = sum_k wts[k]*down[k][e] + sigmoid(sgate)*shexp[e]).
 // yq != 0 (prefill): xn tambem sai quantizado para o MMQ do hc_down (block_q8_1_mmq D4, coluna `col` de `ycols`), bit a
 // bit igual ao mmq_quant_d4 sobre o xn gravado: grupos de 32 valores = um warp (i = 256 j + 32 warp + lane).
+// kout != 0 (prefill, so quem le o xn f32 e o hc_up fundido): grava kout[s] = k em vez do xn, e o hc_up refaz
+// xn = (R * k) * g na mesma ordem (bit a bit igual).
 struct q8_1_mmq { float d4[4]; signed char qs[128]; };
 template <bool MOE>
 __device__ void hc_post_norm_b(const float* y, float* R, const float* inject, const float* g, float* xn, float eps,
                                const float* wts = nullptr, const float* shexp = nullptr, const float* sgate = nullptr,
-                               q8_1_mmq* yq = nullptr, int ycols = 0, int col = 0) {
+                               q8_1_mmq* yq = nullptr, int ycols = 0, int col = 0, float* kout = nullptr) {
     __shared__ float sh[32];
     const int s = blockIdx.x;
     float* r = R + s * NE;
@@ -85,8 +87,16 @@ __device__ void hc_post_norm_b(const float* y, float* R, const float* inject, co
             for (int k = 0; k < N_USED; k++) dn[j][k] = y[k * NE + threadIdx.x + j * 256];
         }
     }
+    // R, y e inject tambem antes de qualquer gravacao: sem isso o r[i] = v[j] do laco prende a leitura seguinte de R
+    // (podem ser o mesmo endereco para o compilador) e as 8 cargas saem uma depois da outra
+    float yv[NE / 256];
     #pragma unroll
-    for (int j = 0; j < NE / 256; j++) gg[j] = g[s * NE + threadIdx.x + j * 256];  // ja em voo durante a soma
+    for (int j = 0; j < NE / 256; j++) {
+        gg[j] = g[s * NE + threadIdx.x + j * 256];  // ja em voo durante a soma
+        v[j] = r[threadIdx.x + j * 256];
+        if (!MOE) yv[j] = y[threadIdx.x + j * 256];
+    }
+    const float ij = 2.0f * sigm(inject[s]);
     #pragma unroll
     for (int j = 0; j < NE / 256; j++) {
         const int i = threadIdx.x + j * 256;
@@ -96,19 +106,20 @@ __device__ void hc_post_norm_b(const float* y, float* R, const float* inject, co
             #pragma unroll
             for (int k = 0; k < N_USED; k++) acc += wk[k] * dn[j][k];
             yi = acc + sg * se[j];
-        } else yi = y[i];
-        v[j] = r[i] + yi * (2.0f * sigm(inject[s]));
+        } else yi = yv[j];
+        v[j] = v[j] + yi * ij;
         r[i] = v[j];
     }
     #pragma unroll
     for (int j = 0; j < NE / 256; j++) ss += v[j] * v[j];
     ss = block_sum(ss, sh);
     const float k = rsqrtf(ss / NE + eps);
+    if (kout && threadIdx.x == 0) kout[s] = k;
     #pragma unroll
     for (int j = 0; j < NE / 256; j++) {
         const int i = threadIdx.x + j * 256;
         const float x = v[j] * k * gg[j];
-        xn[s * NE + i] = x;
+        if (!kout) xn[s * NE + i] = x;
         if (yq) {
             float amax = fabsf(x);
 #pragma unroll
@@ -215,10 +226,10 @@ extern "C" __global__ void hc_pre_t(const float* xn, const float* gate, float* a
     hc_pre_b(xn + (size_t)blockIdx.y * sx, gate + (size_t)blockIdx.y * sg, a + (size_t)blockIdx.y * sa); }
 extern "C" __global__ void hc_post_t(const float* y, const float* R, const float* inject, float* Rnew, int sy, int sr, int si) {
     const size_t b = blockIdx.y; hc_post_b(y + b * sy, R + b * sr, inject + b * si, Rnew + b * sr); }
-extern "C" __global__ void hc_post_norm_t(const float* y, float* R, const float* inject, const float* g, float* xn, float eps, int sy, int sr, int si, int sx, q8_1_mmq* yq, int ycols) {
-    const size_t b = blockIdx.y; hc_post_norm_b<false>(y + b * sy, R + b * sr, inject + b * si, g, xn + b * sx, eps, nullptr, nullptr, nullptr, yq, ycols, (int)b); }
-extern "C" __global__ void moe_post_norm_t(const float* down, const float* wts, const float* shexp, const float* sgate, float* R, const float* inject, const float* g, float* xn, float eps, int ssg, int sr, int si, int sx, q8_1_mmq* yq, int ycols) {
-    const size_t b = blockIdx.y; hc_post_norm_b<true>(down + b * N_USED * NE, R + b * sr, inject + b * si, g, xn + b * sx, eps, wts + b * N_USED, shexp + b * NE, sgate + b * ssg, yq, ycols, (int)b); }
+extern "C" __global__ void hc_post_norm_t(const float* y, float* R, const float* inject, const float* g, float* xn, float eps, int sy, int sr, int si, int sx, q8_1_mmq* yq, int ycols, float* kout) {
+    const size_t b = blockIdx.y; hc_post_norm_b<false>(y + b * sy, R + b * sr, inject + b * si, g, xn + b * sx, eps, nullptr, nullptr, nullptr, yq, ycols, (int)b, kout ? kout + b * HC : nullptr); }
+extern "C" __global__ void moe_post_norm_t(const float* down, const float* wts, const float* shexp, const float* sgate, float* R, const float* inject, const float* g, float* xn, float eps, int ssg, int sr, int si, int sx, q8_1_mmq* yq, int ycols, float* kout) {
+    const size_t b = blockIdx.y; hc_post_norm_b<true>(down + b * N_USED * NE, R + b * sr, inject + b * si, g, xn + b * sx, eps, wts + b * N_USED, shexp + b * NE, sgate + b * ssg, yq, ycols, (int)b, kout ? kout + b * HC : nullptr); }
 extern "C" __global__ void moe_route_t(const float* logits, int* ids, float* wts, int sl, int si, int sw) {
     const size_t b = blockIdx.y; moe_route_b(logits + b * sl, ids + b * si, wts + b * sw); }
 extern "C" __global__ void dot_f32_t(const float* w, const float* x, float* out, unsigned n, int sx) {

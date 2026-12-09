@@ -177,8 +177,8 @@ fn main() -> Result<(), String> {
             m.reset()?;
             if pfprefix > 0 { m.prefill(&all[..pfprefix], None, &mut |_, _| Ok(()))?; }
             let (id, st) = m.prefill(p, None, &mut |_, _| Ok(()))?;
-            println!("prefill {} tokens (T = {}): {:.3} s = {:.1} t/s  workspace {:.1} MiB  argmax {id}{}", st.tokens, st.chunk, st.secs, st.tokens as f64 / st.secs,
-                     st.ws_bytes as f64 / 1048576.0, if run == 0 { "  (aquecimento)" } else { "" });
+            println!("prefill {} tokens (T = {}): {:.3} s = {:.1} t/s  workspace {:.1} MiB  host {:.1} ms  argmax {id}{}", st.tokens, st.chunk, st.secs, st.tokens as f64 / st.secs,
+                     st.ws_bytes as f64 / 1048576.0, st.host * 1e3, if run == 0 { "  (aquecimento)" } else { "" });
             if run == 1 { for (n, s) in &st.prof { println!("  {n:24} {:8.3} s  {:5.1}%", s, s / st.secs * 100.0); } }
         }
         }

@@ -320,7 +320,7 @@ curl localhost:8090/v1/chat/completions -d '{"messages":[{"role":"user","content
 Em `http://127.0.0.1:8090/` fica a web UI do llama.cpp (Llama Chat, build b12994), embutida no binário (2,7 MB em
 gzip): conversa, raciocínio com o menu de esforço (Off, Low, High, XHigh; o `/props` anuncia os níveis em
 `chat_template_caps` e a UI manda `reasoning_effort`), velocidade ao vivo, progresso do prompt e o botão de pular o
-raciocínio (`/v1/chat/completions/control`). Fora: anexos de imagem/áudio (o King é só texto), ferramentas do servidor, streams retomáveis, `/slots` e o "continuar" de uma resposta. Para trocar a UI por um build novo:
+raciocínio (`/v1/chat/completions/control`). Com `--mmproj` a UI aceita anexar imagens (veja [Imagens](#imagens)); fora: áudio, vídeo, ferramentas do servidor, streams retomáveis, `/slots` e o "continuar" de uma resposta. Para trocar a UI por um build novo:
 `tools/ui-refresh.sh` (veja THIRD_PARTY.md).
 Servidores MCP na UI: com `--ui-mcp-proxy` (ou `KING_MCP_PROXY=1`) o `/props` anuncia `cors_proxy_enabled` e a UI deixa
 adicioná-los; as chamadas passam por `/cors-proxy?url=...` (HTTP e SSE; o WebSocket não passa pelo proxy), como no
@@ -328,9 +328,9 @@ llama-server. É um proxy aberto para quem alcança a porta: com `KING_HOST=0.0.
 Um modelo, batch 1, pedidos em fila; o decode vai pelo King Engine, como no `king` (`QR_MK=0` troca pelo graph).
 Flags: `--model`, `--ctx` (32768; até ~345k, veja [Contexto longo](#contexto-longo)), `--kv q4_0|f16` (q4_0; f16 em ctx 32768 deixa só ~1,4 GiB de VRAM livre), `--host` (127.0.0.1), `--port` (8090), `--alias` (`king`, o nome
 em `/v1/models`), `--reasoning off|low|high|xhigh` (esforço de raciocínio quando o pedido não diz nenhum; padrão
-`high`), `--ui-mcp-proxy` (desligado).
+`high`), `--ui-mcp-proxy` (desligado), `--mmproj GGUF` (sem: só texto).
 Tudo isso também pode vir de um `.env` na pasta de onde o servidor roda (ou `--env ARQ`): `KING_MODEL`, `KING_CTX`,
-`KING_KV`, `KING_HOST`, `KING_PORT`, `KING_ALIAS`, `KING_REASONING`, `KING_MCP_PROXY` e qualquer `QR_*`. Modelo em `.env.example`;
+`KING_KV`, `KING_HOST`, `KING_PORT`, `KING_ALIAS`, `KING_REASONING`, `KING_MCP_PROXY`, `KING_MMPROJ` e qualquer `QR_*`. Modelo em `.env.example`;
 prioridade: flag > variável de ambiente > arquivo.
 
 - Raciocínio sai em `reasoning_content` (OpenAI) ou num bloco `thinking` (Anthropic). Esforço por `reasoning_effort`
@@ -342,6 +342,16 @@ prioridade: flag > variável de ambiente > arquivo.
   das mensagens (conteúdo, resultados e definições de ferramentas, argumentos, raciocínio do histórico) é sempre texto:
   um `<|im_start|>` dentro de um arquivo lido chega ao modelo como texto, e ele consegue citá-lo num `old_string`.
   Sem esses textos no conteúdo os ids do prompt são os de antes, um por um.
+- <a id="imagens"></a>Imagens, com `--mmproj` (o `mmproj-Qwen4-35B-A3B-F16.gguf`, o mesmo do llama.cpp): partes
+  `image_url` (OpenAI) ou blocos `image` (Anthropic, também dentro de `tool_result`) em `data:`/base64; PNG, JPEG, WebP,
+  GIF e BMP. URL remota é recusada (o servidor não busca nada na rede). O encoder (ViT de 27 camadas, `vision.rs` e
+  `kernels/vision.cu`) roda na GPU com os pesos na RAM pinned (847 MiB) indo para a VRAM camada a camada: ~0,2 GiB de
+  VRAM só durante o encode, ~130-430 ms por imagem; a saída bate com a do llama.cpp na CPU (cos 0,99999). Cada 32x32
+  px vira uma célula do prompt (uma foto 1024x614 dá 608); `KING_IMAGE_MAX_TOKENS` (4096) é o teto de células por
+  imagem, que encolhe as maiores. As posições seguem a M-RoPE do Qwen-VL. O cache do prompt vale com imagens: a mesma
+  imagem na mesma posição (conferida pelos pixels) não roda o encoder de novo. O KV q4_0 pesa mais em imagem que em
+  texto (as distribuições do próximo token se afastam mais das do llama.cpp); `--kv f16` dá respostas mais fiéis
+  quando o contexto permite.
 - Sampling: `temperature` (0 = argmax da GPU, idêntico ao `king --prompt`), `top_k`, `top_p`, `min_p`, `seed`,
   `repeat_penalty`, `stop`/`stop_sequences`, `max_tokens`. Padrões do llama-server (0,8 / 40 / 0,95 / 0,05).
   O sorteio roda na GPU no lugar do argmax, no mesmo passo (~0,05 ms/token; o host recebe só o id), com o mesmo token

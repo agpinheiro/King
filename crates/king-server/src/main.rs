@@ -8,6 +8,8 @@
 //! king-server [--model GGUF] [--ctx 32768] [--kv q4_0|f16] [--host 127.0.0.1] [--port 8090] [--alias king]
 //!             [--reasoning off|low|high|xhigh]  (esforco quando o pedido nao diz; o pedido ainda manda) [--env ARQ]
 //!             [--ui-mcp-proxy]  (KING_MCP_PROXY=1: a UI aceita servidores MCP, por `/cors-proxy`; ver proxy.rs)
+//!             [--mmproj GGUF]  (KING_MMPROJ: o encoder de imagens; com ele os pedidos aceitam imagens em data: URL / base64.
+//!                               KING_IMAGE_MAX_TOKENS, padrao 4096: o teto de celulas por imagem)
 //! Tudo isso tambem vem de um `.env` (KING_MODEL, KING_CTX, KING_KV, KING_HOST, KING_PORT, KING_ALIAS, KING_REASONING e
 //! qualquer QR_*); veja `.env.example`. Prioridade: flag > ambiente > arquivo.
 //! KING_SPEC=1: decodificacao especulativa (`king_model::spec_df`; lookup e, com KING_DFLASH2, o DFlash2), os mesmos
@@ -20,7 +22,8 @@ mod ui;
 use api::{chunk, error_json, Done, Ev, Finish, Info, Out, Req};
 use king_cuda::PinnedBuf;
 use king_gguf::{Gguf, Value as GV};
-use king_model::forward::{resident_bytes, GpuSample, Mode, Model, Snapshot, PREFILL_T_MAX};
+use king_model::forward::{resident_bytes, GpuSample, ImgCols, ImgSpan, Mode, Model, Snapshot, PREFILL_T_MAX};
+use king_model::vision::{self, Prepared, Vision};
 use king_model::spec::Plan;
 use king_model::spec_df::{Dfl, Spec};
 use king_tok::{StreamDecoder, Tokenizer};
@@ -82,6 +85,32 @@ struct Engine<'g> {
     sp: [u32; 4],
     /// Decodificacao especulativa (KING_SPEC=1): lookup e, com KING_DFLASH2, o DFlash2.
     spec: Option<Spec>,
+    /// `--mmproj`: o encoder de imagens.
+    vis: Option<Vision>,
+    /// `<|image_pad|>`: o marcador de cada imagem no prompt e o token de cada celula dela.
+    pad: u32,
+}
+
+/// Um arquivo de imagem (PNG, JPEG, WebP, GIF, BMP) -> pixels no tamanho do encoder. `i`: a posicao, para o erro.
+fn decode_image(b: &[u8], i: usize) -> Res<Prepared> {
+    let im = image::load_from_memory(b).map_err(|e| format!("imagem {}: {e}", i + 1))?.to_rgb8();
+    let (w, h) = im.dimensions();
+    vision::prepare(im.as_raw(), w as usize, h as usize, vision::max_tokens()).map_err(|e| format!("imagem {}: {e}", i + 1))
+}
+
+/// Troca cada `pad` do prompt pelas `nx * ny` celulas da imagem (`grids`, na ordem): o prompt expandido e a celula inicial de
+/// cada imagem.
+fn expand(p: &[u32], pad: u32, grids: &[(usize, usize)]) -> Res<(Vec<u32>, Vec<usize>)> {
+    let n = p.iter().filter(|&&t| t == pad).count();
+    if n != grids.len() { return Err(format!("{n} lugares de imagem no prompt para {} imagens", grids.len())); }
+    let (mut out, mut at, mut g) = (Vec::with_capacity(p.len()), vec![], grids.iter());
+    for &t in p {
+        if t != pad { out.push(t); continue; }
+        let &(nx, ny) = g.next().unwrap();
+        at.push(out.len());
+        out.extend(std::iter::repeat_n(pad, nx * ny));
+    }
+    Ok((out, at))
 }
 
 /// O resto de um bloco verificado: os ids das colunas 0 ..= a (`i` = o proximo a sair) e, se o sorteio da coluna a caiu
@@ -91,11 +120,13 @@ struct SpecBlk { ids: Vec<u32>, i: usize, fb: Option<usize> }
 impl Engine<'_> {
     /// Quantos tokens do inicio de `p` ja estao no estado: o estado vivo (ultimo prompt + o que foi gerado) ou o retrato do
     /// fim do ultimo prompt. Sempre sobra ao menos um token para o prefill (dele saem os logits).
-    fn reuse(&mut self, p: &[u32]) -> Res<usize> {
+    /// Com imagens, as do estado tambem tem de ser as do prompt (mesma celula, grade e pixels) ate onde ele vai.
+    fn reuse(&mut self, p: &[u32], imgs: &[ImgSpan]) -> Res<usize> {
+        let same = |have: &[ImgSpan], n: usize| have.iter().eq(imgs.iter().filter(|s| s.cell0 < n));
         let live = self.m.tokens.len();
-        let live_ok = live > 0 && live < p.len() && p.starts_with(&self.m.tokens);
+        let live_ok = live > 0 && live < p.len() && p.starts_with(&self.m.tokens) && same(self.m.imgs(), live);
         let sn = self.snap.as_ref().map_or(0, |s| s.tokens.len());
-        let snap_ok = sn > 0 && sn < p.len() && self.snap.as_ref().is_some_and(|s| p.starts_with(&s.tokens));
+        let snap_ok = sn > 0 && sn < p.len() && self.snap.as_ref().is_some_and(|s| p.starts_with(&s.tokens) && same(&s.imgs, sn));
         if live_ok && (live >= sn || !snap_ok) { return Ok(live); }
         if snap_ok { self.m.restore_state(self.snap.as_ref().unwrap())?; return Ok(sn); }
         self.m.reset()?;
@@ -139,20 +170,42 @@ impl Engine<'_> {
     fn generate(&mut self, job: &Job) -> Res<()> {
         let (t0, r) = (Instant::now(), &job.req);
         // tokens especiais so na estrutura do template; o texto das mensagens e sempre texto
-        let p = self.tok.encode_prompt(&r.prompt);
+        let mut p = self.tok.encode_prompt(&r.prompt);
+        // imagens: cada `<|image_pad|>` do template vira as celulas da sua imagem
+        let (mut preps, mut spans) = (vec![], vec![]);
+        if !r.images.is_empty() {
+            if self.vis.is_none() { return Err("este servidor nao le imagens: suba com --mmproj (KING_MMPROJ)".into()); }
+            preps = r.images.iter().enumerate().map(|(i, b)| decode_image(b, i)).collect::<Res<Vec<_>>>()?;
+            let (q, at) = expand(&p, self.pad, &preps.iter().map(Prepared::grid).collect::<Vec<_>>())?;
+            p = q;
+            spans = preps.iter().zip(at).map(|(x, c)| x.span(c)).collect();
+        }
         if p.is_empty() || p.len() >= self.ctx { return Err(format!("prompt de {} tokens nao cabe no contexto de {}", p.len(), self.ctx)); }
         if std::env::var("KING_NO_CACHE").is_ok_and(|v| v == "1") { self.m.reset()?; }
-        let cached = self.reuse(&p)?;
+        let cached = self.reuse(&p, &spans)?;
         if let Some(sp) = self.spec.as_mut() { sp.rewind(&self.m, cached)?; }
+        // o encoder so para as imagens que nao estao inteiras no cache; as linhas dele vivem ate o fim do prefill
+        let (mut embs, mut cols, te) = (vec![], vec![], Instant::now());
+        for (x, sp) in preps.iter().zip(&spans) {
+            if sp.cell0 + sp.nx * sp.ny <= cached { continue; }
+            let b = self.vis.as_ref().unwrap().encode(x, self.m.free_vram()?)?;
+            cols.push(ImgCols { span: *sp, emb: b.ptr });
+            embs.push(b);
+        }
+        if !spans.is_empty() {
+            eprintln!("imagens: {} ({}), {} codificadas em {:.0} ms", spans.len(),
+                      spans.iter().map(|s| format!("{}x{} celulas", s.nx, s.ny)).collect::<Vec<_>>().join(", "), cols.len(), te.elapsed().as_secs_f64() * 1e3);
+        }
         // com progresso, um `Ev::Progress` por bloco do prefill; se o cliente saiu, o prefill para ali e o estado vivo fica
         // com o prefixo ja processado (que o proximo pedido aproveita)
         let mut gone = false;
-        let pf = self.m.prefill(&p[cached..], None, &mut |n, _| {
+        let pf = self.m.prefill_img(&p[cached..], &cols, None, &mut |n, _| {
             if !r.progress { return Ok(()); }
             let ev = Ev::Progress { total: p.len(), cache: cached, processed: n, ms: t0.elapsed().as_secs_f64() * 1e3 };
             if job.tx.send(ev).is_err() { gone = true; return Err(format!("cliente saiu no prefill ({n} de {} tokens)", p.len())); }
             Ok(())
         });
+        drop(embs);
         let mut next = match pf {
             Ok((x, _)) => x,
             Err(m) if gone => { eprintln!("{m}"); return Ok(()); }
@@ -547,6 +600,7 @@ fn main() -> Res<()> {
     );
     let mut reasoning = std::env::var("KING_REASONING").ok();
     let mut mcp_proxy = std::env::var("KING_MCP_PROXY").is_ok_and(|v| v == "1");
+    let mut mmproj = std::env::var("KING_MMPROJ").ok().filter(|v| !v.is_empty());
     while let Some(k) = a.next() {
         let mut v = || a.next().ok_or(format!("{k} precisa de valor"));
         match k.as_str() {
@@ -557,6 +611,7 @@ fn main() -> Res<()> {
             "--alias" => alias = v()?,
             "--reasoning" => reasoning = Some(v()?),
             "--ui-mcp-proxy" => mcp_proxy = true,
+            "--mmproj" => mmproj = Some(v()?),
             "--env" => { v()?; } // ja lido em load_env
             // SAFETY: ainda single-thread; o Model le QR_KV ao criar os caches.
             "--kv" => unsafe { std::env::set_var("QR_KV", v()?) },
@@ -607,6 +662,16 @@ hi<|im_end|>
     if let Some(s) = snap.as_mut() { s.tokens.clear(); }
     eprintln!("carga {:.1} s; caminho {}; VRAM livre {} MiB; prefill em blocos de {}", t0.elapsed().as_secs_f64(),
         if m.mk_level() == 2 { "King Engine" } else { "graph" }, m.free_vram()? >> 20, m.prefill_t());
+    let vis = match &mmproj {
+        Some(path) => {
+            let t = Instant::now();
+            let v = Vision::load(path).map_err(|e| format!("{path}: {e}"))?;
+            eprintln!("visao: {path} em {:.1} s ({} MiB de RAM pinned; ate {} celulas por imagem)", t.elapsed().as_secs_f64(), v.host_bytes() >> 20, vision::max_tokens());
+            Some(v)
+        }
+        None => None,
+    };
+    let pad = id("<|image_pad|>")?;
     let lg = PinnedBuf::new(VOCAB * 4).map_err(|e| e.to_string())?;
     let meta = |k: &str| g.metadata().get(k);
     let info = Arc::new(Info {
@@ -614,7 +679,7 @@ hi<|im_end|>
         n_ctx_train: meta("qwen4exp.context_length").and_then(GV::as_u64).unwrap_or(0),
         template: meta("tokenizer.chat_template").and_then(GV::as_str).unwrap_or("").to_string(),
         bos: meta("tokenizer.ggml.bos_token_id").and_then(GV::as_u64).map_or(String::new(), |b| tok.decode(&[b as u32])),
-        eos: tok.decode(&[eos]), mcp_proxy,
+        eos: tok.decode(&[eos]), mcp_proxy, vision: vis.is_some(),
     });
     // KING_SPEC=1: decodificacao especulativa (f16 e q4_0 em qualquer posicao; um bloco que cruzaria 2048 vira T = 1)
     // Configuracao que nao sabe verificar T colunas (p. ex. QR_S6_NSM < 82 na 3090): avisa e fica no T = 1, nunca falha o pedido
@@ -629,7 +694,7 @@ hi<|im_end|>
         Some(sp)
     } else { None };
     prefill_t_up(&m)?;
-    let mut eng = Engine { m, tok, snap, lg, cand: Vec::new(), ctx, stops, sp, spec };
+    let mut eng = Engine { m, tok, snap, lg, cand: Vec::new(), ctx, stops, sp, spec, vis, pad };
 
     let server = Server::http(format!("{host}:{port}")).map_err(|e| format!("{host}:{port}: {e}"))?;
     eprintln!("ouvindo em http://{host}:{port} (modelo `{}`; a UI esta em /)", info.alias);
@@ -653,6 +718,14 @@ mod tests {
     fn tok() -> Option<Tokenizer> {
         let Ok(m) = std::env::var("KING_MODEL") else { eprintln!("SKIP: sem KING_MODEL"); return None };
         Some(tokenizer(&Gguf::open(&m).unwrap()).unwrap())
+    }
+
+    #[test]
+    fn expand_images() {
+        let (p, at) = expand(&[1, 9, 2, 9, 3], 9, &[(2, 1), (1, 3)]).unwrap();
+        assert_eq!((p, at), (vec![1, 9, 9, 2, 9, 9, 9, 3], vec![1, 4]));
+        assert!(expand(&[1, 9], 9, &[]).is_err());
+        assert!(expand(&[1], 9, &[(1, 1)]).is_err());
     }
 
     /// Como o Read do Claude Code: numero da linha, tab, linha.

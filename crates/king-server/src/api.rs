@@ -19,6 +19,8 @@ pub struct Req {
     pub progress: bool,
     /// `thinking_budget_tokens`: o raciocinio fecha (`</think>`) depois de tantos tokens.
     pub think_budget: Option<usize>,
+    /// Imagens (o arquivo, PNG/JPEG/...), na ordem em que aparecem no prompt: uma por `<|image_pad|>` estrutural.
+    pub images: Vec<Vec<u8>>,
 }
 
 /// Pedido ja interpretado: o `Req` e o que a resposta precisa saber.
@@ -70,24 +72,101 @@ pub fn pyjson(v: &Value) -> String {
     }
 }
 
-/// Texto de um `content` (string, lista de partes `text`, ou null). Midia -> erro.
-fn text_of(c: Option<&Value>) -> Result<String, String> {
-    match c {
-        None | Some(Value::Null) => Ok(String::new()),
-        Some(Value::String(s)) => Ok(s.clone()),
-        Some(Value::Array(a)) => {
-            let mut s = String::new();
-            for p in a {
-                match p.get("type").and_then(Value::as_str) {
-                    Some("text") => s.push_str(p.get("text").and_then(Value::as_str).unwrap_or("")),
-                    Some(t) => return Err(bad(format!("parte de conteudo `{t}` nao suportada (so texto)"))),
-                    None => if let Some(t) = p.as_str() { s.push_str(t) } else { return Err(bad("parte de conteudo sem `type`")) },
+/// Texto e imagens de um `content`: `at` sao as posicoes (bytes de `text`) das imagens `data`.
+#[derive(Default)]
+struct Content { text: String, at: Vec<usize>, data: Vec<Vec<u8>> }
+
+impl Content {
+    /// Uma parte: texto, `image_url` (OpenAI: string ou `{url}`) ou `image` (Anthropic: `source` base64 ou url).
+    fn part(&mut self, p: &Value) -> Result<(), String> {
+        match p.get("type").and_then(Value::as_str) {
+            Some("text") => self.text.push_str(p.get("text").and_then(Value::as_str).unwrap_or("")),
+            Some("image_url") => {
+                let u = p.get("image_url").map(|v| v.get("url").unwrap_or(v)).and_then(Value::as_str).ok_or("`image_url` sem `url`")?;
+                self.image(data_url(u)?);
+            }
+            Some("image") => {
+                let src = p.get("source").ok_or("imagem sem `source`")?;
+                let get = |k: &str| src.get(k).and_then(Value::as_str).ok_or(bad(format!("imagem: `source.{k}` ausente")));
+                match src.get("type").and_then(Value::as_str) {
+                    Some("base64") => self.image(base64(get("data")?)?),
+                    Some("url") => self.image(data_url(get("url")?)?),
+                    t => return Err(bad(format!("imagem: `source.type` {t:?} nao suportado (base64 ou url)"))),
                 }
             }
-            Ok(s)
+            Some(t) => return Err(bad(format!("parte de conteudo `{t}` nao suportada (so texto e imagem)"))),
+            None => if let Some(t) = p.as_str() { self.text.push_str(t) } else { return Err(bad("parte de conteudo sem `type`")) },
         }
-        Some(v) => Ok(v.to_string()),
+        Ok(())
     }
+
+    fn image(&mut self, d: Vec<u8>) {
+        self.at.push(self.text.len());
+        self.data.push(d);
+    }
+
+    /// A mensagem; as imagens vao para `imgs` (chamar na ordem das mensagens).
+    fn msg(self, role: Role, imgs: &mut Vec<Vec<u8>>) -> Message {
+        imgs.extend(self.data);
+        let mut m = Message::new(role, self.text);
+        m.images = self.at;
+        m
+    }
+}
+
+/// `content`: string, lista de partes (texto, imagem) ou null.
+fn content_of(c: Option<&Value>) -> Result<Content, String> {
+    let mut o = Content::default();
+    match c {
+        None | Some(Value::Null) => {}
+        Some(Value::String(s)) => o.text = s.clone(),
+        Some(Value::Array(a)) => for p in a { o.part(p)? },
+        Some(v) => o.text = v.to_string(),
+    }
+    Ok(o)
+}
+
+/// So o texto de um `content`; imagem -> erro.
+fn text_of(c: Option<&Value>) -> Result<String, String> {
+    let o = content_of(c)?;
+    if !o.at.is_empty() { return Err(bad("imagem so em mensagens de system, user e ferramenta")); }
+    Ok(o.text)
+}
+
+/// `data:<mime>;base64,<dados>` -> bytes. Imagem por endereco remoto nao: o servidor nao busca nada na rede.
+fn data_url(u: &str) -> Result<Vec<u8>, String> {
+    let Some(rest) = u.strip_prefix("data:") else {
+        return Err(bad(format!("imagem por URL ({}...) nao suportada: mande o arquivo como data: URL em base64", u.chars().take(40).collect::<String>())));
+    };
+    let (head, data) = rest.split_once(',').ok_or("data: URL sem `,`")?;
+    if !head.ends_with(";base64") { return Err(bad("data: URL de imagem sem `;base64`")); }
+    base64(data)
+}
+
+/// Base64 padrao ou de URL, com ou sem `=`; espacos e quebras de linha ignorados.
+fn base64(s: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(s.len() / 4 * 3 + 3);
+    let (mut acc, mut n) = (0u32, 0u32);
+    for c in s.bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' => break,
+            b' ' | b'\n' | b'\r' | b'\t' => continue,
+            _ => return Err(bad(format!("base64 invalido (byte {c:#04x})"))),
+        };
+        acc = acc << 6 | v as u32;
+        n += 6;
+        if n >= 8 {
+            n -= 8;
+            out.push((acc >> n) as u8);
+            acc &= (1 << n) - 1;
+        }
+    }
+    Ok(out)
 }
 
 /// Argumentos de uma chamada (objeto, ou string JSON de objeto) -> pares renderizados como o template.
@@ -158,16 +237,15 @@ fn body(text: &str) -> Result<Value, String> {
 pub fn parse_openai(text: &str) -> Result<Parsed, String> {
     let b = body(text)?;
     let msgs = b.get("messages").and_then(Value::as_array).ok_or("`messages` ausente")?;
-    let mut out = vec![];
+    let (mut out, mut imgs) = (vec![], vec![]);
     for m in msgs {
         let role = m.get("role").and_then(Value::as_str).ok_or("mensagem sem `role`")?;
-        let content = text_of(m.get("content"))?;
         out.push(match role {
-            "system" | "developer" => Message::new(Role::System, content),
-            "user" => Message::new(Role::User, content),
-            "tool" => Message::new(Role::Tool, content),
+            "system" | "developer" => content_of(m.get("content"))?.msg(Role::System, &mut imgs),
+            "user" => content_of(m.get("content"))?.msg(Role::User, &mut imgs),
+            "tool" => content_of(m.get("content"))?.msg(Role::Tool, &mut imgs),
             "assistant" => {
-                let mut a = Message::new(Role::Assistant, content);
+                let mut a = Message::new(Role::Assistant, text_of(m.get("content"))?);
                 a.reasoning = m.get("reasoning_content").or(m.get("reasoning")).and_then(Value::as_str).map(String::from);
                 for c in m.get("tool_calls").and_then(Value::as_array).into_iter().flatten() {
                     let f = c.get("function").unwrap_or(c);
@@ -199,6 +277,7 @@ pub fn parse_openai(text: &str) -> Result<Parsed, String> {
         debug: b.get("king_debug") == Some(&Value::Bool(true)),
         progress: stream && b.get("return_progress") == Some(&Value::Bool(true)),
         think_budget: count(&b, "thinking_budget_tokens")?,
+        images: imgs,
     };
     Ok(Parsed { req, stream, tools, per_token: b.get("timings_per_token") == Some(&Value::Bool(true)) })
 }
@@ -207,9 +286,9 @@ pub fn parse_openai(text: &str) -> Result<Parsed, String> {
 pub fn parse_anthropic(text: &str) -> Result<Parsed, String> {
     let b = body(text)?;
     let msgs = b.get("messages").and_then(Value::as_array).ok_or("`messages` ausente")?;
-    let mut out = vec![];
-    let sys = text_of(b.get("system"))?;
-    if !sys.is_empty() { out.push(Message::new(Role::System, sys)); }
+    let (mut out, mut imgs) = (vec![], vec![]);
+    let sys = content_of(b.get("system"))?;
+    if !sys.text.is_empty() || !sys.at.is_empty() { out.push(sys.msg(Role::System, &mut imgs)); }
     for m in msgs {
         let role = m.get("role").and_then(Value::as_str).ok_or("mensagem sem `role`")?;
         let blocks: Vec<Value> = match m.get("content") {
@@ -218,22 +297,23 @@ pub fn parse_anthropic(text: &str) -> Result<Parsed, String> {
             _ => vec![],
         };
         match role {
-            "system" => out.push(Message::new(Role::System, text_of(Some(&Value::Array(blocks)))?)),
+            "system" => out.push(content_of(Some(&Value::Array(blocks)))?.msg(Role::System, &mut imgs)),
             "user" => {
                 // resultados de ferramenta primeiro (cada um num turno `tool`), depois o texto do usuario
-                let mut user = String::new();
+                let mut user = Content::default();
                 for bl in &blocks {
                     match bl.get("type").and_then(Value::as_str) {
                         Some("tool_result") => {
-                            let c = match bl.get("content") { Some(Value::Array(a)) => text_of(Some(&Value::Array(a.iter().filter(|x| x.get("type").and_then(Value::as_str) == Some("text")).cloned().collect())))?, c => text_of(c)? };
-                            out.push(Message::new(Role::Tool, c));
+                            let keep = |x: &&Value| matches!(x.get("type").and_then(Value::as_str), Some("text" | "image"));
+                            let c = match bl.get("content") { Some(Value::Array(a)) => content_of(Some(&Value::Array(a.iter().filter(keep).cloned().collect())))?, c => content_of(c)? };
+                            out.push(c.msg(Role::Tool, &mut imgs));
                         }
-                        Some("text") => user.push_str(bl.get("text").and_then(Value::as_str).unwrap_or("")),
-                        Some(t) => return Err(bad(format!("bloco `{t}` nao suportado (so texto e ferramentas)"))),
+                        Some("text" | "image") => user.part(bl)?,
+                        Some(t) => return Err(bad(format!("bloco `{t}` nao suportado (so texto, imagem e ferramentas)"))),
                         None => return Err(bad("bloco sem `type`")),
                     }
                 }
-                if !user.is_empty() || !blocks.iter().any(|x| x.get("type").and_then(Value::as_str) == Some("tool_result")) { out.push(Message::new(Role::User, user)); }
+                if !user.text.is_empty() || !user.at.is_empty() || !blocks.iter().any(|x| x.get("type").and_then(Value::as_str) == Some("tool_result")) { out.push(user.msg(Role::User, &mut imgs)); }
             }
             "assistant" => {
                 let mut a = Message::new(Role::Assistant, "");
@@ -273,6 +353,7 @@ pub fn parse_anthropic(text: &str) -> Result<Parsed, String> {
         max_tokens: num::<usize>(&b, "max_tokens")?,
         stop: strings(b.get("stop_sequences")),
         debug: b.get("king_debug") == Some(&Value::Bool(true)),
+        images: imgs,
         ..Req::default()
     };
     Ok(Parsed { req, stream: b.get("stream") == Some(&Value::Bool(true)), tools, per_token: false })
@@ -511,6 +592,8 @@ pub struct Info {
     pub eos: String,
     /// `--ui-mcp-proxy`: `/cors-proxy` ligado (a UI so deixa adicionar servidores MCP com ele)
     pub mcp_proxy: bool,
+    /// `--mmproj`: aceita imagens.
+    pub vision: bool,
 }
 
 /// `GET /props` no formato do llama-server (`get_res_props`), um slot, so texto. Os parametros sao os padroes do King; os
@@ -531,7 +614,7 @@ pub fn props(i: &Info) -> Value {
         "total_slots": 1,
         "model_alias": i.alias,
         "model_path": i.path,
-        "modalities": {"vision": false, "video": false, "audio": false},
+        "modalities": {"vision": i.vision, "video": false, "audio": false},
         "endpoint_slots": false,
         "endpoint_props": false,
         "endpoint_metrics": false,
@@ -559,7 +642,7 @@ pub fn props(i: &Info) -> Value {
 pub fn models(i: &Info, created: u64) -> Value {
     json!({"object": "list", "data": [{
         "id": i.alias, "object": "model", "created": created, "owned_by": "king", "aliases": [], "tags": [],
-        "architecture": {"input_modalities": ["text"], "output_modalities": ["text"]},
+        "architecture": {"input_modalities": if i.vision { json!(["text", "image"]) } else { json!(["text"]) }, "output_modalities": ["text"]},
         "meta": {"n_ctx": i.n_ctx, "n_ctx_train": i.n_ctx_train, "n_vocab": i.n_vocab},
     }]})
 }
@@ -701,9 +784,47 @@ Reasoning effort is set to {e}.<|im_end|>")), "{}", p.req.prompt.text);
     }
 
     #[test]
+    fn base64_variants() {
+        assert_eq!(base64("aGVsbG8gd29ybGQ=").unwrap(), b"hello world");
+        assert_eq!(base64("aGVsbG8gd29ybGQ").unwrap(), b"hello world");
+        assert_eq!(base64("aGVs
+bG8=").unwrap(), b"hello");
+        assert_eq!(base64("-_-_").unwrap(), [0xfb, 0xff, 0xbf]);
+        assert_eq!(base64("+/+/").unwrap(), [0xfb, 0xff, 0xbf]);
+        assert!(base64("a$b").is_err());
+        assert_eq!(data_url("data:image/png;base64,AAEC").unwrap(), [0, 1, 2]);
+        assert!(data_url("https://x/y.png").unwrap_err().contains("data: URL"));
+        assert!(data_url("data:image/png,abc").is_err());
+    }
+
+    /// Imagens nos dois protocolos: o marcador do template na posicao da parte e os bytes na ordem do prompt.
+    #[test]
+    fn images_in_requests() {
+        let im = king_tok::IMAGE;
+        let o = parse_openai(r#"{"messages": [{"role": "user", "content": [{"type": "text", "text": "a"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AQ=="}}, {"type": "text", "text": "b"},
+            {"type": "image_url", "image_url": "data:image/jpeg;base64,Ag=="}]}]}"#).unwrap();
+        assert!(o.req.prompt.text.contains(&format!("user
+a{im}b{im}<|im_end|>")));
+        assert_eq!(o.req.images, [vec![1u8], vec![2]]);
+        assert!(parse_openai(r#"{"messages": [{"role": "assistant", "content": [{"type": "image_url", "image_url": "data:image/png;base64,AQ=="}]}]}"#).is_err());
+        assert!(parse_openai(r#"{"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "http://x"}}]}]}"#).is_err());
+        // Anthropic: o resultado de ferramenta (com a sua imagem) vem antes do texto do usuario
+        let a = parse_anthropic(r#"{"max_tokens": 5, "messages": [{"role": "user", "content": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "Aw=="}},
+            {"type": "tool_result", "tool_use_id": "t", "content": [{"type": "text", "text": "r"}, {"type": "image", "source": {"type": "base64", "data": "BA=="}}]},
+            {"type": "text", "text": "que e?"}]}]}"#).unwrap();
+        assert!(a.req.prompt.text.contains(&format!("tool
+r{im}
+<|im_end|>
+<|im_start|>user
+{im}que e?<|im_end|>")));
+        assert_eq!(a.req.images, [vec![4u8], vec![3]]);
+    }
+
+    #[test]
     fn props_and_models_like_llama_server() {
         let i = Info { alias: "king".into(), path: "m.gguf".into(), n_ctx: 4096, n_ctx_train: 262144, n_vocab: 7, template: "{% if x %}<think>{% endif %}".into(),
-                       bos: "".into(), eos: "<|im_end|>".into(), mcp_proxy: false };
+                       bos: "".into(), eos: "<|im_end|>".into(), mcp_proxy: false, vision: false };
         let p = props(&i);
         assert_eq!((p["default_generation_settings"]["n_ctx"].clone(), p["total_slots"].clone(), p["model_path"].clone()), (json!(4096), json!(1), json!("m.gguf")));
         assert_eq!(p["modalities"], json!({"vision": false, "video": false, "audio": false}));

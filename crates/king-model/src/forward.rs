@@ -123,10 +123,36 @@ pub struct Model<'g> {
     snap_host: Cell<bool>,
     /// Gancho do DFlash2 (`enable_hook`, fast/hook.rs): None = desligado.
     hook: Option<fast::hook::HookK>,
+    /// Imagens no estado (`prefill_img`), em ordem de celula: o rope delas e o do texto depois delas (M-RoPE).
+    imgs: Vec<ImgSpan>,
 }
 
+/// Uma imagem no prompt: `nx` x `ny` celulas a partir de `cell0` (linha a linha) e o hash dos pixels (o servidor compara para
+/// reaproveitar o cache).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImgSpan { pub cell0: usize, pub nx: usize, pub ny: usize, pub hash: u64 }
+/// Uma imagem para o `prefill_img`: as linhas do encoder (`emb`, ponteiro de dispositivo, [nx * ny][2048] f32).
+#[derive(Clone, Copy, Debug)]
+pub struct ImgCols { pub span: ImgSpan, pub emb: u64 }
+
+/// Posicao do rope (t, y, x) da celula `c` com as imagens `imgs` (em ordem): como o llama.cpp (M-RoPE do Qwen-VL), a imagem
+/// que comeca na posicao P tem (P, P + linha, P + coluna) e o texto depois dela anda max(nx, ny) posicoes, nao nx * ny.
+pub fn rope3(imgs: &[ImgSpan], c: usize) -> [u32; 3] {
+    let mut d = 0;
+    for s in imgs {
+        if c < s.cell0 { break; }
+        let i = c - s.cell0;
+        if i < s.nx * s.ny { let p = (s.cell0 - d) as u32; return [p, p + (i / s.nx) as u32, p + (i % s.nx) as u32]; }
+        d += s.nx * s.ny - s.nx.max(s.ny);
+    }
+    let p = (c - d) as u32;
+    [p, p, p]
+}
+/// Quanto o rope do texto depois de todas as imagens fica atras da celula (`g_rdel` dos kernels de decode).
+fn rdel(imgs: &[ImgSpan]) -> u32 { imgs.iter().map(|s| (s.nx * s.ny - s.nx.max(s.ny)) as u32).sum() }
+
 /// Estado recorrente salvo por `Model::save_state` (GDN, historico da PLE, anel do QSA) e os tokens daquele ponto.
-pub struct Snapshot { buf: SnapBuf, pub tokens: Vec<u32> }
+pub struct Snapshot { buf: SnapBuf, pub tokens: Vec<u32>, pub imgs: Vec<ImgSpan> }
 enum SnapBuf { Dev(DevBuf), Host(king_cuda::PinnedBuf) }
 impl SnapBuf {
     fn bytes(&self) -> usize { match self { Self::Dev(b) => b.bytes, Self::Host(b) => b.bytes } }
@@ -168,6 +194,7 @@ impl<'g> Model<'g> {
             pf_lend: Cell::new(0),
             pf_t: Cell::new(std::env::var("QR_PREFILL_T").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1024).clamp(1, PREFILL_T_MAX)),
             snap_host: Cell::new(std::env::var("QR_SNAP_HOST").is_ok_and(|v| v == "1")),
+            imgs: vec![],
         };
         m.vram_mark("contexto, modulos, PLE, buffers");
         m.table.warm();
@@ -498,6 +525,8 @@ impl<'g> Model<'g> {
         for st in self.gdn.iter().flatten() { self.s.memset(&st.conv, 0).map_err(e)?; self.s.memset(&st.s, 0).map_err(e)?; }
         self.ple.reset(&self.s)?;
         self.tokens.clear();
+        self.imgs.clear();
+        self.rope_push()?;
         self.head_stale.set(false);
         self.s.sync().map_err(e)
     }
@@ -539,7 +568,7 @@ impl<'g> Model<'g> {
         if snap.as_ref().is_none_or(|s| s.buf.bytes() != total || matches!(s.buf, SnapBuf::Host(_)) != host) {
             *snap = None; // solta o antigo antes de alocar o novo
             let buf = if host { SnapBuf::Host(king_cuda::PinnedBuf::new(total).map_err(e)?) } else { SnapBuf::Dev(DevBuf::new(total).map_err(e)?) };
-            *snap = Some(Snapshot { buf, tokens: vec![] });
+            *snap = Some(Snapshot { buf, tokens: vec![], imgs: vec![] });
         }
         let sn = snap.as_mut().unwrap();
         let mut off = 0;
@@ -552,6 +581,7 @@ impl<'g> Model<'g> {
         }
         self.s.sync().map_err(e)?;
         sn.tokens.clone_from(&self.tokens);
+        sn.imgs.clone_from(&self.imgs);
         Ok(())
     }
 
@@ -572,6 +602,19 @@ impl<'g> Model<'g> {
         }
         self.s.sync().map_err(e)?;
         self.tokens.clone_from(&snap.tokens);
+        self.imgs.clone_from(&snap.imgs);
+        self.rope_push()
+    }
+
+    /// Imagens no estado.
+    pub fn imgs(&self) -> &[ImgSpan] { &self.imgs }
+
+    /// Grava o `g_rdel` (rope do texto = celula - g_rdel) nos modulos de decode (attn.cu e, montado, o King Engine), no
+    /// stream: vale a partir do proximo lancamento.
+    fn rope_push(&self) -> Res<()> {
+        let d = [rdel(&self.imgs)];
+        self.s.copy_htod_raw(self.attn.rdel_ptr().map_err(e)?, &d).map_err(e)?;
+        if let Some(p) = self.fast.as_ref().map(|f| f.s6_rdel()).transpose()?.flatten() { self.s.copy_htod_raw(p, &d).map_err(e)?; }
         Ok(())
     }
 
@@ -608,6 +651,23 @@ mod tests {
     use super::*;
     use crate::{compare, download, golden, golden_dir, test_model};
     use std::time::Instant;
+
+    /// M-RoPE como o llama.cpp: imagem 3x2 na celula 2 (posicao 2), texto depois dela anda max(3, 2) = 3 posicoes; uma
+    /// segunda imagem 2x4 depois: o atraso soma 3 e 4.
+    #[test]
+    fn rope3_mrope() {
+        let im = [ImgSpan { cell0: 2, nx: 3, ny: 2, hash: 0 }, ImgSpan { cell0: 9, nx: 2, ny: 4, hash: 0 }];
+        assert_eq!(rope3(&im, 1), [1, 1, 1]);
+        assert_eq!(rope3(&im, 2), [2, 2, 2]);
+        assert_eq!(rope3(&im, 4), [2, 2, 4]);
+        assert_eq!(rope3(&im, 7), [2, 3, 4]);
+        assert_eq!(rope3(&im, 8), [5, 5, 5]);
+        assert_eq!(rope3(&im, 9), [6, 6, 6]);
+        assert_eq!(rope3(&im, 16), [6, 9, 7]);
+        assert_eq!(rope3(&im, 17), [10, 10, 10]);
+        assert_eq!(17 - rdel(&im), 10);
+        assert_eq!(rope3(&[], 5), [5, 5, 5]);
+    }
 
     #[test]
     fn f16_conversion() {

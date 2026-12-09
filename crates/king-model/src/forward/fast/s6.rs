@@ -200,6 +200,8 @@ fn col_tile(out: &mut [u8], src: &[u8], nb: usize, lane: impl Fn(usize) -> Optio
 }
 
 impl S6 {
+    /// Endereco do `g_rdel` do s6.cu (ver `Attn::rdel_ptr`).
+    pub(super) fn rdel_ptr(&self) -> Res<u64> { Ok(self._m.global("g_rdel").map_err(e)?.0) }
     /// Empresta as copias por colunas (base, bytes) ao workspace do prefill; ficam invalidas ate `restore`. Na primeira vez
     /// guarda o espelho delas em RAM pinned.
     pub(super) fn lend(&self, s: &Stream) -> Res<(u64, usize)> {
@@ -360,6 +362,7 @@ impl<'g> Model<'g> {
         let tl = if ev("QR_S6_PROF") { Some(DevBuf::new(ly.nsm * (NLAY + 1) * NST * 4).map_err(e)?) } else { None };
         for b in [&acc, &scr, &dbg, &ctr0, &err] { s.memset(b, 0).map_err(e)?; }
         let m = Module::load(king_cuda::cubin::S6).map_err(e)?;
+        s.copy_htod_raw(m.global("g_rdel").map_err(e)?.0, &[crate::forward::rdel(&self.imgs)]).map_err(e)?;
         let (f, fl) = if q4 { (m.function("s6_run_q4").map_err(e)?, m.function("s6_run_long_q4").map_err(e)?) }
                       else { (m.function("s6_run").map_err(e)?, m.function("s6_run_long").map_err(e)?) };
         for g in [&f, &fl] { g.set_max_dynamic_smem(SMEM as u32).map_err(e)?; }

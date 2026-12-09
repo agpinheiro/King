@@ -1,5 +1,5 @@
-//! ChatML do Qwen4, o que o `tokenizer.chat_template` do GGUF emite para turnos de texto e ferramentas
-//! (sem midia, sem reordenar resultados de ferramenta). Nao e Jinja.
+//! ChatML do Qwen4, o que o `tokenizer.chat_template` do GGUF emite para turnos de texto, imagens e ferramentas
+//! (sem audio nem video, sem reordenar resultados de ferramenta). Nao e Jinja.
 
 use std::ops::Range;
 
@@ -37,11 +37,14 @@ pub struct Message {
     pub reasoning: Option<String>,
     /// So para `Assistant`.
     pub tool_calls: Vec<ToolCall>,
+    /// Imagens: posicoes (bytes de `content`, em ordem) onde o template poe `<|vision_start|><|image_pad|><|vision_end|>`.
+    /// Nao para `Assistant`.
+    pub images: Vec<usize>,
 }
 
 impl Message {
     pub fn new(role: Role, content: impl Into<String>) -> Self {
-        Self { role, content: content.into(), reasoning: None, tool_calls: vec![] }
+        Self { role, content: content.into(), reasoning: None, tool_calls: vec![], images: vec![] }
     }
 }
 
@@ -68,7 +71,21 @@ impl Prompt {
             self.plain.push(a..self.text.len());
         }
     }
+
+    /// Conteudo de uma mensagem com as imagens nas posicoes `images`.
+    fn content(&mut self, m: &Message) {
+        let mut a = 0;
+        for &i in &m.images {
+            self.m(&m.content[a..i]);
+            self.t(IMAGE);
+            a = i;
+        }
+        self.m(&m.content[a..]);
+    }
 }
+
+/// O que o template emite por imagem; o servidor troca o `<|image_pad|>` pelas celulas da imagem.
+pub const IMAGE: &str = "<|vision_start|><|image_pad|><|vision_end|>";
 
 /// Prompt renderizado. Sempre abre com o system padrao "Reasoning effort is set to ..." (+ a secao `# Tools` se `tools`
 /// nao e vazio; cada item e o `tojson` de `{"type": "function", "function": ...}`).
@@ -95,12 +112,12 @@ pub fn format_chat(messages: &[Message], tools: &[String], effort: Effort, add_g
         match m.role {
             Role::System | Role::User => {
                 p.t(if m.role == Role::System { "<|im_start|>system\n" } else { "<|im_start|>user\n" });
-                p.m(&m.content);
+                p.content(m);
                 p.t("<|im_end|>\n");
             }
             Role::Tool => {
                 p.t("<|im_start|>tool\n");
-                p.m(&m.content);
+                p.content(m);
                 p.t("\n<|im_end|>\n");
             }
             Role::Assistant => {
@@ -137,6 +154,19 @@ pub fn format_chat(messages: &[Message], tools: &[String], effort: Effort, add_g
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn images_in_content() {
+        let mut m = Message::new(Role::User, "olha istoe isto");
+        m.images = vec![0, 9, 15];
+        let p = format_chat(&[m], &[], Effort::Off, false);
+        let u = "<|im_start|>user
+";
+        let at = p.text.find(u).unwrap() + u.len();
+        assert_eq!(&p.text[at..], format!("{IMAGE}olha isto{IMAGE}e isto{IMAGE}<|im_end|>
+"));
+        assert_eq!(p.plain.iter().map(|r| &p.text[r.clone()]).collect::<Vec<_>>(), ["olha isto", "e isto"]);
+    }
 
     #[test]
     fn user_turn_thinking_off() {

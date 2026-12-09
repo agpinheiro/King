@@ -18,3 +18,5 @@ serde_json = { version = "1", features = ["preserve_order"] }
 tiny_http = "0.12"
 # /cors-proxy (--ui-mcp-proxy): chamadas da UI a servidores MCP, http e https
 ureq = "2"
+# imagens dos pedidos (--mmproj): so os decodificadores, sem threads nem SIMD extras
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }

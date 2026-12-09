@@ -18,6 +18,10 @@ use crate::mmq::Mmq;
 use std::time::Instant;
 
 const IXR: usize = 640;
+/// Posicoes do rope de um bloco com imagens: [T + 4][4] u32 (t, y, x, 0), a entrada 4 e a coluna 0 (as 3 antes, os membros
+/// de um pool do indexer que fecha no bloco).
+#[allow(non_snake_case)]
+const fn RP_BYTES(t: usize) -> usize { (t + 4) * 16 }
 const CLMAX: usize = 4 * 512 + 4;
 /// Tokens por grupo de score/selecao do indexer (o buffer de chaves e [TS][ctx / 4]).
 const TS: usize = 32;
@@ -44,17 +48,18 @@ const NCAT: usize = 10;
 const CATS: [&str; NCAT] = ["hc (mix/norm/post)", "densos (gemv_t)", "GDN recorrencia", "atencao", "indexer QSA", "roteador", "experts", "shared", "PLE", "cabeca/logits"];
 
 pub(super) struct PfK { _m: Module, proj: Function, qk: Function, pool: Function, ring: Function, score: Function, select: Function, attn: Function, fa: Function,
-    group: Function, gather: Function, scatter: Function, sgemm: Function, sgemm_bf: Function, mq: Option<Mmq>,
+    vis_put: Function, group: Function, gather: Function, scatter: Function, sgemm: Function, sgemm_bf: Function, mq: Option<Mmq>,
     /// As duas entradas de bloco do host (`PfIn`), guardadas entre prefills: fixar a memoria custa caro.
     inb: Cell<Option<Box<[PfIn; 2]>>> }
 
 /// Entrada de um bloco montada pelo host em memoria pinned, para a copia nao esperar o stream: PLE [T][2048] f32, posicoes
-/// u32, indices i32 e, sem a tabela na GPU, as linhas do token_embd [T][EROW]. ~8,5 KiB por coluna.
-struct PfIn { t: usize, emb: PinnedBuf, pos: PinnedBuf, tk: PinnedBuf, rows: PinnedBuf }
+/// u32, indices i32, sem a tabela na GPU as linhas do token_embd [T][EROW] e, com imagens, as posicoes do rope (`rp`).
+/// ~8,5 KiB por coluna.
+struct PfIn { t: usize, emb: PinnedBuf, pos: PinnedBuf, tk: PinnedBuf, rows: PinnedBuf, rp: PinnedBuf }
 impl PfIn {
     fn new(t: usize) -> Res<Self> {
         let b = |n: usize| PinnedBuf::new(n).map_err(e);
-        Ok(Self { t, emb: b(t * 2048 * 4)?, pos: b(t * 4)?, tk: b(t * 4)?, rows: b(t * EROW)? })
+        Ok(Self { t, emb: b(t * 2048 * 4)?, pos: b(t * 4)?, tk: b(t * 4)?, rows: b(t * EROW)?, rp: b(RP_BYTES(t))? })
     }
 }
 /// A memoria pinned vista como `[T]` (alinhada a pagina; T de 4 bytes).
@@ -71,7 +76,7 @@ impl PfK {
         let attn = f("pf_attn")?;
         attn.set_max_dynamic_smem(ATTN_SMEM as u32).map_err(e)?;
         let mq = if mmq_on() { Some(Mmq::new(nsm).map_err(e)?) } else { None };
-        Ok(Self { mq, inb: Cell::new(None), fa: f("pf_fa")?, sgemm: f("pf_sgemm_nt")?, sgemm_bf: f("pf_sgemm_bf16")?, group: f("pf_moe_group")?, gather: f("pf_moe_gather")?, scatter: f("pf_moe_scatter")?, proj: f("pf_ix_proj")?, qk: f("pf_ix_qk")?, pool: f("pf_ix_pool")?, ring: f("pf_ix_ring")?, score: f("pf_ix_score")?, select: f("pf_ix_select")?, attn, _m: m })
+        Ok(Self { mq, inb: Cell::new(None), vis_put: f("pf_vis_put")?, fa: f("pf_fa")?, sgemm: f("pf_sgemm_nt")?, sgemm_bf: f("pf_sgemm_bf16")?, group: f("pf_moe_group")?, gather: f("pf_moe_gather")?, scatter: f("pf_moe_scatter")?, proj: f("pf_ix_proj")?, qk: f("pf_ix_qk")?, pool: f("pf_ix_pool")?, ring: f("pf_ix_ring")?, score: f("pf_ix_score")?, select: f("pf_ix_select")?, attn, _m: m })
     }
 }
 
@@ -102,6 +107,8 @@ struct Ws {
     /// Linhas do `token_embd` do bloco, quando a tabela inteira nao esta na GPU (`FastW::tbl`).
     rows: DevBuf,
     lg: DevBuf, out: DevBuf,
+    /// Posicoes do rope com imagens (`RP_BYTES`).
+    rp: DevBuf,
     /// MMQ: ativacao quantizada (block_q8_1_mmq, K ate MMQ_KMAX) e parciais do split-K.
     mmq: Option<(DevBuf, DevBuf)>,
     /// Experts em MMQ (`Mmq::group`): gid e gcl [G], gcol [8T], ng [1], y do gate-up [2048 x 8T], Y gate;up [8T][1024],
@@ -133,7 +140,7 @@ impl Ws {
         let mgrp = moe.then(|| [nb(), nb(), nb(), nb(), nb(), nb(), nb()]);
         let grp = (grp && !moe).then(|| (nb(), nb(), nb(), nb(), nb()));
         let w = Self { mmq, mgrp, grp, t, r: nb(), xn: nb(), li: nb(), lo: nb(), inj: nb(), hk: nb(), a: nb(), y: nb(), big: nb(), bb: nb(), ba: nb(), kn: nb(),
-            logits_r: nb(), ids: nb(), wts: nb(), sgu: nb(), sh: nb(), moe: nb(), ffn: nb(), c: nb(), toks: nb(), pos: nb(), rows: nb(), lg: nb(), out: nb(), ix,
+            logits_r: nb(), ids: nb(), wts: nb(), sgu: nb(), sh: nb(), moe: nb(), ffn: nb(), c: nb(), toks: nb(), pos: nb(), rows: nb(), lg: nb(), out: nb(), rp: nb(), ix,
             prof: std::env::var("QR_PF_PROF").is_ok_and(|v| v == "1").then(|| RefCell::new(([0.0; NCAT], Instant::now()))) };
         debug_assert_eq!(w.bytes(), sz.iter().sum::<usize>());
         Ok(w)
@@ -160,7 +167,7 @@ impl Ws {
         }
         v.extend([t * R_LEN, t * R_LEN, t * 260, t * 256, t * 4, t * 4, t * N_EMBD, t * N_EMBD, t * 20480, t * 8192, t * 64, t * 512,
                   t * N_ROUTER, t * N_USED, t * N_USED, t * 2 * N_FF, t * N_EMBD, t * N_EMBD, t * N_EMBD, t * N_EMBD, t, t].map(|n| 4 * n));
-        v.extend([t * EROW, 4 * 4 * 248320, 4 * 4]);
+        v.extend([t * EROW, 4 * 4 * 248320, 4 * 4, RP_BYTES(t)]);
         v
     }
     /// Ordem de alocacao: do maior para o menor (estavel).
@@ -178,7 +185,7 @@ impl Ws {
     }
     fn bytes(&self) -> usize {
         let mut n = [&self.r, &self.xn, &self.li, &self.lo, &self.inj, &self.hk, &self.a, &self.y, &self.big, &self.bb, &self.ba, &self.kn, &self.logits_r, &self.ids,
-            &self.wts, &self.sgu, &self.sh, &self.moe, &self.ffn, &self.c, &self.toks, &self.pos, &self.rows, &self.lg, &self.out].iter().map(|b| b.bytes).sum::<usize>();
+            &self.wts, &self.sgu, &self.sh, &self.moe, &self.ffn, &self.c, &self.toks, &self.pos, &self.rows, &self.lg, &self.out, &self.rp].iter().map(|b| b.bytes).sum::<usize>();
         if let Some((a, b, c, d, f, g, _)) = &self.ix { n += a.bytes + b.bytes + c.bytes + d.bytes + f.bytes + g.bytes; }
         if let Some((a, b, c, d, f)) = &self.grp { n += a.bytes + b.bytes + c.bytes + d.bytes + f.bytes; }
         if let Some((a, b)) = &self.mmq { n += a.bytes + b.bytes; }
@@ -235,7 +242,33 @@ impl<'g> Model<'g> {
     /// depois do token p (ordem crescente). Com `from = None`, `sink(n, &[])` no fim de cada bloco, com `n` tokens ja no
     /// estado (progresso); um erro do sink para ali, com o estado inteiro ate `n`.
     pub fn prefill(&mut self, toks: &[u32], from: Option<usize>, sink: &mut dyn FnMut(usize, &[f32]) -> Res<()>) -> Res<(u32, PrefillStats)> {
+        self.prefill_img(toks, &[], from, sink)
+    }
+
+    /// Como `prefill`, com imagens: as celulas de cada `ImgCols` (de `toks` ou ja no estado, se a imagem continua um prefill
+    /// interrompido) recebem as linhas `emb` do encoder no lugar do token_embd, e o rope de tudo passa a M-RoPE (`ImgSpan`).
+    /// As imagens ficam no estado (`imgs`) ate o `reset` / `restore_state`; as que comecam depois do que entrou sao largadas.
+    pub fn prefill_img(&mut self, toks: &[u32], imgs: &[ImgCols], from: Option<usize>, sink: &mut dyn FnMut(usize, &[f32]) -> Res<()>) -> Res<(u32, PrefillStats)> {
         if toks.is_empty() { return Err("prefill vazio".into()); }
+        let end = self.tokens.len() + toks.len();
+        for im in imgs {
+            let sp = &im.span;
+            if sp.nx == 0 || sp.ny == 0 || sp.cell0 + sp.nx * sp.ny > end { return Err(format!("imagem {}x{} na celula {} fora do prompt ({end})", sp.nx, sp.ny, sp.cell0)); }
+            match self.imgs.iter().find(|o| o.cell0 + o.nx * o.ny > sp.cell0 && sp.cell0 + sp.nx * sp.ny > o.cell0) {
+                Some(o) if o == sp => {}
+                Some(_) => return Err(format!("imagem na celula {} sobrepoe outra", sp.cell0)),
+                None if sp.cell0 + sp.nx * sp.ny <= self.tokens.len() => return Err(format!("imagem na celula {} ja inteira no estado sem estar nele", sp.cell0)),
+                None => { self.imgs.push(*sp); self.imgs.sort_by_key(|o| o.cell0); }
+            }
+        }
+        let r = self.prefill_in(toks, imgs, from, sink);
+        let n = self.tokens.len();
+        self.imgs.retain(|o| o.cell0 < n);
+        self.rope_push()?;
+        r
+    }
+
+    fn prefill_in(&mut self, toks: &[u32], imgs: &[ImgCols], from: Option<usize>, sink: &mut dyn FnMut(usize, &[f32]) -> Res<()>) -> Res<(u32, PrefillStats)> {
         self.spec_settle()?;
         let t0 = Instant::now();
         self.head_stale.set(false);   // os logits que ficam sao os do prefill (cabeca cheia)
@@ -282,6 +315,8 @@ impl<'g> Model<'g> {
             let (s, inb) = (&self.s, &ins[cur]);
             s.copy_htod(&w.pos, &inb.pos.as_slice()[..t * 4]).map_err(e)?;
             s.copy_htod(&w.toks, &inb.tk.as_slice()[..t * 4]).map_err(e)?;
+            // com imagens no estado, o rope de todas as colunas sai da tabela (M-RoPE; o texto depois de uma imagem anda menos)
+            let rp = if self.imgs.is_empty() { 0 } else { s.copy_htod(&w.rp, &inb.rp.as_slice()[..RP_BYTES(t)]).map_err(e)?; w.rp.ptr + 64 };
             {
                 // sem a tabela na GPU: as t linhas do bloco vao para `w.rows`, e o indice i le a linha i
                 let (tb, v) = match &fw.tbl {
@@ -291,6 +326,14 @@ impl<'g> Model<'g> {
                 let (mut tb, mut tkp, mut v, mut r) = (tb, w.toks.ptr, v as i32, w.r.ptr);
                 // SAFETY: embed_q5k_t(const uchar*, const int*, int, float*): coluna = gridDim.y, R_LEN por coluna.
                 unsafe { s.launch(self.embed_t, Launch { grid: (8, t as u32, 1), block: (256, 1, 1), smem: 0 }, &mut [arg!(tb), arg!(tkp), arg!(v), arg!(r)]).map_err(e)?; }
+            }
+            // celulas de imagem: as linhas do encoder no lugar do token_embd
+            for im in imgs {
+                let (a, b) = (im.span.cell0.max(pos0), (im.span.cell0 + im.span.nx * im.span.ny).min(pos0 + t));
+                if a >= b { continue; }
+                let (mut r, mut x) = (Ws::at(&w.r, (a - pos0) * R_LEN), im.emb + ((a - im.span.cell0) * N_EMBD * 4) as u64);
+                // SAFETY: pf_vis_put(float* R, const float* emb): coluna = blockIdx.x, R_LEN por coluna de R, N_EMBD por linha.
+                unsafe { s.launch(fw.pf.get().unwrap().vis_put, Launch { grid: ((b - a) as u32, 1, 1), block: (256, 1, 1), smem: 0 }, &mut [arg!(r), arg!(x)]).map_err(e)?; }
             }
             for il in 0..N_LAYER {
                 if il == self.ple_il {
@@ -305,7 +348,7 @@ impl<'g> Model<'g> {
                     } else { self.ple.step_t(s, w.r.ptr, w.bb.ptr, key, value, t)?; }
                     self.tick(&w, 8)?;
                 }
-                self.pf_layer(fw, &w, il, t, pos0, qsa)?;
+                self.pf_layer(fw, &w, il, t, pos0, qsa, rp)?;
             }
             self.pmix(fw, &w, &fw.head_hc, t, true, w.c.ptr, self.hcq(fw, &w, &fw.head_hc.down) != 0)?;
             // o bloco seguinte e montado na outra entrada enquanto a GPU roda este (a outra ficou livre no sync do anterior)
@@ -378,6 +421,11 @@ impl<'g> Model<'g> {
             hs.into_iter().try_for_each(|h| h.join().map_err(|_| "pf_stage: thread da PLE".to_string())?)
         })?;
         for (j, x) in pin_as::<u32>(&mut inb.pos)[..t].iter_mut().enumerate() { *x = (n0 + p + j) as u32; }
+        if !self.imgs.is_empty() {
+            for (j, x) in pin_as::<[u32; 4]>(&mut inb.rp)[..t + 4].iter_mut().enumerate() {
+                *x = match (n0 + p + j).checked_sub(4) { Some(c) => { let [a, b, d] = rope3(&self.imgs, c); [a, b, d, 0] } None => [0; 4] };
+            }
+        }
         let tk = pin_as::<i32>(&mut inb.tk);
         match &fw.tbl {
             Some(_) => for j in 0..t { tk[j] = toks[p + j] as i32; },
@@ -502,7 +550,9 @@ impl<'g> Model<'g> {
         self.tick(w, 0)
     }
 
-    fn pf_layer(&self, fw: &FastW, w: &Ws, il: usize, t: usize, pos0: usize, qsa: bool) -> Res<()> {
+    /// `rp`: posicoes do rope da coluna 0 (`RP_BYTES`, com imagens) ou 0.
+    #[allow(clippy::too_many_arguments)]
+    fn pf_layer(&self, fw: &FastW, w: &Ws, il: usize, t: usize, pos0: usize, qsa: bool, rp: u64) -> Res<()> {
         let (s, lw, tt) = (&self.s, &fw.layers[il], w.t);
         self.pmix(fw, w, &lw.hc[0], t, il != 0 && il != self.ple_il, w.a.ptr, self.hcq(fw, w, &lw.hc[0].down) != 0)?;
         if let (Some(h), true) = (self.hook.as_ref(), il >= 20 && il <= 36 && il % 4 == 0) { h.rows(s, w.a.ptr, t, pos0, (il - 20) / 4)?; }   // gancho do DFlash2
@@ -527,9 +577,9 @@ impl<'g> Model<'g> {
                 self.pmm(fw, w, qkv, w.a.ptr, N_EMBD, w.big.ptr, t, 0)?;
                 self.tick(w, 1)?;
                 let (qnb, qrb) = (Ws::at(&w.big, tt * 12288), Ws::at(&w.big, tt * 16384));
-                self.attn.prep_t(s, w.big.ptr, qn, kn, w.pos.ptr, kv, qnb, qrb, w.kn.ptr, t).map_err(e)?;
+                self.attn.prep_t(s, w.big.ptr, qn, kn, w.pos.ptr, kv, qnb, qrb, w.kn.ptr, t, rp).map_err(e)?;
                 self.tick(w, 3)?;
-                let (cl, ncl) = if qsa { self.pf_index(fw, w, il, t, pos0)? } else { (0, 0) };
+                let (cl, ncl) = if qsa { self.pf_index(fw, w, il, t, pos0, rp)? } else { (0, 0) };
                 self.tick(w, 4)?;
                 let k = fw.pf.get().unwrap();
                 // Atencao densa ate attn::MAX_CELLS: o mesmo kernel do decode do graph (resultado bit a bit igual ao token a
@@ -629,7 +679,7 @@ impl<'g> Model<'g> {
 
     /// Indexer QSA da camada `il` para as posicoes pos0..pos0+t: estado (anel, pools) e, se algum token passa de 2048,
     /// a lista de celulas por token. Devolve (cl, ncl) ou (0, 0) (todos densos).
-    fn pf_index(&self, fw: &FastW, w: &Ws, il: usize, t: usize, pos0: usize) -> Res<(u64, u64)> {
+    fn pf_index(&self, fw: &FastW, w: &Ws, il: usize, t: usize, pos0: usize, rp: u64) -> Res<(u64, u64)> {
         let (s, k) = (&self.s, fw.pf.get().unwrap());
         let [wp, nw, st] = fw.s6.get().unwrap().ix[il].ok_or("QSA sem indexer nesta camada")?;
         let (ix, qi, kr, sc, cl, ncl, scs) = w.ix.as_ref().unwrap();
@@ -640,13 +690,13 @@ impl<'g> Model<'g> {
                 let (mut a0, mut a1, mut a2) = (wp, w.a.ptr, ix.ptr);
                 s.launch(k.proj, Launch { grid: ((IXR / 16) as u32, t as u32, 1), block: (512, 1, 1), smem: 0 }, &mut [arg!(a0), arg!(a1), arg!(a2)]).map_err(e)?;
             }
-            let (mut b0, mut b1, mut b2, mut b3, mut b4) = (ix.ptr, nw, w.pos.ptr, qi.ptr, kr.ptr);
-            s.launch(k.qk, Launch { grid: (t as u32, 1, 1), block: (160, 1, 1), smem: 0 }, &mut [arg!(b0), arg!(b1), arg!(b2), arg!(b3), arg!(b4)]).map_err(e)?;
+            let (mut b0, mut b1, mut b2, mut b3, mut b4, mut b5) = (ix.ptr, nw, w.pos.ptr, qi.ptr, kr.ptr, rp);
+            s.launch(k.qk, Launch { grid: (t as u32, 1, 1), block: (160, 1, 1), smem: 0 }, &mut [arg!(b0), arg!(b1), arg!(b2), arg!(b3), arg!(b4), arg!(b5)]).map_err(e)?;
             let pf = pos0 + ((3 - (pos0 & 3)) & 3);
             if pf < pos0 + t {
                 let np = (pos0 + t - 1 - pf) / 4 + 1;
-                let (mut c0, mut c1, mut c2, mut c3, mut c4) = (kr.ptr, nw, st, pos0 as i32, pf as i32);
-                s.launch(k.pool, Launch { grid: (np as u32, 1, 1), block: (32, 1, 1), smem: 0 }, &mut [arg!(c0), arg!(c1), arg!(c2), arg!(c3), arg!(c4)]).map_err(e)?;
+                let (mut c0, mut c1, mut c2, mut c3, mut c4, mut c5) = (kr.ptr, nw, st, pos0 as i32, pf as i32, rp);
+                s.launch(k.pool, Launch { grid: (np as u32, 1, 1), block: (32, 1, 1), smem: 0 }, &mut [arg!(c0), arg!(c1), arg!(c2), arg!(c3), arg!(c4), arg!(c5)]).map_err(e)?;
             }
             let nr = 4.min(t);
             let (mut d0, mut d1, mut d2, mut d3) = (kr.ptr, st, pos0 as i32, (t - nr) as i32);
@@ -695,7 +745,7 @@ mod tests {
         for (t, ctx) in [(512, Some(256000)), (2048, Some(256000)), (2048, None)] {
             let w = Ws::new(t, ctx, Some((lent.ptr, lent.bytes))).unwrap();
             let mut all: Vec<&DevBuf> = vec![&w.r, &w.xn, &w.li, &w.lo, &w.inj, &w.hk, &w.a, &w.y, &w.big, &w.bb, &w.ba, &w.kn, &w.logits_r, &w.ids,
-                &w.wts, &w.sgu, &w.sh, &w.moe, &w.ffn, &w.c, &w.toks, &w.pos, &w.rows, &w.lg, &w.out];
+                &w.wts, &w.sgu, &w.sh, &w.moe, &w.ffn, &w.c, &w.toks, &w.pos, &w.rows, &w.lg, &w.out, &w.rp];
             if let Some((a, b, c, d, f, g, _)) = &w.ix { all.extend([a, b, c, d, f, g]); }
             if let Some((a, b)) = &w.mmq { all.extend([a, b]); }
             if let Some(m) = &w.mgrp { all.extend(m.iter()); }

@@ -87,6 +87,8 @@ impl Drop for FastW {
     }
 }
 impl FastW {
+    /// Endereco do `g_rdel` do King Engine, se montado.
+    pub(super) fn s6_rdel(&self) -> Res<Option<u64>> { self.s6.get().map(|k| k.rdel_ptr()).transpose() }
     pub(super) fn pending(&self) -> bool { self.pending.get() }
     pub(super) fn mk_level(&self) -> u8 { self.mk }
     /// Liga o King Engine (se a GPU o roda) ou volta para o graph, que precisa da tabela `tbl` (`raw`) inteira.

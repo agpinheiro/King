@@ -133,6 +133,12 @@ __device__ __forceinline__ void st_s4(void* p, size_t i, float4 v, bool g16) {
     const __half2 a = __floats2half2_rn(v.x, v.y), b = __floats2half2_rn(v.z, v.w);
     ((uint2*)p)[i] = make_uint2(*(const u32*)&a, *(const u32*)&b);
 }
+// S arredondado a f16 e de volta (o que o passo T = 1 le no token seguinte): a verificacao de varias colunas e o
+// s6_commit arredondam S a cada coluna, para que a cadeia saia bit a bit igual a do T = 1 tambem com F_G16.
+__device__ __forceinline__ float4 rn_s4(float4 v) {
+    const float2 a = __half22float2(__floats2half2_rn(v.x, v.y)), b = __half22float2(__floats2half2_rn(v.z, v.w));
+    return make_float4(a.x, a.y, b.x, b.y);
+}
 __device__ __forceinline__ float bf(u32 w) { return __uint_as_float(w << 16); }
 // 8 BF16 de v (uint4) contra a, b: a soma de 8 produtos em cadeia de FMA
 __device__ __forceinline__ float bf8(uint4 v, float4 a, float4 b) {
@@ -1904,6 +1910,7 @@ __device__ __forceinline__ void s6_body(const Cfg& C) {
                                 const float o = wsum(dot44(s, q4));
                                 if (lane == 0) S[2048 + j * 64 + col] = o * 0.08838834764831845f;
                                 if (j == 0) st_s4(st, sb + col * 32 + lane, s, g16);   // S depois da coluna 0; as outras: s6_commit
+                                if (g16) s = rn_s4(s);
                             }
                         }
                     }
@@ -2317,6 +2324,7 @@ extern "C" __global__ void __launch_bounds__(256) s6_commit(Cfg C, int a, int ph
             k4.x *= r; k4.y *= r; k4.z *= r; k4.w *= r;
             const float kv = wsum(dot44(s, k4)), dl = FMA(-e, kv, V[j][col]) * be[j];
             s.x = FMA(k4.x, dl, e * s.x); s.y = FMA(k4.y, dl, e * s.y); s.z = FMA(k4.z, dl, e * s.z); s.w = FMA(k4.w, dl, e * s.w);
+            if (g16) s = rn_s4(s);
         }
         st_s4(st, sb + col * 32 + lane, s, g16);
     }

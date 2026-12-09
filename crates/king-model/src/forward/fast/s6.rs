@@ -681,7 +681,8 @@ impl<'g> Model<'g> {
         if c > 0 {
             let p = &self.ple;
             let mut cf = Cfg { lp: k.lp.ptr, acc: 0, ctr0: 0, err: 0, r: 0, logits: 0, scr: 0, dbg: 0, tl: 0, emb: 0, pk: 0, pv: 0, pnk: 0, pnq: 0, pnc: 0, pcw: 0,
-                               phist: p.hist.ptr, pos: 0, max_ctx: 0, epoch: 0, nht: 0, flags: 0, ple_il: 0, eps: 0.0, peps: 0.0, nsm: 0, pseq: 0, prow: 0, pflag: 0,
+                               // so a flag 256 (S do GDN em f16): sem ela o s6_commit le e grava S como f32 e passa do fim do buffer
+                               phist: p.hist.ptr, pos: 0, max_ctx: 0, epoch: 0, nht: 0, flags: k.flags & 256, ple_il: 0, eps: 0.0, peps: 0.0, nsm: 0, pseq: 0, prow: 0, pflag: 0,
                                sx: 0, zs: 0, pend: v.pend.ptr };
             for (ph, nb) in [(0i32, 30 * 32u32), (1, 30 * 32 + 32)] {
                 let (mut cc, mut ph) = (c as i32, ph);

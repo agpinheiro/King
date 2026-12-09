@@ -188,7 +188,10 @@ impl Engine<'_> {
         let (mut embs, mut cols, te) = (vec![], vec![], Instant::now());
         for (x, sp) in preps.iter().zip(&spans) {
             if sp.cell0 + sp.nx * sp.ny <= cached { continue; }
-            let b = self.vis.as_ref().unwrap().encode(x, self.m.free_vram()?)?;
+            // sem folga, os temporarios pegam emprestadas as copias por colunas do King Engine (o proximo token as restaura)
+            let (vis, free) = (self.vis.as_ref().unwrap(), self.m.free_vram()?);
+            let lent = if vis.need(x.cells(), 0) + min_free() > free { self.m.lend_cols()? } else { None };
+            let b = vis.encode(x, free, lent)?;
             cols.push(ImgCols { span: *sp, emb: b.ptr });
             embs.push(b);
         }

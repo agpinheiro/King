@@ -296,30 +296,46 @@ impl Vision {
     /// Bytes de RAM pinned dos pesos.
     pub fn host_bytes(&self) -> usize { self.lw.bytes + self.gw.bytes }
 
-    /// VRAM que o encode de uma imagem de `cells` celulas pede (pesos de duas camadas e os de fora, workspace, saida).
-    pub fn need(&self, cells: usize) -> usize {
+    /// Bytes dos temporarios do encode de `cells` celulas, na ordem em que `encode` os aloca (pesos de fora e de duas
+    /// camadas, imagem, x, hb, big, q/k/v), e da saida.
+    fn sizes(&self, cells: usize) -> ([usize; 10], usize) {
         let n = cells * 4;
-        let np = n.next_multiple_of(64);
-        2 * self.lsz + self.gsz + n * (4 * D + 2 * D + 4 * 3 * D) + 3 * NH * np * 80 * 2 + cells * OUT * 4 + 4 * 3 * n * 256
+        let qkv = NH * n.next_multiple_of(64) * 80 * 2;
+        ([self.gsz, self.lsz, self.lsz, 3 * n * 256 * 4, n * D * 4, n * D * 2, n * 3 * D * 4, qkv, qkv, qkv].map(|b| b.max(256)), (cells * OUT * 4).max(256))
+    }
+
+    /// VRAM que o encode de uma imagem de `cells` celulas pede ao driver, com `lent` bytes emprestados (`Model::lend_cols`)
+    /// para os temporarios.
+    pub fn need(&self, cells: usize, lent: usize) -> usize {
+        let (t, out) = self.sizes(cells);
+        king_cuda::arena_need(&t, lent) + out.next_multiple_of(2 << 20)
     }
 
     /// Roda o encoder: [celulas][2048] f32 na GPU, na ordem das celulas do prompt. `free`: VRAM livre agora (o encode
-    /// recusa se sobrar menos que `crate::min_free()`).
-    pub fn encode(&self, p: &Prepared, free: usize) -> Res<DevBuf> {
+    /// recusa se sobrar menos que `crate::min_free()`). `lent`: memoria emprestada (`Model::lend_cols`) que os temporarios
+    /// usam antes de pedir VRAM ao driver; a saida nunca fica nela.
+    pub fn encode(&self, p: &Prepared, free: usize, lent: Option<(u64, usize)>) -> Res<DevBuf> {
         let (gw, gh) = (p.w / 16, p.h / 16);
         let n = gw * gh;
         let np = n.next_multiple_of(64);
-        let need = self.need(n / 4);
+        let need = self.need(n / 4, lent.map_or(0, |l| l.1));
         if free < need + crate::min_free() {
             return Err(format!("imagem {}x{} ({} celulas): o encoder pede {} MiB de VRAM e ha {} MiB livres (minimo {} MiB; KING_IMAGE_MAX_TOKENS menor reduz)",
                                p.w, p.h, n / 4, need >> 20, free >> 20, crate::min_free() >> 20));
         }
         let (s, cs) = (&self.s, &self.cs);
-        let nb = |b: usize| DevBuf::new(b.max(256)).map_err(e);
-        let (gd, lb) = (nb(self.gsz)?, [nb(self.lsz)?, nb(self.lsz)?]);
-        let (img, x, hb, big) = (nb(p.px.len() * 4)?, nb(n * D * 4)?, nb(n * D * 2)?, nb(n * 3 * D * 4)?);
-        let qkv = [nb(NH * np * 80 * 2)?, nb(NH * np * 80 * 2)?, nb(NH * np * 80 * 2)?];
-        let out = nb(n / 4 * OUT * 4)?;
+        let (sz, osz) = self.sizes(n / 4);
+        let out = DevBuf::new(osz).map_err(e)?;
+        // os temporarios numa arena: no emprestimo primeiro, o resto em regioes que voltam ao driver no fim
+        let ar = king_cuda::Arena::open();
+        if let Some((base, cap)) = lent { ar.lend(base, cap); }
+        let mut it = sz.into_iter();
+        let mut nb = || DevBuf::new(it.next().unwrap()).map_err(e);
+        let (gd, lb) = (nb()?, [nb()?, nb()?]);
+        let (img, x, hb, big) = (nb()?, nb()?, nb()?, nb()?);
+        let qkv = [nb()?, nb()?, nb()?];
+        drop(ar);
+        debug_assert_eq!(img.bytes, p.px.len() * 4);
         let (eg, ready, free_) = (Event::new().map_err(e)?, [Event::new().map_err(e)?, Event::new().map_err(e)?], [Event::new().map_err(e)?, Event::new().map_err(e)?]);
         cs.copy_htod_raw(gd.ptr, &self.gw.as_slice()[..self.gsz]).map_err(e)?;
         cs.record(&eg).map_err(e)?;
@@ -441,10 +457,16 @@ mod tests {
         let p = prepare(&raw[8..], w, h, max_tokens()).unwrap();
         let mut best = f64::MAX;
         let mut out = None;
-        for _ in 0..3 {
+        // a segunda passada com os temporarios num emprestimo sujo (`Model::lend_cols`) e pedacos fora dele: bit a bit igual
+        let lend = DevBuf::new(64 << 20).unwrap();
+        v.s.memset(&lend, 0xff).unwrap();
+        let mut first = None;
+        for i in 0..3 {
             let t0 = std::time::Instant::now();
-            let o = v.encode(&p, dev.mem_info().unwrap().0).unwrap();
+            let o = v.encode(&p, dev.mem_info().unwrap().0, (i == 1).then_some((lend.ptr, lend.bytes))).unwrap();
             best = best.min(t0.elapsed().as_secs_f64());
+            let g = crate::download(&v.s, &o, p.cells() * OUT).unwrap();
+            match &first { None => first = Some(g), Some(f) => assert!(f == &g, "passada {i} diferente da primeira") }
             out = Some(o);
         }
         let got = crate::download(&v.s, out.as_ref().unwrap(), p.cells() * OUT).unwrap();

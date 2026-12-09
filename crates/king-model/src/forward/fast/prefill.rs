@@ -224,6 +224,18 @@ impl<'g> Model<'g> {
     /// Bytes das copias por colunas do King Engine (o que `prefill_ws_lent` empresta); 0 sem ele montado.
     pub fn prefill_lend_bytes(&self) -> usize { self.fast.as_ref().and_then(|f| f.s6.get()).map_or(0, |k| k.lend_bytes()) }
 
+    /// Empresta as copias por colunas do King Engine (base, bytes) a um uso curto fora do prefill (o encoder de imagens), que
+    /// termina antes do proximo uso do modelo: o proximo decode as restaura do espelho (~25 ms; o espelho, na primeira vez,
+    /// ~1 s e os mesmos bytes de RAM pinned). None sem o King Engine montado.
+    pub fn lend_cols(&mut self) -> Res<Option<(u64, usize)>> {
+        self.spec_settle()?;
+        let Some(fw) = self.fast.as_ref() else { return Ok(None) };
+        let Some(k) = fw.s6.get().filter(|_| fw.mk == 2) else { return Ok(None) };
+        if fw.pending() { return Ok(None); }
+        self.s.sync().map_err(e)?;
+        Ok(Some(k.lend(&self.s)?))
+    }
+
     /// VRAM que o workspace de `t` colunas pede ao driver com as copias por colunas do King Engine emprestadas (`S6::lend`,
     /// ~560 MiB que so o decode le, restauradas de um espelho em RAM pinned antes do proximo token). None sem o King
     /// Engine montado.

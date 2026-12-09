@@ -328,14 +328,20 @@ llama-server. É um proxy aberto para quem alcança a porta: com `KING_HOST=0.0.
 Um modelo, batch 1, pedidos em fila; o decode vai pelo King Engine, como no `king` (`QR_MK=0` troca pelo graph).
 Flags: `--model`, `--ctx` (32768; até ~345k, veja [Contexto longo](#contexto-longo)), `--kv q4_0|f16` (q4_0; f16 em ctx 32768 deixa só ~1,4 GiB de VRAM livre), `--host` (127.0.0.1), `--port` (8090), `--alias` (`king`, o nome
 em `/v1/models`), `--reasoning off|low|high|xhigh` (esforço de raciocínio quando o pedido não diz nenhum; padrão
-`high`), `--ui-mcp-proxy` (desligado), `--mmproj GGUF` (sem: só texto).
+`high`), `--think-budget N` (teto de tokens de raciocínio quando o pedido não traz um menor; sem: só o automático
+abaixo), `--ui-mcp-proxy` (desligado), `--mmproj GGUF` (sem: só texto).
 Tudo isso também pode vir de um `.env` na pasta de onde o servidor roda (ou `--env ARQ`): `KING_MODEL`, `KING_CTX`,
-`KING_KV`, `KING_HOST`, `KING_PORT`, `KING_ALIAS`, `KING_REASONING`, `KING_MCP_PROXY`, `KING_MMPROJ` e qualquer `QR_*`. Modelo em `.env.example`;
+`KING_KV`, `KING_HOST`, `KING_PORT`, `KING_ALIAS`, `KING_REASONING`, `KING_THINK_BUDGET`, `KING_MCP_PROXY`, `KING_MMPROJ` e qualquer `QR_*`. Modelo em `.env.example`;
 prioridade: flag > variável de ambiente > arquivo.
 
 - Raciocínio sai em `reasoning_content` (OpenAI) ou num bloco `thinking` (Anthropic). Esforço por `reasoning_effort`
   (`off`, `low`, `high`, `xhigh`; padrão `high`) ou `chat_template_kwargs.enable_thinking: false`; no Anthropic,
   `thinking.type` `enabled`/`adaptive` liga e a ausência desliga.
+- O raciocínio fecha (o servidor troca o próximo token por `</think>`) no menor entre `thinking_budget_tokens`
+  (Anthropic: `thinking.budget_tokens`), `--think-budget` e 3/4 do que sobra para gerar (`max_tokens`, ou o resto do
+  contexto). O último quarto fica para a resposta: em `xhigh` o modelo às vezes raciocina sem fim (refaz o arquivo
+  inteiro, tenta provar o que não dá à mão) e, sem o corte, gastava o limite todo e respondia vazio. Loop de repetição
+  não apareceu em 30 gerações de até 32k tokens (6 prompts difíceis × greedy, padrão e a amostragem recomendada).
 - Ferramentas: `tools`/`tool_calls` e `tool_use`/`tool_result`, no formato do template do GGUF; `role: "system"` no meio
   das mensagens é aceito.
 - Tokens especiais (`<|im_start|>`, `<|im_end|>`, `<think>`, `<tool_call>`...) só saem da estrutura do template. O texto

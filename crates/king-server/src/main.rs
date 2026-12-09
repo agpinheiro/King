@@ -43,6 +43,13 @@ const VOCAB: usize = 248320;
 
 struct Job { req: Req, tx: Sender<Ev>, id: String }
 
+/// Quantos tokens de raciocinio antes de fechar: o menor entre o orcamento do pedido, o do servidor e 3/4 de `room` (o que
+/// sobra para gerar: `max_tokens` ou o resto do contexto). O ultimo quarto fica para a resposta: sem ele, um raciocinio que
+/// nao termina (overthinking em xhigh) gasta o limite inteiro e a resposta sai vazia.
+fn think_limit(client: Option<usize>, server: Option<usize>, room: usize) -> usize {
+    client.into_iter().chain(server).fold(room - room / 4, usize::min)
+}
+
 /// `POST /v1/chat/completions/control` com `reasoning_end`: o id da resposta cujo raciocinio deve fechar agora.
 static END_THINK: Mutex<Option<String>> = Mutex::new(None);
 
@@ -79,6 +86,8 @@ struct Engine<'g> {
     lg: PinnedBuf,
     cand: Vec<(u32, f32)>,
     ctx: usize,
+    /// `--think-budget` / KING_THINK_BUDGET: teto do raciocinio quando o pedido nao traz um menor.
+    think_budget: Option<usize>,
     /// EOS do GGUF, `<|endoftext|>` e `<|im_start|>`.
     stops: Vec<u32>,
     /// `<think>`, `</think>`, `<tool_call>`, `</tool_call>`.
@@ -241,10 +250,11 @@ impl Engine<'_> {
         // o esforco que foi para o prompt (a 1a linha do system) e o orcamento: para conferir o que o cliente pediu
         let effort = r.prompt.text.split("Reasoning effort is set to ").nth(1).and_then(|t| t.split('.').next()).unwrap_or("?");
         // e a amostragem efetiva (o padrao do servidor preenche o que o cliente nao mandou): a aceitacao do rascunho cai com T
+        let budget = think_limit(r.think_budget, self.think_budget, r.max_tokens.unwrap_or(usize::MAX).min(self.ctx.saturating_sub(p.len())));
         let samp = if pp.temperature <= 0.0 { "greedy".to_string() } else {
             format!("T {} top_k {} top_p {} min_p {}", pp.temperature, pp.top_k, pp.top_p, pp.min_p) };
-        eprintln!("prompt {} tokens ({cached} do cache) em {prompt_ms:.1} ms; raciocinio {effort}, orcamento {:?}; {samp}, penalidade {} (ultimos {})",
-                  p.len(), r.think_budget, pp.repeat_penalty, pp.repeat_last_n);
+        eprintln!("prompt {} tokens ({cached} do cache) em {prompt_ms:.1} ms; raciocinio {effort}, fecha em {budget} tokens; {samp}, penalidade {} (ultimos {})",
+                  p.len(), pp.repeat_penalty, pp.repeat_last_n);
         if job.tx.send(Ev::Start { prompt: p.len(), cached, prompt_ms }).is_err() { self.cand = cand; return Ok(()); }
         let [think_on, think_off, tool_on, tool_off] = self.sp;
         let mut think = p.last() == Some(&think_on);
@@ -264,9 +274,9 @@ impl Engine<'_> {
             emit.push(Ev::Text { think, text: t.to_string(), n: at.0, ms: at.1 });
         };
         let finish = loop {
-            // o raciocinio fecha no orcamento (`thinking_budget_tokens`) ou a pedido da UI: o token sorteado, que o modelo
-            // ainda nao viu, vira `</think>`
-            if think && next != think_off && (r.think_budget.is_some_and(|b| nthink >= b) || end_think(&job.id)) {
+            // o raciocinio fecha no limite (`think_limit`) ou a pedido da UI: o token sorteado, que o modelo ainda nao viu,
+            // vira `</think>`
+            if think && next != think_off && (nthink >= budget || end_think(&job.id)) {
                 next = think_off;
                 if let Some(c) = cur.take() { self.m.spec_commit(c)?; blk = None; }
             }
@@ -602,6 +612,8 @@ fn main() -> Res<()> {
         env("KING_ALIAS", "king"),
     );
     let mut reasoning = std::env::var("KING_REASONING").ok();
+    let mut think_budget = std::env::var("KING_THINK_BUDGET").ok().filter(|v| !v.is_empty())
+        .map(|v| v.parse::<usize>().map_err(|_| "KING_THINK_BUDGET")).transpose()?;
     let mut mcp_proxy = std::env::var("KING_MCP_PROXY").is_ok_and(|v| v == "1");
     let mut mmproj = std::env::var("KING_MMPROJ").ok().filter(|v| !v.is_empty());
     while let Some(k) = a.next() {
@@ -613,6 +625,7 @@ fn main() -> Res<()> {
             "--port" => port = v()?.parse().map_err(|_| "--port")?,
             "--alias" => alias = v()?,
             "--reasoning" => reasoning = Some(v()?),
+            "--think-budget" => think_budget = Some(v()?.parse().map_err(|_| "--think-budget")?),
             "--ui-mcp-proxy" => mcp_proxy = true,
             "--mmproj" => mmproj = Some(v()?),
             "--env" => { v()?; } // ja lido em load_env
@@ -697,7 +710,7 @@ hi<|im_end|>
         Some(sp)
     } else { None };
     prefill_t_up(&m)?;
-    let mut eng = Engine { m, tok, snap, lg, cand: Vec::new(), ctx, stops, sp, spec, vis, pad };
+    let mut eng = Engine { m, tok, snap, lg, cand: Vec::new(), ctx, think_budget, stops, sp, spec, vis, pad };
 
     let server = Server::http(format!("{host}:{port}")).map_err(|e| format!("{host}:{port}: {e}"))?;
     eprintln!("ouvindo em http://{host}:{port} (modelo `{}`; a UI esta em /)", info.alias);
@@ -721,6 +734,19 @@ mod tests {
     fn tok() -> Option<Tokenizer> {
         let Ok(m) = std::env::var("KING_MODEL") else { eprintln!("SKIP: sem KING_MODEL"); return None };
         Some(tokenizer(&Gguf::open(&m).unwrap()).unwrap())
+    }
+
+    #[test]
+    fn think_limit_keeps_a_quarter_for_the_answer() {
+        // so o limite do pedido: 3/4 dele; sem limite nenhum, o contexto que sobra
+        assert_eq!(think_limit(None, None, 32768), 24576);
+        assert_eq!(think_limit(None, None, 65536 - 162), 49031);
+        // o menor dos tres vale
+        assert_eq!(think_limit(Some(512), Some(8000), 32768), 512);
+        assert_eq!(think_limit(Some(30000), Some(8000), 32768), 8000);
+        assert_eq!(think_limit(None, Some(30000), 32768), 24576);
+        // limites minimos: com 1 token a fechar o raciocinio ja na saida; com 0, nada
+        assert_eq!((think_limit(None, None, 1), think_limit(None, None, 0)), (1, 0));
     }
 
     #[test]

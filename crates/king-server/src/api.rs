@@ -364,6 +364,8 @@ pub fn parse_anthropic(text: &str) -> Result<Parsed, String> {
         debug: b.get("king_debug") == Some(&Value::Bool(true)),
         // no stream o prefill longo manda `message_start` e `ping`s (o cliente nao fica mudo), e o cliente que sai o interrompe
         progress: stream,
+        // `thinking.budget_tokens` (so com o raciocinio ligado): o mesmo papel do `thinking_budget_tokens` do OpenAI
+        think_budget: (effort != Effort::Off).then(|| b.pointer("/thinking/budget_tokens").and_then(Value::as_u64)).flatten().map(|n| n as usize),
         images: imgs,
         ..Req::default()
     };
@@ -715,9 +717,9 @@ If you choose to call a function, use exactly this format:\n<tool_call>\n<functi
 <|im_start|>system\nS<|im_end|>\n<|im_start|>user\nu<|im_end|>\n<|im_start|>system\nS2<|im_end|>\n\
 <|im_start|>assistant\n<think>t</think><tool_call>\n<function=get>\n<parameter=city>\nRio\n</parameter>\n<parameter=n>\n2\n</parameter>\n</function>\n</tool_call><|im_end|>\n\
 <|im_start|>tool\n30\n<|im_end|>\n<|im_start|>assistant\n<think>");
-        assert_eq!(p.req.max_tokens, Some(9));
+        assert_eq!((p.req.max_tokens, p.req.think_budget), (Some(9), Some(100)));
         let p = parse_anthropic(r#"{"max_tokens": 9, "messages": [{"role": "user", "content": "u"}]}"#).unwrap();
-        assert!(p.req.prompt.text.ends_with("<think></think>"));
+        assert!(p.req.prompt.text.ends_with("<think></think>") && p.req.think_budget.is_none());
     }
 
     #[test]

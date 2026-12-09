@@ -10,22 +10,35 @@ pub const HEAD: usize = 128;
 pub const CONV_STATE_LEN: usize = N_CH * 3;
 pub const S_LEN: usize = N_HEADS * HEAD * HEAD;
 
+/// `QR_GDN16=1`: o estado S fica em f16 na memoria (a conta segue em f32; carrega f16 -> f32, atualiza, grava f32 -> f16
+/// arredondado ao mais proximo). Metade dos bytes do estado por token e do retrato. Padrao: f32.
+pub fn gdn16() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| std::env::var("QR_GDN16").is_ok_and(|v| v == "1"))
+}
+/// Bytes por elemento de S.
+pub fn s_elem() -> usize { if gdn16() { 2 } else { 4 } }
+
 /// Os kernels da camada (os `Module` precisam viver tanto quanto as funcoes).
 pub struct GdnKernels { _m: Module, _mc: Module, conv: Function, delta: Function, norm: Function, conv_t: Function, conv_st_t: Function, prep_t: Function, delta_t: Function, norm_t: Function,
     ch_prep: Function, ch_scan: Function }
+
 /// Forma em chunks (kernels/gdn_chunk.cu): tokens por chunk e smem dinamica do prep e do scan (static_assert no .cu).
 pub const CHUNK: usize = 64;
 const CHUNK_PREP_SMEM: u32 = 50176;
 const CHUNK_SCAN_SMEM: u32 = 99088;
 impl GdnKernels {
-    pub fn new() -> king_cuda::Result<Self> {
+    pub fn new() -> king_cuda::Result<Self> { Self::with(gdn16()) }
+    /// `h`: variantes com S em f16 (o estado tem de ser `GdnState::with(.., true)`).
+    pub fn with(h: bool) -> king_cuda::Result<Self> {
         let m = Module::load(cubin::GDN)?;
         let mc = Module::load(cubin::GDN_CHUNK)?;
-        let (ch_prep, ch_scan) = (mc.function("gdn_chunk_prep")?, mc.function("gdn_chunk_scan")?);
+        // QR_GDN16=1: as variantes *_h (S em f16) tomam o lugar das de f32
+        let (ch_prep, ch_scan) = (mc.function("gdn_chunk_prep")?, mc.function(if h { "gdn_chunk_scan_h" } else { "gdn_chunk_scan" })?);
         ch_prep.set_max_dynamic_smem(CHUNK_PREP_SMEM)?;
         ch_scan.set_max_dynamic_smem(CHUNK_SCAN_SMEM)?;
-        Ok(Self { conv: m.function("gdn_conv")?, delta: m.function("gdn_delta")?, norm: m.function("gdn_norm")?,
-                   conv_t: m.function("gdn_conv_t")?, conv_st_t: m.function("gdn_conv_st_t")?, prep_t: m.function("gdn_prep_t")?, delta_t: m.function("gdn_delta_t")?, norm_t: m.function("gdn_norm_t")?,
+        Ok(Self { conv: m.function("gdn_conv")?, delta: m.function(if h { "gdn_delta_h" } else { "gdn_delta" })?, norm: m.function("gdn_norm")?,
+                   conv_t: m.function("gdn_conv_t")?, conv_st_t: m.function("gdn_conv_st_t")?, prep_t: m.function("gdn_prep_t")?, delta_t: m.function(if h { "gdn_delta_t_h" } else { "gdn_delta_t" })?, norm_t: m.function("gdn_norm_t")?,
                    ch_prep, ch_scan, _m: m, _mc: mc })
     }
 }
@@ -51,18 +64,34 @@ impl GdnWeights {
 }
 
 /// Estado persistente de uma camada: conv `[8192 ch][3]` (qkv pre-conv, mais antigo primeiro) e
-/// S `[32 heads][128 col][128 i]` (elemento (i,col) em `col*128+i`), tudo f32.
-pub struct GdnState { pub conv: DevBuf, pub s: DevBuf }
+/// S `[32 heads][128 col][128 i]` (elemento (i,col) em `col*128+i`); conv e f32, S e f32 ou f16 (`gdn16`).
+pub struct GdnState { pub conv: DevBuf, pub s: DevBuf, h16: bool }
 impl GdnState {
-    pub fn new(st: &Stream) -> king_cuda::Result<Self> {
-        let r = Self { conv: DevBuf::new(CONV_STATE_LEN * 4)?, s: DevBuf::new(S_LEN * 4)? };
+    pub fn new(st: &Stream) -> king_cuda::Result<Self> { Self::with(st, gdn16()) }
+    pub fn with(st: &Stream, h16: bool) -> king_cuda::Result<Self> {
+        let r = Self { conv: DevBuf::new(CONV_STATE_LEN * 4)?, s: DevBuf::new(S_LEN * if h16 { 2 } else { 4 })?, h16 };
         st.memset(&r.conv, 0)?;
         st.memset(&r.s, 0)?;
         Ok(r)
     }
-    pub fn from_host(st: &Stream, conv: &[f32], s: &[f32]) -> king_cuda::Result<Self> {
+    pub fn from_host(st: &Stream, conv: &[f32], s: &[f32]) -> king_cuda::Result<Self> { Self::from_host_with(st, conv, s, gdn16()) }
+    pub fn from_host_with(st: &Stream, conv: &[f32], s: &[f32], h16: bool) -> king_cuda::Result<Self> {
         assert!(conv.len() == CONV_STATE_LEN && s.len() == S_LEN);
-        Ok(Self { conv: upload(st, conv)?, s: upload(st, s)? })
+        let r = Self { conv: upload(st, conv)?, s: DevBuf::new(S_LEN * if h16 { 2 } else { 4 })?, h16 };
+        r.set_s(st, s)?;
+        Ok(r)
+    }
+    /// Escreve S (f32 no host; vira f16 com `gdn16`).
+    pub fn set_s(&self, st: &Stream, s: &[f32]) -> king_cuda::Result<()> {
+        if self.h16 { st.copy_htod(&self.s, &s.iter().map(|&x| crate::forward::f32_to_f16(x)).collect::<Vec<u16>>()) } else { st.copy_htod(&self.s, s) }
+    }
+    /// S no host em f32.
+    pub fn s_host(&self, st: &Stream) -> king_cuda::Result<Vec<f32>> {
+        if !self.h16 { return crate::download(st, &self.s, S_LEN); }
+        let mut v = vec![0u16; S_LEN];
+        st.copy_dtoh(&mut v, &self.s)?;
+        st.sync()?;
+        Ok(v.into_iter().map(crate::forward::f16_to_f32).collect())
     }
 }
 
@@ -189,7 +218,7 @@ mod tests {
             // o conv_state que entra tem de ser o do golden tambem no step_1 (prova da cadeia)
             let conv_in = download(&st, &state.conv, CONV_STATE_LEN).unwrap();
             report(&format!("{il} {step} conv_state_in"), &conv_in, &g(step, "conv_state_at", il), 0.9999999);
-            let s_in = download(&st, &state.s, S_LEN).unwrap();
+            let s_in = state.s_host(&st).unwrap();
             report(&format!("{il} {step} state_in"), &s_in, &g(step, "state_predelta", il), tol_state);
 
             let (dq, db) = (upload(&st, &qkvz).unwrap(), upload(&st, &ba).unwrap());
@@ -198,7 +227,7 @@ mod tests {
             report(&format!("{il} {step} conv_output_silu"), &c, &g(step, "conv_output_silu", il), 0.999999);
             report(&format!("{il} {step} q_conv"), &c[..2048], &g(step, "q_conv", il), 0.999999);
             report(&format!("{il} {step} k_conv"), &c[2048..4096], &g(step, "k_conv", il), 0.999999);
-            report(&format!("{il} {step} new_state"), &download(&st, &state.s, S_LEN).unwrap(), &g(step, "new_state", il), tol_state);
+            report(&format!("{il} {step} new_state"), &state.s_host(&st).unwrap(), &g(step, "new_state", il), tol_state);
             report(&format!("{il} {step} final_output"), &download(&st, &y, 4096).unwrap(), &g(step, "final_output", il), 0.99999);
         }
     }
@@ -233,7 +262,7 @@ mod tests {
                 let (scr, g) = (DevBuf::new(a).unwrap(), DevBuf::new(b2).unwrap());
                 gdn_chunk_t(k, st, w, &b, c.ptr, o.ptr, dqt.ptr, dbt.ptr, y.ptr, nt, scr.ptr, g.ptr).unwrap();
             } else { gdn_decode_t(k, st, w, &b, c.ptr, o.ptr, dqt.ptr, dbt.ptr, y.ptr, nt).unwrap(); }
-            (download(st, &y, nt * 4096).unwrap(), download(st, &b.conv, CONV_STATE_LEN).unwrap(), download(st, &b.s, S_LEN).unwrap())
+            (download(st, &y, nt * 4096).unwrap(), download(st, &b.conv, CONV_STATE_LEN).unwrap(), b.s_host(st).unwrap())
         };
         let (a, b) = (run(false), run(true));
         for (tag, x, z) in [("y", &a.0, &b.0), ("conv", &a.1, &b.1), ("S", &a.2, &b.2)] {
@@ -264,10 +293,67 @@ mod tests {
         gdn_decode_t(k, st, w, &b, c.ptr, o.ptr, dqt.ptr, dbt.ptr, y.ptr, nt).unwrap();
         let yb = download(st, &y, nt * 4096).unwrap();
         for (tag, x, z) in [("y", ya.clone(), yb), ("conv", download(st, &a.conv, CONV_STATE_LEN).unwrap(), download(st, &b.conv, CONV_STATE_LEN).unwrap()),
-                            ("S", download(st, &a.s, S_LEN).unwrap(), download(st, &b.s, S_LEN).unwrap())] {
+                            ("S", a.s_host(st).unwrap(), b.s_host(st).unwrap())] {
             let (m, cs) = compare(&x, &z);
             eprintln!("gdn chunk {nt} {tag:<5} cos={cs:.9} max_abs={m:.3e}");
             assert!(m == 0.0, "{tag}: max_abs {m} (esperado bit a bit)");
+        }
+    }
+
+
+    /// S em f16 (QR_GDN16, so o armazenamento) contra S em f32, sobre entradas e pesos sinteticos, sem modelo: 400 passos de
+    /// `gdn_decode` (o erro de arredondamento se acumula passo a passo) e `gdn_decode_t` / `gdn_chunk_t` num lote de 300 tokens.
+    /// O desvio relativo (ao maior valor) de saida e estado tem de ficar pequeno.
+    #[test]
+    fn gdn_f16_state_tracks_f32() {
+        let _dev = Device::new().unwrap();
+        let st = Stream::new().unwrap();
+        let (k32, k16) = (GdnKernels::with(false).unwrap(), GdnKernels::with(true).unwrap());
+        let mut seed = 0x9e3779b97f4a7c15u64;
+        let mut r = move || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; ((seed >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0 };
+        let mut v = |n: usize, s: f32| (0..n).map(|_| r() * s).collect::<Vec<f32>>();
+        let w = GdnWeights { conv_w: upload(&st, &v(N_CH * 4, 0.5)).unwrap(), dt_bias: upload(&st, &v(N_HEADS, 1.0)).unwrap(),
+                             ssm_a: upload(&st, &v(N_HEADS, 1.0).iter().map(|x| -x.abs() - 0.1).collect::<Vec<_>>()).unwrap(),
+                             norm: upload(&st, &v(HEAD, 1.0)).unwrap(), eps: 1e-6 };
+        let chk = |tag: &str, a: &[f32], b: &[f32]| {
+            let (m, cs) = compare(b, a);
+            let rel = m / a.iter().fold(0f32, |p, q| p.max(q.abs()));
+            eprintln!("gdn f16 {tag:<14} cos={cs:.9} max_abs={m:.3e} rel={rel:.2e}");
+            assert!(cs > 0.9999 && rel < 5e-3, "{tag}: cos {cs} rel {rel}");
+        };
+        let (c0, s0) = (v(CONV_STATE_LEN, 1.0), v(S_LEN, 0.1));
+        // passo a passo
+        let (a, b) = (GdnState::from_host_with(&st, &c0, &s0, false).unwrap(), GdnState::from_host_with(&st, &c0, &s0, true).unwrap());
+        let sc = GdnScratch::new().unwrap();
+        let (dq, db, y1) = (DevBuf::new(12288 * 4).unwrap(), DevBuf::new(64 * 4).unwrap(), DevBuf::new(4096 * 4).unwrap());
+        for i in 0..400 {
+            st.copy_htod(&dq, &v(12288, 1.0)).unwrap();
+            st.copy_htod(&db, &v(64, 2.0)).unwrap();
+            gdn_decode(&k32, &st, &w, &a, &sc, &dq, &db, &y1).unwrap();
+            let ya = download(&st, &y1, 4096).unwrap();
+            gdn_decode(&k16, &st, &w, &b, &sc, &dq, &db, &y1).unwrap();
+            let yb = download(&st, &y1, 4096).unwrap();
+            if i % 100 == 99 { chk(&format!("decode y {}", i + 1), &ya, &yb); }
+        }
+        chk("decode S 400", &a.s_host(&st).unwrap(), &b.s_host(&st).unwrap());
+        // lote
+        let nt = 300;
+        let (qkvz, ba) = (v(nt * 12288, 1.0), v(nt * 64, 2.0));
+        let run = |k: &GdnKernels, h: bool, chunk: bool| {
+            let s = GdnState::from_host_with(&st, &c0, &s0, h).unwrap();
+            let (dqt, dbt, c, o, y) = (upload(&st, &qkvz).unwrap(), upload(&st, &ba).unwrap(), DevBuf::new(nt * N_CH * 4).unwrap(), DevBuf::new(nt * 4096 * 4).unwrap(), DevBuf::new(nt * 4096 * 4).unwrap());
+            if chunk {
+                let (x, z) = chunk_scratch(nt);
+                let (scr, g) = (DevBuf::new(x).unwrap(), DevBuf::new(z).unwrap());
+                gdn_chunk_t(k, &st, &w, &s, c.ptr, o.ptr, dqt.ptr, dbt.ptr, y.ptr, nt, scr.ptr, g.ptr).unwrap();
+            } else { gdn_decode_t(k, &st, &w, &s, c.ptr, o.ptr, dqt.ptr, dbt.ptr, y.ptr, nt).unwrap(); }
+            (download(&st, &y, nt * 4096).unwrap(), s.s_host(&st).unwrap())
+        };
+        for chunk in [false, true] {
+            let (a, b) = (run(&k32, false, chunk), run(&k16, true, chunk));
+            let t = if chunk { "chunk" } else { "delta_t" };
+            chk(&format!("{t} y"), &a.0, &b.0);
+            chk(&format!("{t} S"), &a.1, &b.1);
         }
     }
 

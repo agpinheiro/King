@@ -319,7 +319,7 @@ impl<'g> Model<'g> {
         assert!(conv.len() == CONV_STATE_LEN && s.len() == S_LEN);
         let st = self.gdn[il].as_ref().ok_or("camada nao e GDN")?;
         self.s.copy_htod(&st.conv, conv).map_err(e)?;
-        self.s.copy_htod(&st.s, s).map_err(e)?;
+        st.set_s(&self.s, s).map_err(e)?;
         self.s.sync().map_err(e)
     }
 
@@ -533,7 +533,7 @@ impl<'g> Model<'g> {
 
     /// Estados GDN (conv, S) de todas as camadas recorrentes, no host (para conferir caminhos).
     pub fn gdn_host(&self) -> Res<Vec<(Vec<f32>, Vec<f32>)>> {
-        self.gdn.iter().flatten().map(|st| Ok((crate::download(&self.s, &st.conv, CONV_STATE_LEN).map_err(e)?, crate::download(&self.s, &st.s, S_LEN).map_err(e)?))).collect()
+        self.gdn.iter().flatten().map(|st| Ok((crate::download(&self.s, &st.conv, CONV_STATE_LEN).map_err(e)?, st.s_host(&self.s).map_err(e)?))).collect()
     }
 
     /// Logits do ultimo `decode` (248320 f32).
@@ -625,6 +625,13 @@ impl<'g> Model<'g> {
     pub fn prefill_t(&self) -> usize { self.pf_t.get() }
     /// Retrato do estado na RAM pinned (vale no proximo `save_state`): ~63 MiB de VRAM a menos, alguns ms por restauracao.
     pub fn set_snap_host(&self, on: bool) { self.snap_host.set(on); }
+}
+
+/// f16 -> f32 (exato).
+pub fn f16_to_f32(h: u16) -> f32 {
+    let (s, e, m) = ((h >> 15) as u32, ((h >> 10) & 31) as i32, (h & 1023) as f32);
+    let v = if e == 31 { if m == 0.0 { f32::INFINITY } else { f32::NAN } } else if e == 0 { m * 2f32.powi(-24) } else { (1.0 + m / 1024.0) * 2f32.powi(e - 15) };
+    if s == 1 { -v } else { v }
 }
 
 /// f32 -> f16, arredondando para o par mais proximo.

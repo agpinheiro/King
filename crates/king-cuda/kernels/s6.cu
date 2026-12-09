@@ -62,7 +62,7 @@ enum { OP = 0, OY = 4176, OZ = 8272, OG2 = 12368, OC = 12400, OCG = 12528, OCH =
        OA = 13120, OGQ = 17216, OLG = 21440, LW = 21728 };
 enum { E1 = 0, E2 = 1, E4 = 4, E5 = 5, E6 = 6, EKV = 7 };   // contadores de grade: OC + 16 * (E + 2 * mix)
 enum { NST = 24 };
-enum { F_X8R = 1, F_X8C = 2, F_PERT = 4, F_ROT = 8 };   // F_ROT: KV q4_0 com rotacao de Hadamard (s6_run*_q4)
+enum { F_X8R = 1, F_X8C = 2, F_PERT = 4, F_ROT = 8, F_G16 = 256 };   // F_ROT: KV q4_0 com rotacao de Hadamard (s6_run*_q4); F_G16: estado S do GDN em f16 (QR_GDN16=1)
 #define SMEM (HCB + 8192 + 8704 + 2720 + 1088 + 4608 + (NLAY + 1) * NST * 4 + 3200)
 static_assert(SMEM == 95232, "smem (s6.rs: SMEM)");
 #define TIMEOUT_CYC 600000000ll
@@ -120,6 +120,25 @@ __device__ __forceinline__ float sig(float v) { return 1.f / (1.f + __expf(-v));
 __device__ __forceinline__ float silu(float v) { return v * sig(v); }
 __device__ __forceinline__ float wsum(float v) { for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o); return v; }
 __device__ __forceinline__ float dot44(float4 a, float4 b) { return FMA(a.w, b.w, FMA(a.z, b.z, FMA(a.y, b.y, a.x * b.x))); }
+// Estado S do GDN: uma coluna = 128 elementos = 32 lanes x 4; f32 (float4) ou, com F_G16, f16 (4 halves = uint2). A conta
+// segue em f32; so o armazenamento muda (f32 -> f16 arredonda ao mais proximo). `i` indexa grupos de 4 elementos.
+__device__ __forceinline__ float4 ld_s4(const void* p, size_t i, bool g16) {
+    if (!g16) return __ldcs((const float4*)p + i);
+    const uint2 u = __ldcs((const uint2*)p + i);
+    const float2 a = __half22float2(*(const __half2*)&u.x), b = __half22float2(*(const __half2*)&u.y);
+    return make_float4(a.x, a.y, b.x, b.y);
+}
+__device__ __forceinline__ void st_s4(void* p, size_t i, float4 v, bool g16) {
+    if (!g16) { ((float4*)p)[i] = v; return; }
+    const __half2 a = __floats2half2_rn(v.x, v.y), b = __floats2half2_rn(v.z, v.w);
+    ((uint2*)p)[i] = make_uint2(*(const u32*)&a, *(const u32*)&b);
+}
+// S arredondado a f16 e de volta (o que o passo T = 1 le no token seguinte): a verificacao de varias colunas e o
+// s6_commit arredondam S a cada coluna, para que a cadeia saia bit a bit igual a do T = 1 tambem com F_G16.
+__device__ __forceinline__ float4 rn_s4(float4 v) {
+    const float2 a = __half22float2(__floats2half2_rn(v.x, v.y)), b = __half22float2(__floats2half2_rn(v.z, v.w));
+    return make_float4(a.x, a.y, b.x, b.y);
+}
 __device__ __forceinline__ float bf(u32 w) { return __uint_as_float(w << 16); }
 // 8 BF16 de v (uint4) contra a, b: a soma de 8 produtos em cadeia de FMA
 __device__ __forceinline__ float bf8(uint4 v, float4 a, float4 b) {
@@ -1641,14 +1660,14 @@ __device__ __forceinline__ void s6_body(const Cfg& C) {
                     __syncthreads();
                     {   // regra delta por coluna: le S[:, col] (512 B), atualiza no lugar, o[col] = S' q / sqrt(128)
                         const float rq = sc[RQ], rk = sc[RQ + 1], be = sc[BE], dd = sc[BE + 1];
-                        float4* st = PTR(float4*, st) + (size_t)(h * 128 + hf * 64) * 32;
+                        void* st = PTR(void*, st); const size_t sb = (size_t)(h * 128 + hf * 64) * 32; const bool g16 = C.flags & F_G16;
                         float4 k4 = ld4(qn + 128 + lane * 4), q4 = ld4(qn + lane * 4);
                         k4.x *= rk; k4.y *= rk; k4.z *= rk; k4.w *= rk; q4.x *= rq; q4.y *= rq; q4.z *= rq; q4.w *= rq;
                         for (int col = wid; col < 64; col += NWP) {
-                            float4 s = __ldcs(st + col * 32 + lane);
+                            float4 s = ld_s4(st, sb + col * 32 + lane, g16);
                             const float kv = wsum(dot44(s, k4)), dl = FMA(-dd, kv, la[col]) * be;
                             s.x = FMA(k4.x, dl, dd * s.x); s.y = FMA(k4.y, dl, dd * s.y); s.z = FMA(k4.z, dl, dd * s.z); s.w = FMA(k4.w, dl, dd * s.w);
-                            st[col * 32 + lane] = s;
+                            st_s4(st, sb + col * 32 + lane, s, g16);
                             const float o = wsum(dot44(s, q4));
                             if (lane == 0) orw[col] = o * 0.08838834764831845f;
                         }
@@ -1878,9 +1897,9 @@ __device__ __forceinline__ void s6_body(const Cfg& C) {
                     if (wid < 2 * NC) { const int j = wid >> 1; const float4 v = ld4(S + j * 256 + (wid & 1) * 128 + lane * 4); const float s = wsum(dot44(v, v)); if (lane == 0) S[3088 + j * 4 + (wid & 1)] = rsqrtf(s + 1e-6f); }
                     __syncthreads();
                     {   // regra delta: a coluna S[:, col] fica em registradores pelas NC colunas e volta a memoria uma vez
-                        float4* st = PTR(float4*, st) + (size_t)(h * 128 + hf * 64) * 32;
+                        void* st = PTR(void*, st); const size_t sb = (size_t)(h * 128 + hf * 64) * 32; const bool g16 = C.flags & F_G16;
                         for (int col = wid; col < 64; col += NWP) {
-                            float4 s = __ldcs(st + col * 32 + lane);
+                            float4 s = ld_s4(st, sb + col * 32 + lane, g16);
 #pragma unroll 1
                             for (int j = 0; j < NC; j++) {
                                 const float* qj = S + j * 256; const float rq = S[3088 + j * 4], rk = S[3088 + j * 4 + 1], be = S[3072 + 2 * j], dd = S[3072 + 2 * j + 1];
@@ -1890,7 +1909,8 @@ __device__ __forceinline__ void s6_body(const Cfg& C) {
                                 s.x = FMA(k4.x, dl, dd * s.x); s.y = FMA(k4.y, dl, dd * s.y); s.z = FMA(k4.z, dl, dd * s.z); s.w = FMA(k4.w, dl, dd * s.w);
                                 const float o = wsum(dot44(s, q4));
                                 if (lane == 0) S[2048 + j * 64 + col] = o * 0.08838834764831845f;
-                                if (j == 0) st[col * 32 + lane] = s;   // S depois da coluna 0; as outras: s6_commit
+                                if (j == 0) st_s4(st, sb + col * 32 + lane, s, g16);   // S depois da coluna 0; as outras: s6_commit
+                                if (g16) s = rn_s4(s);
                             }
                         }
                     }
@@ -2295,17 +2315,18 @@ extern "C" __global__ void __launch_bounds__(256) s6_commit(Cfg C, int a, int ph
     __syncthreads();
     if (wid >= 1 && wid <= a) { const float4 v = ld4(&K[wid][lane * 4]); const float s = wsum(dot44(v, v)); if (lane == 0) rk[wid] = rsqrtf(s + 1e-6f); }
     __syncthreads();
-    float4* st = (float4*)lp->st + (size_t)h * 128 * 32;
+    void* st = (void*)lp->st; const size_t sb = (size_t)h * 128 * 32; const bool g16 = C.flags & F_G16;
     for (int col = wid; col < 128; col += 8) {
-        float4 s = st[col * 32 + lane];
+        float4 s = ld_s4(st, sb + col * 32 + lane, g16);
         for (int j = 1; j <= a; j++) {
             const float r = rk[j], e = dd[j];
             float4 k4 = ld4(&K[j][lane * 4]);
             k4.x *= r; k4.y *= r; k4.z *= r; k4.w *= r;
             const float kv = wsum(dot44(s, k4)), dl = FMA(-e, kv, V[j][col]) * be[j];
             s.x = FMA(k4.x, dl, e * s.x); s.y = FMA(k4.y, dl, e * s.y); s.z = FMA(k4.z, dl, e * s.z); s.w = FMA(k4.w, dl, e * s.w);
+            if (g16) s = rn_s4(s);
         }
-        st[col * 32 + lane] = s;
+        st_s4(st, sb + col * 32 + lane, s, g16);
     }
 }
 

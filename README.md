@@ -260,6 +260,7 @@ $K --spec --prompt prompt.txt -n 400 --kv q4_0 --ctx 32768   # decodificacao esp
 | variável | efeito |
 |---|---|
 | `QR_MK=0` | roda o CUDA graph no lugar do King Engine, que é o padrão |
+| `QR_GDN16=1` | estado S do GDN em f16 na memória (a conta segue em f32): 60 MiB a menos lidos e escritos por token, retrato do estado pela metade, decode +0,5 %; PPL, golden e `--vcheck`/`--spec` (bit a bit) no ruído do f32. Opcional até testar o cache do `king-server` |
 | `QR_S6_NSM=n` | o King Engine usa só n SMs (65 ≤ n ≤ os do dispositivo): testa o layout de placas menores |
 | `QR_S6_X8R=0` | desliga o vetor de entrada em int8 nas linhas Q8_0 (`dp4a`), ligado por padrão |
 | `QR_HEAD=full` | desliga a cabeça com triagem (devolve 337 MiB de VRAM); o resultado é o mesmo, só mais lento |

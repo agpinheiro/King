@@ -1,5 +1,7 @@
 // Gated DeltaNet, decode de 1 token (qwen4exp): tudo entre as saidas das projecoes e a entrada de ssm_out.
-// Estado: conv [8192 ch][3] f32 (pre-conv, mais antigo primeiro), S [32 h][128 col][128 i] f32.
+// Estado: conv [8192 ch][3] f32 (pre-conv, mais antigo primeiro), S [32 h][128 col][128 i] f32, ou f16 com QR_GDN16=1
+// (os kernels *_h: a conta segue em f32, so o armazenamento de S em memoria global vira f16, arredondado ao mais proximo).
+#include <cuda_fp16.h>
 
 #define NCH 8192
 #define NH 32
@@ -8,6 +10,11 @@
 
 __device__ __forceinline__ float silu(float x) { return x / (1.f + __expf(-x)); }
 __device__ __forceinline__ float sigm(float x) { return 1.f / (1.f + __expf(-x)); }
+
+__device__ __forceinline__ float ld_s(const float* p) { return *p; }
+__device__ __forceinline__ float ld_s(const __half* p) { return __half2float(*p); }
+__device__ __forceinline__ void st_s(float* p, float v) { *p = v; }
+__device__ __forceinline__ void st_s(__half* p, float v) { *p = __float2half_rn(v); }
 
 __device__ float block_sum(float v, float* sh) {
     for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
@@ -32,8 +39,9 @@ extern "C" __global__ void gdn_conv(const float* qkv, float* conv_state, const f
 
 // grid (8 grupos de 16 colunas, 32 heads), block 128 (4 warps; cada warp 4 colunas).
 // c: saida da conv [q 2048 | k 2048 | v 4096]. ba: [beta_raw 32 | alpha 32]. o: [4096] (antes da norm).
+template <class T>
 __device__ void gdn_delta_b(const float* c, const float* ba, const float* dt_bias, const float* ssm_a,
-                                     float* S, float* o) {
+                                     T* S, float* o) {
     __shared__ float q[D], k[D], sh[4];
     int h = blockIdx.y, hk = h % NK, t = threadIdx.x;
     float qv = c[hk * D + t], kv_ = c[NK * D + hk * D + t];
@@ -48,15 +56,15 @@ __device__ void gdn_delta_b(const float* c, const float* ba, const float* dt_bia
     int w = t >> 5, l = t & 31;
     for (int j = 0; j < 4; j++) {
         int col = blockIdx.x * 16 + w * 4 + j;
-        float* s = S + ((size_t)h * D + col) * D;
+        T* s = S + ((size_t)h * D + col) * D;
         float sv[4], kvs = 0.f;
-        for (int m = 0; m < 4; m++) { sv[m] = s[l + 32 * m]; kvs += sv[m] * k[l + 32 * m]; }
+        for (int m = 0; m < 4; m++) { sv[m] = ld_s(s + l + 32 * m); kvs += sv[m] * k[l + 32 * m]; }
         for (int off = 16; off; off >>= 1) kvs += __shfl_xor_sync(0xffffffffu, kvs, off);
         float delta = (c[2 * NK * D + h * D + col] - d * kvs) * beta;
         float os = 0.f;
         for (int m = 0; m < 4; m++) {
             float n = d * sv[m] + k[l + 32 * m] * delta;
-            s[l + 32 * m] = n;
+            st_s(s + l + 32 * m, n);
             os += n * q[l + 32 * m];
         }
         for (int off = 16; off; off >>= 1) os += __shfl_xor_sync(0xffffffffu, os, off);
@@ -74,6 +82,8 @@ __device__ void gdn_norm_b(const float* o, const float* z, const float* w, float
 }
 
 extern "C" __global__ void gdn_delta(const float* c, const float* ba, const float* dt_bias, const float* ssm_a, float* S, float* o) {
+    gdn_delta_b(c, ba, dt_bias, ssm_a, S, o); }
+extern "C" __global__ void gdn_delta_h(const float* c, const float* ba, const float* dt_bias, const float* ssm_a, __half* S, float* o) {
     gdn_delta_b(c, ba, dt_bias, ssm_a, S, o); }
 extern "C" __global__ void gdn_norm(const float* o, const float* z, const float* w, float* y, float eps) { gdn_norm_b(o, z, w, y, eps); }
 
@@ -136,16 +146,16 @@ extern "C" __global__ void gdn_prep_t(float* c, float* ba, const float* dt_bias,
 // grid (128 / DT_COLS, 32 heads), DT_COLS * 8 threads.
 #define DT_TOK 16
 #define DT_COLS 16
-extern "C" __global__ void __launch_bounds__(DT_COLS * 8) gdn_delta_t(const float* __restrict__ c, const float* __restrict__ ba, float* S,
-                                                                     float* __restrict__ o, int nt) {
+template <class T>
+__device__ __forceinline__ void gdn_delta_t_b(const float* __restrict__ c, const float* __restrict__ ba, T* S, float* __restrict__ o, int nt) {
     __shared__ __align__(16) float sq[DT_TOK][D], sk[DT_TOK][D], sv_[DT_TOK][DT_COLS], sbd[DT_TOK][2];
     const int h = blockIdx.y, hk = h % NK, tid = threadIdx.x, s = tid & 7, cb = blockIdx.x * DT_COLS, col = cb + (tid >> 3);
     float st[4][4];   // st[k][m] = S[col][i = s + 8 k + 32 m]
-    float* Sc = S + ((size_t)h * D + col) * D;
+    T* Sc = S + ((size_t)h * D + col) * D;
 #pragma unroll
     for (int k = 0; k < 4; k++)
 #pragma unroll
-        for (int m = 0; m < 4; m++) st[k][m] = Sc[s + 8 * k + 32 * m];
+        for (int m = 0; m < 4; m++) st[k][m] = ld_s(Sc + s + 8 * k + 32 * m);
     for (int i0 = 0; i0 < nt; i0 += DT_TOK) {
         const int n = min(DT_TOK, nt - i0);
         __syncthreads();   // tokens anteriores consumidos
@@ -204,7 +214,11 @@ extern "C" __global__ void __launch_bounds__(DT_COLS * 8) gdn_delta_t(const floa
 #pragma unroll
     for (int k = 0; k < 4; k++)
 #pragma unroll
-        for (int m = 0; m < 4; m++) Sc[s + 8 * k + 32 * m] = st[k][m];
+        for (int m = 0; m < 4; m++) st_s(Sc + s + 8 * k + 32 * m, st[k][m]);
 }
+extern "C" __global__ void __launch_bounds__(DT_COLS * 8) gdn_delta_t(const float* __restrict__ c, const float* __restrict__ ba, float* S,
+                                                                     float* __restrict__ o, int nt) { gdn_delta_t_b(c, ba, S, o, nt); }
+extern "C" __global__ void __launch_bounds__(DT_COLS * 8) gdn_delta_t_h(const float* __restrict__ c, const float* __restrict__ ba, __half* S,
+                                                                       float* __restrict__ o, int nt) { gdn_delta_t_b(c, ba, S, o, nt); }
 extern "C" __global__ void gdn_norm_t(const float* o, const float* z, const float* w, float* y, float eps) {
     const size_t b = blockIdx.y; gdn_norm_b(o + b * 4096, z + b * 12288, w, y + b * 4096, eps); }

@@ -1,3 +1,5 @@
+[English](README.md) · **Português**
+
 <div align="center">
 
 <img src="docs/king-engine.gif" alt="King Engine" width="498">

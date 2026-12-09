@@ -477,7 +477,7 @@ pub fn token_bytes(g: &Gguf, pos: usize) -> Res<Vec<(&'static str, u64)>> {
     }
     let n_gdn = hp.recurrent_layers[..N_LAYER].iter().filter(|&&r| r).count() as u64;
     acc[7].1 += 2 * 9 * (R_LEN as u64) * 4; // historico da conv do PLE: lido e escrito
-    acc[9].1 = n_gdn * 2 * ((S_LEN + CONV_STATE_LEN) as u64) * 4;
+    acc[9].1 = n_gdn * 2 * ((S_LEN * crate::gdn::s_elem() + CONV_STATE_LEN * 4) as u64);
     acc[10].1 = (N_LAYER as u64 - n_gdn) * (pos as u64 + 1) * KvType::from_env()?.token_bytes() as u64;
     Ok(acc)
 }

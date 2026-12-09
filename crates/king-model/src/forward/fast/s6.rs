@@ -387,8 +387,8 @@ impl<'g> Model<'g> {
         let free = self.free_vram()?;
         let x8r = std::env::var("QR_S6_X8R").map_or(true, |v| v != "0");
         let flags = x8r as i32 | (ev("QR_S6_X8C") as i32) << 1 | (ev("QR_S6_PERT") as i32) << 2 | ((q4 && kv0.rot) as i32) << 3 | (qsa as i32) << 4
-            | (std::env::var("QR_VERIFY_EXACT").is_ok_and(|v| v == "1") as i32) << 7;
-        eprintln!("King Engine (S6): {} SMs ({NWK} donos + {} aux, {} com o shared expert); copias por colunas {} MiB; VRAM livre {} MiB; KV {:?}; flags {flags} (1 = linhas Q8_0 em int8, 2 = colunas, 4 = atrasos, 8 = rotacao, 16 = QSA, 128 = verificacao bit a bit); cabeca {}; verificacao {}",
+            | (std::env::var("QR_VERIFY_EXACT").is_ok_and(|v| v == "1") as i32) << 7 | (crate::gdn::gdn16() as i32) << 8;
+        eprintln!("King Engine (S6): {} SMs ({NWK} donos + {} aux, {} com o shared expert); copias por colunas {} MiB; VRAM livre {} MiB; KV {:?}; flags {flags} (1 = linhas Q8_0 em int8, 2 = colunas, 4 = atrasos, 8 = rotacao, 16 = QSA, 128 = verificacao bit a bit, 256 = estado GDN em f16); cabeca {}; verificacao {}",
                   ly.nsm, ly.nsm - NWK, ly.nsh(), (cb.bytes + cols.iter().map(|b| b.bytes).sum::<usize>()) >> 20, free >> 20, kv0.ty,
                   if hs.is_some() { "com triagem (planos de 4 + 1 bits, 337 MiB)" } else { "cheia" },
                   vb.as_ref().map_or("desligada (QR_S6_VER=0)".to_string(), |v| format!("de ate {NCMAX} colunas ({} MiB)", (v.bytes() + (NCMAX - 1) * CW * 4) >> 20)));

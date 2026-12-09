@@ -284,9 +284,16 @@ extern "C" __global__ void __launch_bounds__(kPrepThreads) gdn_chunk_prep(const 
 
 // grid (32 cabecas, 128 / VS), 128 threads, smem kScanSmem. Os chunks em ordem; S [h][v][k] f32 lido no comeco e gravado
 // no fim; k e v lidos em f32 de `c`; o [T][4096] (antes da norm).
-extern "C" __global__ void __launch_bounds__(kThreads, 1) gdn_chunk_scan(const float* __restrict__ c, const __half* __restrict__ scr,
-                                                                         const float* __restrict__ fsc, int nch, int m,
-                                                                         float* __restrict__ S, float* __restrict__ o) {
+// ld2_s / st2_s: 2 elementos de S em f32 (float2) ou f16 (half2, QR_GDN16=1; a conta segue em f32).
+__device__ __forceinline__ float2 ld2_s(const float* p) { return *reinterpret_cast<const float2*>(p); }
+__device__ __forceinline__ float2 ld2_s(const __half* p) { return __half22float2(*reinterpret_cast<const __half2*>(p)); }
+__device__ __forceinline__ void st2_s(float* p, float2 v) { *reinterpret_cast<float2*>(p) = v; }
+__device__ __forceinline__ void st2_s(__half* p, float2 v) { *reinterpret_cast<__half2*>(p) = __float22half2_rn(v); }
+
+template <class T>
+__device__ __forceinline__ void gdn_chunk_scan_b(const float* __restrict__ c, const __half* __restrict__ scr,
+                                                 const float* __restrict__ fsc, int nch, int m,
+                                                 T* __restrict__ S, float* __restrict__ o) {
     extern __shared__ __align__(128) unsigned char smraw[];
     __half* Kh = reinterpret_cast<__half*>(smraw);  // k alto  [C][DK]
     __half* Kl = Kh + C * DK;                        // k baixo [C][DK]
@@ -303,13 +310,16 @@ extern "C" __global__ void __launch_bounds__(kThreads, 1) gdn_chunk_scan(const f
     const int h = blockIdx.x, v0 = blockIdx.y * VS, t = threadIdx.x, kh = h % NK;
     const int warp = t >> 5, lane = t & 31, gq = lane >> 2, tq = lane & 3;
     const int r0 = warp * 16;  // linhas v deste warp (estado) / linhas de token (KS, U, O)
-    float* sp = S + ((size_t)h * DK + v0) * DK;
+    T* sp = S + ((size_t)h * DK + v0) * DK;
     // fatia S[v0 + r0 .. +16][0 .. 128) como acumuladores m16n8
     float st[DK / 8][4];
 #pragma unroll
     for (int nt = 0; nt < DK / 8; nt++)
 #pragma unroll
-        for (int e = 0; e < 4; e++) st[nt][e] = sp[(size_t)(r0 + gq + ((e >> 1) << 3)) * DK + nt * 8 + 2 * tq + (e & 1)];
+        for (int e = 0; e < 4; e += 2) {
+            const float2 v = ld2_s(sp + (size_t)(r0 + gq + ((e >> 1) << 3)) * DK + nt * 8 + 2 * tq);
+            st[nt][e] = v.x; st[nt][e + 1] = v.y;
+        }
     for (int ck = 0; ck < nch; ck++) {
         const __half* src = scr + ((size_t)h * nch + ck) * kPer;
         const float* fs = fsc + ((size_t)h * nch + ck) * kF;
@@ -496,6 +506,11 @@ extern "C" __global__ void __launch_bounds__(kThreads, 1) gdn_chunk_scan(const f
     for (int nt = 0; nt < DK / 8; nt++)
 #pragma unroll
         for (int hf = 0; hf < 2; hf++)
-            *reinterpret_cast<float2*>(sp + (size_t)(r0 + gq + hf * 8) * DK + nt * 8 + 2 * tq) =
-                make_float2(st[nt][hf * 2], st[nt][hf * 2 + 1]);
+            st2_s(sp + (size_t)(r0 + gq + hf * 8) * DK + nt * 8 + 2 * tq, make_float2(st[nt][hf * 2], st[nt][hf * 2 + 1]));
 }
+extern "C" __global__ void __launch_bounds__(kThreads, 1) gdn_chunk_scan(const float* __restrict__ c, const __half* __restrict__ scr,
+                                                                         const float* __restrict__ fsc, int nch, int m,
+                                                                         float* __restrict__ S, float* __restrict__ o) { gdn_chunk_scan_b(c, scr, fsc, nch, m, S, o); }
+extern "C" __global__ void __launch_bounds__(kThreads, 1) gdn_chunk_scan_h(const float* __restrict__ c, const __half* __restrict__ scr,
+                                                                           const float* __restrict__ fsc, int nch, int m,
+                                                                           __half* __restrict__ S, float* __restrict__ o) { gdn_chunk_scan_b(c, scr, fsc, nch, m, S, o); }

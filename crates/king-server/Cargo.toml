@@ -16,3 +16,5 @@ king-cuda = { path = "../king-cuda" }
 serde = "1"
 serde_json = { version = "1", features = ["preserve_order"] }
 tiny_http = "0.12"
+# /cors-proxy (--ui-mcp-proxy): chamadas da UI a servidores MCP, http e https
+ureq = "2"

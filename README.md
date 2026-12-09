@@ -320,15 +320,17 @@ curl localhost:8090/v1/chat/completions -d '{"messages":[{"role":"user","content
 Em `http://127.0.0.1:8090/` fica a web UI do llama.cpp (Llama Chat, build b12994), embutida no binário (2,7 MB em
 gzip): conversa, raciocínio com o menu de esforço (Off, Low, High, XHigh; o `/props` anuncia os níveis em
 `chat_template_caps` e a UI manda `reasoning_effort`), velocidade ao vivo, progresso do prompt e o botão de pular o
-raciocínio (`/v1/chat/completions/control`). Fora: anexos de imagem/áudio (o King é só texto), ferramentas do servidor e
-o proxy CORS do MCP, streams retomáveis, `/slots` e o "continuar" de uma resposta. Para trocar a UI por um build novo:
+raciocínio (`/v1/chat/completions/control`). Fora: anexos de imagem/áudio (o King é só texto), ferramentas do servidor, streams retomáveis, `/slots` e o "continuar" de uma resposta. Para trocar a UI por um build novo:
 `tools/ui-refresh.sh` (veja THIRD_PARTY.md).
+Servidores MCP na UI: com `--ui-mcp-proxy` (ou `KING_MCP_PROXY=1`) o `/props` anuncia `cors_proxy_enabled` e a UI deixa
+adicioná-los; as chamadas passam por `/cors-proxy?url=...` (HTTP e SSE; o WebSocket não passa pelo proxy), como no
+llama-server. É um proxy aberto para quem alcança a porta: com `KING_HOST=0.0.0.0`, a rede local inteira.
 Um modelo, batch 1, pedidos em fila; o decode vai pelo King Engine, como no `king` (`QR_MK=0` troca pelo graph).
 Flags: `--model`, `--ctx` (32768; até ~345k, veja [Contexto longo](#contexto-longo)), `--kv q4_0|f16` (q4_0; f16 em ctx 32768 deixa só ~1,4 GiB de VRAM livre), `--host` (127.0.0.1), `--port` (8090), `--alias` (`king`, o nome
 em `/v1/models`), `--reasoning off|low|high|xhigh` (esforço de raciocínio quando o pedido não diz nenhum; padrão
-`high`).
+`high`), `--ui-mcp-proxy` (desligado).
 Tudo isso também pode vir de um `.env` na pasta de onde o servidor roda (ou `--env ARQ`): `KING_MODEL`, `KING_CTX`,
-`KING_KV`, `KING_HOST`, `KING_PORT`, `KING_ALIAS`, `KING_REASONING` e qualquer `QR_*`. Modelo em `.env.example`;
+`KING_KV`, `KING_HOST`, `KING_PORT`, `KING_ALIAS`, `KING_REASONING`, `KING_MCP_PROXY` e qualquer `QR_*`. Modelo em `.env.example`;
 prioridade: flag > variável de ambiente > arquivo.
 
 - Raciocínio sai em `reasoning_content` (OpenAI) ou num bloco `thinking` (Anthropic). Esforço por `reasoning_effort`

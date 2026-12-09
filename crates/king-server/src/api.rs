@@ -509,6 +509,8 @@ pub struct Info {
     pub template: String,
     pub bos: String,
     pub eos: String,
+    /// `--ui-mcp-proxy`: `/cors-proxy` ligado (a UI so deixa adicionar servidores MCP com ele)
+    pub mcp_proxy: bool,
 }
 
 /// `GET /props` no formato do llama-server (`get_res_props`), um slot, so texto. Os parametros sao os padroes do King; os
@@ -548,7 +550,7 @@ pub fn props(i: &Info) -> Value {
         "eos_token": i.eos,
         "build_info": concat!("king-server ", env!("CARGO_PKG_VERSION")),
         "is_sleeping": false,
-        "cors_proxy_enabled": false,
+        "cors_proxy_enabled": i.mcp_proxy,
         "ui_agent": false,
     })
 }
@@ -701,7 +703,7 @@ Reasoning effort is set to {e}.<|im_end|>")), "{}", p.req.prompt.text);
     #[test]
     fn props_and_models_like_llama_server() {
         let i = Info { alias: "king".into(), path: "m.gguf".into(), n_ctx: 4096, n_ctx_train: 262144, n_vocab: 7, template: "{% if x %}<think>{% endif %}".into(),
-                       bos: "".into(), eos: "<|im_end|>".into() };
+                       bos: "".into(), eos: "<|im_end|>".into(), mcp_proxy: false };
         let p = props(&i);
         assert_eq!((p["default_generation_settings"]["n_ctx"].clone(), p["total_slots"].clone(), p["model_path"].clone()), (json!(4096), json!(1), json!("m.gguf")));
         assert_eq!(p["modalities"], json!({"vision": false, "video": false, "audio": false}));

@@ -7,11 +7,13 @@
 //!
 //! king-server [--model GGUF] [--ctx 32768] [--kv q4_0|f16] [--host 127.0.0.1] [--port 8090] [--alias king]
 //!             [--reasoning off|low|high|xhigh]  (esforco quando o pedido nao diz; o pedido ainda manda) [--env ARQ]
+//!             [--ui-mcp-proxy]  (KING_MCP_PROXY=1: a UI aceita servidores MCP, por `/cors-proxy`; ver proxy.rs)
 //! Tudo isso tambem vem de um `.env` (KING_MODEL, KING_CTX, KING_KV, KING_HOST, KING_PORT, KING_ALIAS, KING_REASONING e
 //! qualquer QR_*); veja `.env.example`. Prioridade: flag > ambiente > arquivo.
 //! KING_SPEC=1: decodificacao especulativa (`king_model::spec_df`; lookup e, com KING_DFLASH2, o DFlash2), os mesmos
 //! tokens que sem ela, greedy ou amostrado. Desligada por padrao: num prompt sem repeticao ela custa ~2 %.
 mod api;
+mod proxy;
 mod sample;
 mod ui;
 
@@ -426,6 +428,7 @@ fn handle(rq: Request, jobs: &Sender<Job>, info: &Info) {
         // a UI pergunta por streams retomaveis e por ferramentas do servidor; o King nao tem nenhum dos dois (o 403 e o
         // do llama-server sem `--tools`, que a UI entende como desligado)
         (Method::Post, "/v1/streams/lookup") => reply(rq, 200, &json!([])),
+        (_, "/cors-proxy") if info.mcp_proxy => proxy::handle(rq),
         (_, "/tools") => reply(rq, 403, &json!({"error": {"message": "sem ferramentas no servidor", "type": "not_supported_error"}})),
         (Method::Get, "/service-worker.js" | "/sw.js") => rq.respond(Response::from_string(ui::SW_JS).with_header(hdr("Content-Type", "application/javascript")).with_header(hdr("Cache-Control", "no-cache"))),
         (Method::Get, u) if ui::find(u).is_some() => static_file(rq, ui::find(u).unwrap()),
@@ -543,6 +546,7 @@ fn main() -> Res<()> {
         env("KING_ALIAS", "king"),
     );
     let mut reasoning = std::env::var("KING_REASONING").ok();
+    let mut mcp_proxy = std::env::var("KING_MCP_PROXY").is_ok_and(|v| v == "1");
     while let Some(k) = a.next() {
         let mut v = || a.next().ok_or(format!("{k} precisa de valor"));
         match k.as_str() {
@@ -552,6 +556,7 @@ fn main() -> Res<()> {
             "--port" => port = v()?.parse().map_err(|_| "--port")?,
             "--alias" => alias = v()?,
             "--reasoning" => reasoning = Some(v()?),
+            "--ui-mcp-proxy" => mcp_proxy = true,
             "--env" => { v()?; } // ja lido em load_env
             // SAFETY: ainda single-thread; o Model le QR_KV ao criar os caches.
             "--kv" => unsafe { std::env::set_var("QR_KV", v()?) },
@@ -609,7 +614,7 @@ hi<|im_end|>
         n_ctx_train: meta("qwen4exp.context_length").and_then(GV::as_u64).unwrap_or(0),
         template: meta("tokenizer.chat_template").and_then(GV::as_str).unwrap_or("").to_string(),
         bos: meta("tokenizer.ggml.bos_token_id").and_then(GV::as_u64).map_or(String::new(), |b| tok.decode(&[b as u32])),
-        eos: tok.decode(&[eos]),
+        eos: tok.decode(&[eos]), mcp_proxy,
     });
     // KING_SPEC=1: decodificacao especulativa (f16 e q4_0 em qualquer posicao; um bloco que cruzaria 2048 vira T = 1)
     // Configuracao que nao sabe verificar T colunas (p. ex. QR_S6_NSM < 82 na 3090): avisa e fica no T = 1, nunca falha o pedido

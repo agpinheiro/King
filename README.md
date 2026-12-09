@@ -260,7 +260,7 @@ $K --spec --prompt prompt.txt -n 400 --kv q4_0 --ctx 32768   # decodificacao esp
 | variável | efeito |
 |---|---|
 | `QR_MK=0` | roda o CUDA graph no lugar do King Engine, que é o padrão |
-| `QR_GDN16=1` | estado S do GDN em f16 na memória (a conta segue em f32): 60 MiB a menos lidos e escritos por token, retrato do estado pela metade, decode +0,5 %; PPL, golden e `--vcheck`/`--spec` (bit a bit) no ruído do f32. Opcional até testar o cache do `king-server` |
+| `QR_GDN16=1` | estado S do GDN em f16 na memória (a conta segue em f32): 60 MiB a menos lidos e escritos por token, retrato do estado pela metade, decode +0,5 %; PPL, golden e `--vcheck`/`--spec` (bit a bit) no ruído do f32; o cache do `king-server` sai igual ao prefill frio |
 | `QR_S6_NSM=n` | o King Engine usa só n SMs (65 ≤ n ≤ os do dispositivo): testa o layout de placas menores |
 | `QR_S6_X8R=0` | desliga o vetor de entrada em int8 nas linhas Q8_0 (`dp4a`), ligado por padrão |
 | `QR_HEAD=full` | desliga a cabeça com triagem (devolve 337 MiB de VRAM); o resultado é o mesmo, só mais lento |
@@ -293,6 +293,7 @@ $K --spec --prompt prompt.txt -n 400 --kv q4_0 --ctx 32768   # decodificacao esp
 | `KING_DFLASH2_HEAD=full` | cabeça do DFlash2 cheia (Q6_K inteiro, 404 MiB) em vez da lista curta de 49.422 tokens (94 MiB, 0,17 ms) |
 | `KING_SPEC_DK=7` | maior rascunho do DFlash2 (a política escolhe 3, 5 ou 7 até esse teto; `3` reproduz a regra anterior) |
 | `KING_MIN_FREE_MIB=1536` | folga mínima de VRAM: pré-voo, encolhimento do servidor e DFlash2. Com 1024 o ctx 256000 mantém DFlash2, blocos de 1024 e o retrato na GPU; abaixo de ~1 GiB o WDDM pagina VRAM para a RAM e o Windows engasga |
+| `KING_CACHE_EVERY=4096` / `KING_CACHE_MIB=2048` | `king-server`: retrato do estado recorrente a cada N tokens do prefill, até esse tanto de RAM pinned (~33 MiB cada com `QR_GDN16=1`, ~63 sem); `KING_CACHE_MIB=0` desliga |
 | `KING_DFLASH2_HOT=8192` | quantos tokens do contexto entram na lista curta da cabeça do DFlash2 (0 desliga) |
 | `QR_VERIFY_EXACT=1` | força a verificação com as contas do passo T = 1 (flag 128); hoje o caminho padrão também sai bit a bit |
 | `QR_VEPS=0,05` | `king --vcheck`: diferença de logit abaixo da qual uma troca de argmax conta como quase-empate |
@@ -332,7 +333,7 @@ em `/v1/models`), `--reasoning off|low|high|xhigh` (esforço de raciocínio quan
 `high`), `--think-budget N` (teto de tokens de raciocínio quando o pedido não traz um menor; sem: só o automático
 abaixo), `--ui-mcp-proxy` (desligado), `--mmproj GGUF` (sem: só texto).
 Tudo isso também pode vir de um `.env` na pasta de onde o servidor roda (ou `--env ARQ`): `KING_MODEL`, `KING_CTX`,
-`KING_KV`, `KING_HOST`, `KING_PORT`, `KING_ALIAS`, `KING_REASONING`, `KING_THINK_BUDGET`, `KING_MCP_PROXY`, `KING_MMPROJ` e qualquer `QR_*`. Modelo em `.env.example`;
+`KING_KV`, `KING_HOST`, `KING_PORT`, `KING_ALIAS`, `KING_REASONING`, `KING_THINK_BUDGET`, `KING_MCP_PROXY`, `KING_MMPROJ`, `KING_CACHE_*` e qualquer `QR_*`. Modelo em `.env.example`;
 prioridade: flag > variável de ambiente > arquivo.
 
 - Raciocínio sai em `reasoning_content` (OpenAI) ou num bloco `thinking` (Anthropic). Esforço por `reasoning_effort`
@@ -367,8 +368,11 @@ prioridade: flag > variável de ambiente > arquivo.
   Temp 0 e `top_k` ≤ 256 sem `repeat_penalty` usam a [cabeça com triagem](#o-king-engine) (o mesmo token); só top-p, ou
   com penalidade, a cabeça cheia.
 - Cache de um slot: se o prompt começa com o anterior inteiro (a conversa cresceu), só o sufixo passa pelo prefill;
-  `cached_tokens` (OpenAI) / `cache_read_input_tokens` (Anthropic) dizem quanto veio do cache. Um prefixo comum parcial
-  não aproveita nada: o estado recorrente só existe nos pontos salvos.
+  `cached_tokens` (OpenAI) / `cache_read_input_tokens` (Anthropic) dizem quanto veio do cache. O estado recorrente só
+  existe nos pontos salvos: o fim do último prompt e um retrato a cada `KING_CACHE_EVERY` tokens do prefill (4096) na
+  RAM pinned, até `KING_CACHE_MIB` (2048; acima disso os mais próximos do vizinho saem). Um prompt que muda no meio
+  (mensagem editada, regenerar, resultado de ferramenta apagado pelo cliente) volta do retrato antes da mudança; o KV não
+  é copiado, então duas conversas que se alternam só dividem o prefixo comum.
 - Também aceitos, do formato do llama-server: `n_predict` (0 = só processa o prompt), `max_tokens: -1` (sem limite),
   `thinking_budget_tokens`, `return_progress` (`prompt_progress` a cada bloco do prefill, de 1024 ou 2048 tokens ou menos, ver [Contexto longo](#contexto-longo)) e
   `timings_per_token`; os samplers que o King não tem (`dry_*`, `xtc_*`, `typ_p`, `samplers`, ...) são ignorados.

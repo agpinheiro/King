@@ -560,11 +560,14 @@ impl<'g> Model<'g> {
 
     /// Guarda o estado recorrente e `tokens` em `snap` (aloca na primeira vez, ~63 MiB). O KV nao e copiado: e indexado por
     /// posicao, e voltar a um prefixo so precisa truncar `tokens` (`restore_state`).
-    pub fn save_state(&self, snap: &mut Option<Snapshot>) -> Res<()> {
+    pub fn save_state(&self, snap: &mut Option<Snapshot>) -> Res<()> { self.save_state_to(snap, self.snap_host.get()) }
+
+    /// Como `save_state`, com o retrato na RAM pinned (`host`) ou na VRAM, seja qual for o `set_snap_host`. Vale tambem no
+    /// fim de um bloco do `prefill_with`: as imagens que ainda nao comecaram ficam de fora.
+    pub fn save_state_to(&self, snap: &mut Option<Snapshot>, host: bool) -> Res<()> {
         if self.spec_pending() { return Err("save_state com verificacao pendente (spec_commit antes)".into()); }
         let rg = self.state_regions();
         let total: usize = rg.iter().map(|r| r.1).sum();
-        let host = self.snap_host.get();
         if snap.as_ref().is_none_or(|s| s.buf.bytes() != total || matches!(s.buf, SnapBuf::Host(_)) != host) {
             *snap = None; // solta o antigo antes de alocar o novo
             let buf = if host { SnapBuf::Host(king_cuda::PinnedBuf::new(total).map_err(e)?) } else { SnapBuf::Dev(DevBuf::new(total).map_err(e)?) };
@@ -581,7 +584,8 @@ impl<'g> Model<'g> {
         }
         self.s.sync().map_err(e)?;
         sn.tokens.clone_from(&self.tokens);
-        sn.imgs.clone_from(&self.imgs);
+        sn.imgs.clear();
+        sn.imgs.extend(self.imgs.iter().filter(|o| o.cell0 < self.tokens.len()));
         Ok(())
     }
 

@@ -1,6 +1,6 @@
 """Confere o king-server pela API (so stdlib). Uso: python tools/server-check.py [porta] [teste ...]
 
-Testes: basic (OpenAI e Anthropic, stream e nao-stream, temp 0: o texto do stream == o do nao-stream), seed, cache,
+Testes: basic (OpenAI e Anthropic, stream e nao-stream, temp 0: o texto do stream == o do nao-stream), seed, cache, ckpt,
 tools, disconnect, ui (a web UI: arquivos, /props, /v1/models e o pedido de chat como a UI manda, com progresso, timings
 por token e o botao de pular o raciocinio), greedy (grava logs/srv-prompt.txt e logs/srv-greedy.json para comparar com `king --prompt`),
 speed (300 tokens, passo mediano e custo do sampling), special (`<|im_start|>` literal num arquivo: texto, e o modelo o
@@ -143,6 +143,32 @@ def cache():
         print("  com:", repr(c2))
         print("  sem:", repr(c3))
     assert u2["prompt_tokens_details"]["cached_tokens"] > 0 and u3["prompt_tokens_details"]["cached_tokens"] == 0
+
+
+def ckpt():
+    """Retratos ao longo do prompt: B muda o documento de A no meio e volta de um retrato (nao do zero); o texto e o mesmo
+    do B frio. O mesmo B de novo (regenerar) tambem volta de um retrato."""
+    doc = "".join(open(f, encoding="utf-8").read() for f in ["README.md", "PLAN.md", "docs/qwen4exp-forward.md", "docs/prefill-chunks.md"])[:80000]
+    cut = len(doc) * 3 // 5
+    docb = doc[:cut] + "\n\nNOTE: the release codename is Bluefin.\n\n" + doc[cut:]
+    q = "\n\nIn two sentences: what is this project, and what is the release codename if one is given?"
+    body = {"temperature": 0, "max_tokens": 60, "reasoning_effort": "off"}
+    ask = lambda d: post("/v1/chat/completions", dict(body, messages=[{"role": "user", "content": "Document:\n\n" + d + q}]))[0]
+    show = lambda tag, r: print(f"{tag}: prompt {r['usage']['prompt_tokens']} tokens, cache {r['usage']['prompt_tokens_details']['cached_tokens']}, "
+                                f"prompt_ms {r['timings']['prompt_ms']:.0f}")
+    post("/v1/chat/completions", dict(body, messages=[{"role": "user", "content": "hi"}]))
+    ra = ask(doc); show("A frio       ", ra)
+    rb = ask(docb); show("B do retrato ", rb)
+    post("/v1/chat/completions", dict(body, messages=[{"role": "user", "content": "hello there"}]))
+    rc = ask(docb); show("B frio       ", rc)
+    rd = ask(docb); show("B de novo    ", rd)
+    txt = lambda r: r["choices"][0]["message"]["content"]
+    for tag, r in [("do retrato", rb), ("de novo", rd)]:
+        print(f"B {tag} == B frio:", txt(r) == txt(rc))
+        if txt(r) != txt(rc): print("  ", repr(txt(r)), "\n  ", repr(txt(rc)))
+    n, cb, cc, cd = rb["usage"]["prompt_tokens"], *(r["usage"]["prompt_tokens_details"]["cached_tokens"] for r in (rb, rc, rd))
+    assert cc == 0 and n // 2 < cb < n and n // 2 < cd < n, (cb, cc, cd)
+    assert txt(rb) == txt(rc) == txt(rd)
 
 
 def tools():
@@ -347,8 +373,8 @@ def special():
     print("special: ok")
 
 
-TESTS = {"basic": basic, "seed": seed, "cache": cache, "tools": tools, "disconnect": disconnect, "ui": ui, "disconnect_prefill": disconnect_prefill,
+TESTS = {"basic": basic, "seed": seed, "cache": cache, "ckpt": ckpt, "tools": tools, "disconnect": disconnect, "ui": ui, "disconnect_prefill": disconnect_prefill,
          "greedy": greedy, "speed": speed, "special": special}
-for t in [a for a in ARGS if a in TESTS] or ["basic", "seed", "cache", "tools", "disconnect", "ui", "disconnect_prefill", "special"]:
+for t in [a for a in ARGS if a in TESTS] or ["basic", "seed", "cache", "ckpt", "tools", "disconnect", "ui", "disconnect_prefill", "special"]:
     print(f"== {t}")
     TESTS[t]()

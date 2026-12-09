@@ -15,6 +15,7 @@
 //! KING_SPEC=1: decodificacao especulativa (`king_model::spec_df`; lookup e, com KING_DFLASH2, o DFlash2), os mesmos
 //! tokens que sem ela, greedy ou amostrado. Desligada por padrao: num prompt sem repeticao ela custa ~2 %.
 mod api;
+mod cache;
 mod proxy;
 mod sample;
 mod ui;
@@ -82,6 +83,8 @@ struct Engine<'g> {
     m: Model<'g>,
     tok: Tokenizer,
     snap: Option<Snapshot>,
+    /// Retratos ao longo do prompt (KING_CACHE_EVERY, KING_CACHE_MIB).
+    ck: cache::Ckpts,
     /// Copia pinned dos logits (sampling no host: `KING_SAMPLE=host`, ou candidatos demais para a GPU).
     lg: PinnedBuf,
     cand: Vec<(u32, f32)>,
@@ -127,17 +130,26 @@ fn expand(p: &[u32], pad: u32, grids: &[(usize, usize)]) -> Res<(Vec<u32>, Vec<u
 struct SpecBlk { ids: Vec<u32>, i: usize, fb: Option<usize> }
 
 impl Engine<'_> {
-    /// Quantos tokens do inicio de `p` ja estao no estado: o estado vivo (ultimo prompt + o que foi gerado) ou o retrato do
-    /// fim do ultimo prompt. Sempre sobra ao menos um token para o prefill (dele saem os logits).
-    /// Com imagens, as do estado tambem tem de ser as do prompt (mesma celula, grade e pixels) ate onde ele vai.
+    /// Quantos tokens do inicio de `p` ja estao no estado: o estado vivo (ultimo prompt + o que foi gerado), o retrato do
+    /// fim do ultimo prompt ou o mais longo dos retratos ao longo dele. Sempre sobra ao menos um token para o prefill (dele
+    /// saem os logits). Com imagens, as do estado tambem tem de ser as do prompt (mesma celula, grade e pixels) ate onde ele
+    /// vai. Os retratos que nao sao prefixo de `p` saem: o KV deles vai ser sobrescrito.
     fn reuse(&mut self, p: &[u32], imgs: &[ImgSpan]) -> Res<usize> {
-        let same = |have: &[ImgSpan], n: usize| have.iter().eq(imgs.iter().filter(|s| s.cell0 < n));
+        let pre = |t: &[u32], have: &[ImgSpan]| p.starts_with(t) && have.iter().eq(imgs.iter().filter(|s| s.cell0 < t.len()));
+        let usable = |s: &Snapshot| !s.tokens.is_empty() && s.tokens.len() < p.len() && pre(&s.tokens, &s.imgs);
+        if let Some(s) = self.snap.as_mut().filter(|s| !pre(&s.tokens, &s.imgs)) { s.tokens.clear(); }
+        self.ck.keep(|s| pre(&s.tokens, &s.imgs));
         let live = self.m.tokens.len();
-        let live_ok = live > 0 && live < p.len() && p.starts_with(&self.m.tokens) && same(self.m.imgs(), live);
-        let sn = self.snap.as_ref().map_or(0, |s| s.tokens.len());
-        let snap_ok = sn > 0 && sn < p.len() && self.snap.as_ref().is_some_and(|s| p.starts_with(&s.tokens) && same(&s.imgs, sn));
-        if live_ok && (live >= sn || !snap_ok) { return Ok(live); }
-        if snap_ok { self.m.restore_state(self.snap.as_ref().unwrap())?; return Ok(sn); }
+        let live = if live < p.len() && pre(&self.m.tokens, self.m.imgs()) { live } else { 0 };
+        let sn = self.snap.as_ref().filter(|s| usable(s)).map_or(0, |s| s.tokens.len());
+        let ck = self.ck.best(usable).map_or(0, |s| s.tokens.len());
+        if live > 0 && live >= sn.max(ck) { return Ok(live); }
+        if sn > 0 && sn >= ck { self.m.restore_state(self.snap.as_ref().unwrap())?; return Ok(sn); }
+        if ck > 0 {
+            self.m.restore_state(self.ck.best(usable).unwrap())?;
+            eprintln!("cache: do retrato em {ck} de {} (o prompt muda antes do fim do anterior)", self.ck.len());
+            return Ok(ck);
+        }
         self.m.reset()?;
         Ok(0)
     }
@@ -173,6 +185,7 @@ impl Engine<'_> {
             // estado incerto: comeca do zero no proximo pedido
             let _ = self.m.reset();
             if let Some(s) = self.snap.as_mut() { s.tokens.clear(); }
+            self.ck.clear();
         }
     }
 
@@ -190,7 +203,11 @@ impl Engine<'_> {
             spans = preps.iter().zip(at).map(|(x, c)| x.span(c)).collect();
         }
         if p.is_empty() || p.len() >= self.ctx { return Err(format!("prompt de {} tokens nao cabe no contexto de {}", p.len(), self.ctx)); }
-        if std::env::var("KING_NO_CACHE").is_ok_and(|v| v == "1") { self.m.reset()?; }
+        if std::env::var("KING_NO_CACHE").is_ok_and(|v| v == "1") {
+            self.m.reset()?;
+            if let Some(s) = self.snap.as_mut() { s.tokens.clear(); }
+            self.ck.clear();
+        }
         let cached = self.reuse(&p, &spans)?;
         if let Some(sp) = self.spec.as_mut() { sp.rewind(&self.m, cached)?; }
         // o encoder so para as imagens que nao estao inteiras no cache; as linhas dele vivem ate o fim do prefill
@@ -210,8 +227,9 @@ impl Engine<'_> {
         }
         // com progresso, um `Ev::Progress` por bloco do prefill; se o cliente saiu, o prefill para ali e o estado vivo fica
         // com o prefixo ja processado (que o proximo pedido aproveita)
-        let mut gone = false;
-        let pf = self.m.prefill_img(&p[cached..], &cols, None, &mut |n, _| {
+        let (mut gone, ck) = (false, &mut self.ck);
+        let pf = self.m.prefill_with(&p[cached..], &cols, None, &mut |m, n, _| {
+            if n < p.len() { ck.at(m, n)?; }
             if !r.progress { return Ok(()); }
             let ev = Ev::Progress { total: p.len(), cache: cached, processed: n, ms: t0.elapsed().as_secs_f64() * 1e3 };
             if job.tx.send(ev).is_err() { gone = true; return Err(format!("cliente saiu no prefill ({n} de {} tokens)", p.len())); }
@@ -710,7 +728,15 @@ hi<|im_end|>
         Some(sp)
     } else { None };
     prefill_t_up(&m)?;
-    let mut eng = Engine { m, tok, snap, lg, cand: Vec::new(), ctx, think_budget, stops, sp, spec, vis, pad };
+    // retratos ao longo do prompt: a cada KING_CACHE_EVERY tokens, ate KING_CACHE_MIB de RAM pinned (0 desliga)
+    let every = env("KING_CACHE_EVERY", "4096").parse::<usize>().map_err(|_| "KING_CACHE_EVERY")?;
+    let ck_mib = env("KING_CACHE_MIB", "2048").parse::<usize>().map_err(|_| "KING_CACHE_MIB")?;
+    let ck_max = (ck_mib << 20) / m.state_bytes();
+    if ck_max > 0 {
+        eprintln!("cache: retrato a cada {every} tokens do prompt, ate {ck_max} ({} MiB de RAM pinned cada)", m.state_bytes() >> 20);
+    }
+    let ck = cache::Ckpts::new(every, ck_max);
+    let mut eng = Engine { m, tok, snap, ck, lg, cand: Vec::new(), ctx, think_budget, stops, sp, spec, vis, pad };
 
     let server = Server::http(format!("{host}:{port}")).map_err(|e| format!("{host}:{port}: {e}"))?;
     eprintln!("ouvindo em http://{host}:{port} (modelo `{}`; a UI esta em /)", info.alias);

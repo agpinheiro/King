@@ -261,6 +261,12 @@ impl<'g> Model<'g> {
     /// interrompido) recebem as linhas `emb` do encoder no lugar do token_embd, e o rope de tudo passa a M-RoPE (`ImgSpan`).
     /// As imagens ficam no estado (`imgs`) ate o `reset` / `restore_state`; as que comecam depois do que entrou sao largadas.
     pub fn prefill_img(&mut self, toks: &[u32], imgs: &[ImgCols], from: Option<usize>, sink: &mut dyn FnMut(usize, &[f32]) -> Res<()>) -> Res<(u32, PrefillStats)> {
+        self.prefill_with(toks, imgs, from, &mut |_, n, l| sink(n, l))
+    }
+
+    /// Como `prefill_img`, com o modelo no `sink`: no fim de cada bloco (`from = None`) o estado esta inteiro ate `n` e da
+    /// para guardar um retrato dele (`save_state_to`).
+    pub fn prefill_with(&mut self, toks: &[u32], imgs: &[ImgCols], from: Option<usize>, sink: &mut dyn FnMut(&Self, usize, &[f32]) -> Res<()>) -> Res<(u32, PrefillStats)> {
         if toks.is_empty() { return Err("prefill vazio".into()); }
         let end = self.tokens.len() + toks.len();
         for im in imgs {
@@ -280,7 +286,7 @@ impl<'g> Model<'g> {
         r
     }
 
-    fn prefill_in(&mut self, toks: &[u32], imgs: &[ImgCols], from: Option<usize>, sink: &mut dyn FnMut(usize, &[f32]) -> Res<()>) -> Res<(u32, PrefillStats)> {
+    fn prefill_in(&mut self, toks: &[u32], imgs: &[ImgCols], from: Option<usize>, sink: &mut dyn FnMut(&Self, usize, &[f32]) -> Res<()>) -> Res<(u32, PrefillStats)> {
         self.spec_settle()?;
         let t0 = Instant::now();
         self.head_stale.set(false);   // os logits que ficam sao os do prefill (cabeca cheia)
@@ -379,7 +385,7 @@ impl<'g> Model<'g> {
                     let n = 4.min(t - i);
                     fw.fast.gemv_t(s, hc.ty, hc.buf.ptr, Ws::at(&w.c, i * N_EMBD), N_EMBD, w.lg.ptr, rows, hc.cols, n).map_err(e)?;
                     let v = crate::download(s, &w.lg, n * rows).map_err(e)?;
-                    for j in 0..n { sink(pos0 + i + j, &v[j * rows..][..rows])?; }
+                    for j in 0..n { sink(self, pos0 + i + j, &v[j * rows..][..rows])?; }
                     i += n;
                 }
                 self.tick(&w, 9)?;
@@ -402,7 +408,7 @@ impl<'g> Model<'g> {
                 host += th.elapsed().as_secs_f64();
             }
             cur ^= 1;
-            if from.is_none() { sink(self.tokens.len(), &[])?; }
+            if from.is_none() { sink(self, self.tokens.len(), &[])?; }
         }
         self.fast.as_ref().unwrap().pf.get().unwrap().inb.set(Some(ins));
         let st = PrefillStats { tokens: toks.len(), chunk: w.t, secs: t0.elapsed().as_secs_f64(), ws_bytes: w.bytes(), host,

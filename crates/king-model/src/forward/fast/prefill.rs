@@ -93,7 +93,9 @@ fn moe_g(npair: usize) -> usize {
 /// hc_pre e o hc_post_norm (cabe com T >= 64: 8 KiB e 392 B por token de T arredondado para 64).
 struct Ws {
     t: usize,
-    r: DevBuf, xn: DevBuf, li: DevBuf, lo: DevBuf, inj: DevBuf, a: DevBuf, y: DevBuf, big: DevBuf, bb: DevBuf, ba: DevBuf, kn: DevBuf,
+    r: DevBuf, xn: DevBuf, li: DevBuf, lo: DevBuf, inj: DevBuf, a: DevBuf,
+    /// Escala da norma [T][4] que o post_norm grava no lugar do xn quando o hc_up fundido refaz o xn do R (`hck`).
+    hk: DevBuf, y: DevBuf, big: DevBuf, bb: DevBuf, ba: DevBuf, kn: DevBuf,
     logits_r: DevBuf, ids: DevBuf, wts: DevBuf, sgu: DevBuf, sh: DevBuf, moe: DevBuf, ffn: DevBuf, c: DevBuf, toks: DevBuf, pos: DevBuf,
     /// Linhas do `token_embd` do bloco, quando a tabela inteira nao esta na GPU (`FastW::tbl`).
     rows: DevBuf,
@@ -129,7 +131,7 @@ impl Ws {
             (Some([f32buf(mg)?, f32buf(mg)?, f32buf(np)?, f32buf(1)?, DevBuf::new(crate::mmq::y_bytes(N_EMBD, np)).map_err(e)?, f32buf(np * 2 * N_FF)?,
                    DevBuf::new(crate::mmq::y_bytes(N_FF, np)).map_err(e)?]), None)
         } else { (None, grp) };
-        Ok(Self { mmq, mgrp, grp, t, r: f32buf(t * R_LEN)?, xn: f32buf(t * R_LEN)?, li: f32buf(t * 260)?, lo: f32buf(t * 256)?, inj: f32buf(t * 4)?,
+        Ok(Self { mmq, mgrp, grp, t, r: f32buf(t * R_LEN)?, xn: f32buf(t * R_LEN)?, li: f32buf(t * 260)?, lo: f32buf(t * 256)?, inj: f32buf(t * 4)?, hk: f32buf(t * 4)?,
             a: f32buf(t * N_EMBD)?, y: f32buf(t * N_EMBD)?, big: f32buf(t * 20480)?, bb: f32buf(t * 8192)?, ba: f32buf(t * 64)?, kn: f32buf(t * 512)?,
             logits_r: f32buf(t * N_ROUTER)?, ids: f32buf(t * N_USED)?, wts: f32buf(t * N_USED)?, sgu: f32buf(t * 2 * N_FF)?, sh: f32buf(t * N_EMBD)?,
             moe: f32buf(t * N_EMBD)?, ffn: f32buf(t * N_EMBD)?, c: f32buf(t * N_EMBD)?, toks: f32buf(t)?, pos: f32buf(t)?, rows: DevBuf::new(t * EROW).map_err(e)?,
@@ -138,7 +140,7 @@ impl Ws {
     }
     /// Bytes que `new(t, qsa_ctx)` pede, sem alocar (o teste `ws_plan_matches` confere com `bytes`).
     fn plan(t: usize, qsa_ctx: Option<usize>) -> usize {
-        let mut f = t * (2 * R_LEN + 260 + 256 + 4 + 2 * N_EMBD + 20480 + 8192 + 64 + 512 + N_ROUTER + 2 * N_USED + 2 * N_FF + 4 * N_EMBD + 2) + 4 * 248320 + 4;
+        let mut f = t * (2 * R_LEN + 260 + 256 + 4 + 4 + 2 * N_EMBD + 20480 + 8192 + 64 + 512 + N_ROUTER + 2 * N_USED + 2 * N_FF + 4 * N_EMBD + 2) + 4 * 248320 + 4;
         if let Some(ctx) = qsa_ctx { f += t * (IXR + 512 + 128 + CLMAX + 1) + TS * ctx.div_ceil(4); }
         let mut b = t * EROW;
         let grp = std::env::var("QR_PF_GROUP").map_or(true, |v| v != "0");
@@ -155,7 +157,7 @@ impl Ws {
         4 * f + b
     }
     fn bytes(&self) -> usize {
-        let mut n = [&self.r, &self.xn, &self.li, &self.lo, &self.inj, &self.a, &self.y, &self.big, &self.bb, &self.ba, &self.kn, &self.logits_r, &self.ids,
+        let mut n = [&self.r, &self.xn, &self.li, &self.lo, &self.inj, &self.hk, &self.a, &self.y, &self.big, &self.bb, &self.ba, &self.kn, &self.logits_r, &self.ids,
             &self.wts, &self.sgu, &self.sh, &self.moe, &self.ffn, &self.c, &self.toks, &self.pos, &self.rows, &self.lg, &self.out].iter().map(|b| b.bytes).sum::<usize>();
         if let Some((a, b, c, d, f, g, _)) = &self.ix { n += a.bytes + b.bytes + c.bytes + d.bytes + f.bytes + g.bytes; }
         if let Some((a, b, c, d, f)) = &self.grp { n += a.bytes + b.bytes + c.bytes + d.bytes + f.bytes; }
@@ -401,6 +403,14 @@ impl<'g> Model<'g> {
         }
     }
 
+    /// Buffer onde o post_norm grava so a escala da norma (sem o xn f32) para o HC_MIX `hc`, ou 0: o xn quantizado vai
+    /// para o hc_down (`hcq`) e o unico outro leitor e o hc_up fundido, que o refaz do R. `QR_PF_HCK=0` desliga.
+    fn hck(&self, fw: &FastW, w: &Ws, hc: &FHc) -> u64 {
+        let mq = fw.pf.get().unwrap().mq.is_some() && w.mmq.is_some();
+        if mq && hc.fused && self.hcq(fw, w, &hc.down) != 0 && crate::mmq::Mmq::hc_fused(hc.up.ty, hc.up.rows) && hce_on()
+            && std::env::var("QR_PF_HCK").map_or(true, |v| v != "0") { w.hk.ptr } else { 0 }
+    }
+
     /// `pre`: o xn ja veio quantizado do post_norm (`hcq`).
     #[allow(clippy::too_many_arguments)]
     fn pmix(&self, fw: &FastW, w: &Ws, hc: &FHc, t: usize, normed: bool, out: u64, pre: bool) -> Res<()> {
@@ -415,7 +425,10 @@ impl<'g> Model<'g> {
             let (mq, (yq, _)) = (fw.pf.get().unwrap().mq.as_ref().unwrap(), w.mmq.as_ref().unwrap());
             if crate::mmq::Mmq::hc_fused(hc.up.ty, hc.up.rows) && hce_on() {
                 mq.quant(s, hc.up.ty, w.lo.ptr, 256, hc.up.cols, t, t, yq.ptr, None, 0).map_err(e)?;
-                mq.mm_hc(s, hc.up.ty, hc.up.buf.ptr, hc.up.rows, hc.up.cols, yq.ptr, t, w.xn.ptr, R_LEN, out, N_EMBD).map_err(e)?;
+                // normed && pre: o post_norm gravou o xn? (senao so a escala, e o xn sai do R)
+                let hk = if normed && pre { self.hck(fw, w, hc) } else { 0 };
+                let (xn, hk) = if hk != 0 { (w.r.ptr, (hk, hc.norm.ptr)) } else { (w.xn.ptr, (0, 0)) };
+                mq.mm_hc(s, hc.up.ty, hc.up.buf.ptr, hc.up.rows, hc.up.cols, yq.ptr, t, xn, R_LEN, out, N_EMBD, hk).map_err(e)?;
             } else {
                 let gate = Ws::at(&w.big, w.t * 12288);
                 self.pmm(fw, w, &hc.up, w.lo.ptr, 256, gate, t, hc.up.rows / 4)?;
@@ -494,7 +507,7 @@ impl<'g> Model<'g> {
             }
         }
         let q1 = self.hcq(fw, w, &lw.hc[1].down);
-        self.hcm.hc_post_norm_t(s, w.y.ptr, w.r.ptr, w.inj.ptr, lw.hc[1].norm.ptr, w.xn.ptr, q1, t).map_err(e)?;
+        self.hcm.hc_post_norm_t(s, w.y.ptr, w.r.ptr, w.inj.ptr, lw.hc[1].norm.ptr, w.xn.ptr, q1, self.hck(fw, w, &lw.hc[1]), t).map_err(e)?;
         self.pmix(fw, w, &lw.hc[1], t, true, w.a.ptr, q1 != 0)?;
         let rt = &lw.router;
         if rt.ty == GgmlType::F32 && rt.cols % 16 == 0 && std::env::var("QR_PF_SGEMM").map_or(true, |v| v != "0") {
@@ -554,7 +567,7 @@ impl<'g> Model<'g> {
         let sgate = w.logits_r.ptr + (N_EXPERT * 4) as u64;
         if il + 1 != self.ple_il {
             let q = self.hcq(fw, w, &next.down);
-            self.hcm.moe_post_norm_t(s, ed, w.wts.ptr, w.sh.ptr, sgate, N_ROUTER, w.r.ptr, w.inj.ptr, next.norm.ptr, w.xn.ptr, q, t).map_err(e)?;
+            self.hcm.moe_post_norm_t(s, ed, w.wts.ptr, w.sh.ptr, sgate, N_ROUTER, w.r.ptr, w.inj.ptr, next.norm.ptr, w.xn.ptr, q, self.hck(fw, w, next), t).map_err(e)?;
         }
         else {
             self.hcm.moe_out_t(s, ed, w.wts.ptr, w.sh.ptr, sgate, N_ROUTER, w.moe.ptr, w.ffn.ptr, t).map_err(e)?;

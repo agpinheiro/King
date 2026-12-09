@@ -31,6 +31,8 @@ pub fn widths(ty: GgmlType) -> &'static [usize] {
 /// (elementos por bloco ggml, elementos por unidade do repack)
 fn qk(ty: GgmlType) -> (usize, usize) { if ty == GgmlType::Q8_0 { (32, 64) } else { (256, 256) } }
 fn smem(j: usize) -> usize { (j + (j * 36).div_ceil(256) * 256 + MMQ_I * 76) * 4 }
+/// `_h` (hc_up fundido): o gate do tile passa pela memoria compartilhada, `HC_CS` (140) floats por coluna.
+fn smem_h(j: usize) -> usize { smem(j).max(j * 140 * 4) }
 
 /// Bytes do y quantizado de `ycols` colunas de `k` valores, com a folga lida pelo ultimo tile de colunas.
 pub fn y_bytes(k: usize, ycols: usize) -> usize { (k / 128 * ycols + 128) * YB }
@@ -65,7 +67,7 @@ impl Mmq {
                 for v in vs {
                     let n = format!("mmq_{}_{v}{j}", kname(ty).unwrap());
                     let func = m.function(&n)?;
-                    func.set_max_dynamic_smem(smem(j) as u32)?;
+                    func.set_max_dynamic_smem(if *v == "h" { smem_h(j) } else { smem(j) } as u32)?;
                     f.insert(n, func);
                 }
             }
@@ -132,23 +134,24 @@ impl Mmq {
 
     /// hc_up com o hc_pre fundido (`mmq_*_h*`, so Q6_K): o mesmo matmul do `mm` com perm4 = rows / 4, mas em vez do gate
     /// grava a[c*lda + e] = 1/4 sum_s xn[c*ldx + s*rows/4 + e] * sigmoid(gate[s][e]) (bit a bit igual ao `hc_pre_t`).
+    /// `hk` = (k [ncols][4], g [rows]) != 0: `xn` e o R e o xn sai como (R * k[c][s]) * g[s][e] (`kout` do post_norm).
     pub fn hc_fused(ty: GgmlType, rows: usize) -> bool { ty == GgmlType::Q6K && rows == 4 * 2048 }
     #[allow(clippy::too_many_arguments)]
     pub fn mm_hc(&self, s: &Stream, ty: GgmlType, w: u64, rows: usize, cols: usize, y: u64, ncols: usize, xn: u64, ldx: usize, a: u64,
-                 lda: usize) -> king_cuda::Result<()> {
+                 lda: usize, hk: (u64, u64)) -> king_cuda::Result<()> {
         assert!(Self::hc_fused(ty, rows) && cols % 256 == 0, "mm_hc: {ty:?} {rows}x{cols}");
         let j = pick_j(ty, ncols);
         let name = format!("mmq_{}_h{j}", kname(ty).unwrap());
         let func = *self.f.get(&name).ok_or_else(|| king_cuda::Error { code: -1, msg: format!("mmq: sem {name}") })?;
         let (qkb, uel) = qk(ty);
-        let cfg = Launch { grid: (ncols.div_ceil(j) as u32, (rows / MMQ_I) as u32, 1), block: (32, 8, 1), smem: smem(j) as u32 };
+        let cfg = Launch { grid: (ncols.div_ceil(j) as u32, (rows / MMQ_I) as u32, 1), block: (32, 8, 1), smem: smem_h(j) as u32 };
         let (mut w, mut mb, mut y, mut dst, mut ldd, mut rows_, mut ur, mut nkb, mut nc, mut yc) =
             (w, 0i64, y, 0u64, 0i32, rows as i32, (cols / uel) as i32, (cols / qkb) as i32, ncols as i32, ncols as i32);
         let (mut gid, mut gcl, mut ngp, mut cmap, mut tmp, mut p4) = (0u64, 0u64, 0u64, 0u64, 0u64, (rows / 4) as i32);
-        let (mut xn, mut ldx, mut a, mut lda) = (xn, ldx as i32, a, lda as i32);
-        // SAFETY: mmq_<ty>_h<J>(w, mat_bytes, y, dst, ldd, rows, u_row, nkb, ncols, ycols, gid, gcl, ngp, cmap, tmp, perm4, xn, ldx, ha, lda).
+        let (mut xn, mut ldx, mut a, mut lda, mut hk, mut hg) = (xn, ldx as i32, a, lda as i32, hk.0, hk.1);
+        // SAFETY: mmq_<ty>_h<J>(w, mat_bytes, y, dst, ldd, rows, u_row, nkb, ncols, ycols, gid, gcl, ngp, cmap, tmp, perm4, xn, ldx, ha, lda, hk, hg).
         unsafe { s.launch(func, cfg, &mut [arg!(w), arg!(mb), arg!(y), arg!(dst), arg!(ldd), arg!(rows_), arg!(ur), arg!(nkb), arg!(nc), arg!(yc),
-                                           arg!(gid), arg!(gcl), arg!(ngp), arg!(cmap), arg!(tmp), arg!(p4), arg!(xn), arg!(ldx), arg!(a), arg!(lda)]) }
+                                           arg!(gid), arg!(gcl), arg!(ngp), arg!(cmap), arg!(tmp), arg!(p4), arg!(xn), arg!(ldx), arg!(a), arg!(lda), arg!(hk), arg!(hg)]) }
     }
 
     /// Ordena os `npair` pares (ids de expert, 256 experts) por expert em `gcol` [npair] (colunas compactas) e monta os
@@ -232,6 +235,50 @@ mod tests {
                     eprintln!("{ty:?} ncols {ncols} J {j} split {split}: rel {e:.2e}");
                     assert!(e < 2e-2, "{ty:?} ncols {ncols} J {j} split {split}: rel {e}");
                 }
+            }
+        }
+    }
+
+    /// `mm_hc` (hc_up com o hc_pre no fim) contra o `mm` que grava o gate (perm4) e o hc_pre na CPU, com tiles de coluna
+    /// cheios e pela metade.
+    #[test]
+    fn mm_hc_matches_gate_then_pre() {
+        let d = Device::new().unwrap();
+        let s = Stream::new().unwrap();
+        let mq = Mmq::new(d.attr(king_cuda::ATTR_SM_COUNT).unwrap() as usize).unwrap();
+        let mut r = Rng(4242);
+        let (ty, rows, cols) = (GgmlType::Q6K, 4 * 2048, 256);
+        let w = upload(&s, &repack(ty, &rand_mat(ty, rows, cols, &mut r), rows, cols).unwrap()).unwrap();
+        for &nc in &[37usize, 130, 300] {
+            let x: Vec<f32> = (0..nc * cols).map(|_| r.f()).collect();
+            let xn: Vec<f32> = (0..nc * rows).map(|_| r.f()).collect();
+            let (xb, xnb) = (upload(&s, &x).unwrap(), upload(&s, &xn).unwrap());
+            let y = DevBuf::new(y_bytes(cols, nc)).unwrap();
+            let (gate, a) = (DevBuf::new(nc * rows * 4).unwrap(), DevBuf::new(nc * 2048 * 4).unwrap());
+            mq.quant(&s, ty, xb.ptr, cols, cols, nc, nc, y.ptr, None, 0).unwrap();
+            mq.mm(&s, ty, w.ptr, rows, cols, y.ptr, nc, gate.ptr, rows, rows / 4, (0, 0)).unwrap();
+            let g = download(&s, &gate, nc * rows).unwrap();
+            // modo k: xn = (R * k) * gamma, com o R no lugar do xn
+            let (k, gm): (Vec<f32>, Vec<f32>) = ((0..nc * 4).map(|_| 0.5 + r.f().abs()).collect(), (0..rows).map(|_| r.f()).collect());
+            let (kb, gb) = (upload(&s, &k).unwrap(), upload(&s, &gm).unwrap());
+            for km in [false, true] {
+                s.memset(&a, 0xff).unwrap();
+                mq.mm_hc(&s, ty, w.ptr, rows, cols, y.ptr, nc, xnb.ptr, rows, a.ptr, 2048, if km { (kb.ptr, gb.ptr) } else { (0, 0) }).unwrap();
+                let got = download(&s, &a, nc * 2048).unwrap();
+                let mut mx = 0f32;
+                for c in 0..nc {
+                    for e in 0..2048 {
+                        let mut acc = 0f32;
+                        for sx in 0..4 {
+                            let i = c * rows + sx * 2048 + e;
+                            let x = if km { xn[i] * k[c * 4 + sx] * gm[sx * 2048 + e] } else { xn[i] };
+                            acc = x.mul_add(1.0 / (1.0 + (-g[i]).exp()), acc);
+                        }
+                        mx = mx.max((got[c * 2048 + e] - 0.25 * acc).abs());
+                    }
+                }
+                eprintln!("mm_hc ncols {nc} k {km}: max|d| {mx:.2e}");
+                assert!(mx < 1e-5, "mm_hc ncols {nc} k {km}: max|d| {mx}");
             }
         }
     }

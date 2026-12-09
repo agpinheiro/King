@@ -139,17 +139,19 @@ impl HcMoe {
     }
     /// `yq` != 0: xn tambem sai quantizado (block_q8_1_mmq D4, `t` colunas) para o MMQ do hc_down.
     #[allow(clippy::too_many_arguments)]
-    pub fn hc_post_norm_t(&self, s: &Stream, y: u64, r: u64, inject: u64, gamma: u64, xn: u64, yq: u64, t: usize) -> Result<()> {
-        let (mut y, mut r, mut i, mut g, mut x, mut eps, mut yq, mut yc) = (y, r, inject, gamma, xn, RMS_EPS, yq, t as i32);
-        let (mut sy, mut sr, mut si, mut sx) = (N_EMBD as i32, (HC * N_EMBD) as i32, 4i32, (HC * N_EMBD) as i32);
-        unsafe { s.launch(self.post_norm_t, Self::cfg_t(HC as u32, t, 256), &mut [arg!(y), arg!(r), arg!(i), arg!(g), arg!(x), arg!(eps), arg!(sy), arg!(sr), arg!(si), arg!(sx), arg!(yq), arg!(yc)]) }
-    }
-    /// `ssg` = stride (f32) do `sgate` entre colunas; `yq` como no `hc_post_norm_t`.
+    /// `kout` != 0: grava a escala k [t][4] da norma em vez do xn (o hc_up fundido refaz o xn do R; ver `Mmq::mm_hc`).
     #[allow(clippy::too_many_arguments)]
-    pub fn moe_post_norm_t(&self, s: &Stream, down: u64, wts: u64, shexp: u64, sgate: u64, ssg: usize, r: u64, inject: u64, gamma: u64, xn: u64, yq: u64, t: usize) -> Result<()> {
-        let (mut d, mut w, mut sh, mut sg, mut r, mut i, mut g, mut x, mut eps) = (down, wts, shexp, sgate, r, inject, gamma, xn, RMS_EPS);
+    pub fn hc_post_norm_t(&self, s: &Stream, y: u64, r: u64, inject: u64, gamma: u64, xn: u64, yq: u64, kout: u64, t: usize) -> Result<()> {
+        let (mut y, mut r, mut i, mut g, mut x, mut eps, mut yq, mut yc, mut ko) = (y, r, inject, gamma, xn, RMS_EPS, yq, t as i32, kout);
+        let (mut sy, mut sr, mut si, mut sx) = (N_EMBD as i32, (HC * N_EMBD) as i32, 4i32, (HC * N_EMBD) as i32);
+        unsafe { s.launch(self.post_norm_t, Self::cfg_t(HC as u32, t, 256), &mut [arg!(y), arg!(r), arg!(i), arg!(g), arg!(x), arg!(eps), arg!(sy), arg!(sr), arg!(si), arg!(sx), arg!(yq), arg!(yc), arg!(ko)]) }
+    }
+    /// `ssg` = stride (f32) do `sgate` entre colunas; `yq` e `kout` como no `hc_post_norm_t`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_post_norm_t(&self, s: &Stream, down: u64, wts: u64, shexp: u64, sgate: u64, ssg: usize, r: u64, inject: u64, gamma: u64, xn: u64, yq: u64, kout: u64, t: usize) -> Result<()> {
+        let (mut d, mut w, mut sh, mut sg, mut r, mut i, mut g, mut x, mut eps, mut ko) = (down, wts, shexp, sgate, r, inject, gamma, xn, RMS_EPS, kout);
         let (mut ssg, mut sr, mut si, mut sx, mut yq, mut yc) = (ssg as i32, (HC * N_EMBD) as i32, 4i32, (HC * N_EMBD) as i32, yq, t as i32);
-        unsafe { s.launch(self.moe_pn_t, Self::cfg_t(HC as u32, t, 256), &mut [arg!(d), arg!(w), arg!(sh), arg!(sg), arg!(r), arg!(i), arg!(g), arg!(x), arg!(eps), arg!(ssg), arg!(sr), arg!(si), arg!(sx), arg!(yq), arg!(yc)]) }
+        unsafe { s.launch(self.moe_pn_t, Self::cfg_t(HC as u32, t, 256), &mut [arg!(d), arg!(w), arg!(sh), arg!(sg), arg!(r), arg!(i), arg!(g), arg!(x), arg!(eps), arg!(ssg), arg!(sr), arg!(si), arg!(sx), arg!(yq), arg!(yc), arg!(ko)]) }
     }
     pub fn moe_route_t(&self, s: &Stream, logits: u64, ids: u64, wts: u64, t: usize) -> Result<()> {
         let (mut l, mut i, mut w, mut sl, mut si, mut sw) = (logits, ids, wts, N_ROUTER as i32, N_USED as i32, N_USED as i32);

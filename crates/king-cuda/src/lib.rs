@@ -24,6 +24,7 @@ unsafe extern "system" {
     fn cuModuleLoadData(m: *mut Ptr, image: *const c_void) -> Res;
     fn cuModuleUnload(m: Ptr) -> Res;
     fn cuModuleGetFunction(f: *mut Ptr, m: Ptr, name: *const c_char) -> Res;
+    fn cuModuleGetGlobal_v2(dptr: *mut u64, bytes: *mut usize, m: Ptr, name: *const c_char) -> Res;
     fn cuFuncSetAttribute(f: Ptr, attr: c_int, value: c_int) -> Res;
     fn cuLaunchKernel(f: Ptr, gx: c_uint, gy: c_uint, gz: c_uint, bx: c_uint, by: c_uint, bz: c_uint,
                       smem: c_uint, s: Ptr, params: *mut *mut c_void, extra: *mut *mut c_void) -> Res;
@@ -139,6 +140,13 @@ impl Module {
         let mut f = ptr::null_mut();
         unsafe { ck(cuModuleGetFunction(&mut f, self.0, c.as_ptr()))?; }
         Ok(Function(f))
+    }
+    /// Endereco de dispositivo e tamanho de uma variavel `__device__` do modulo.
+    pub fn global(&self, name: &str) -> Result<(u64, usize)> {
+        let c = std::ffi::CString::new(name).unwrap();
+        let (mut p, mut n) = (0u64, 0usize);
+        unsafe { ck(cuModuleGetGlobal_v2(&mut p, &mut n, self.0, c.as_ptr()))?; }
+        Ok((p, n))
     }
 }
 impl Drop for Module { fn drop(&mut self) { unsafe { cuModuleUnload(self.0); } } }

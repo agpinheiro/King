@@ -9,6 +9,11 @@
 #define NKV 2
 #define NROT 64
 
+// Imagens (M-RoPE): o texto depois delas gira na posicao `celula - g_rdel` (o host grava, Model::rope_sync); as colunas
+// do prefill com imagem trazem (t, y, x) proprias em `r4`. O par p gira com a componente p % 3 (IMROPE [11, 11, 10]).
+__device__ unsigned g_rdel;
+__device__ __forceinline__ float rope_pos(unsigned pos, const unsigned* r4, int p) { return r4 ? (float)r4[p % 3] : (float)(pos - g_rdel); }
+
 // Soma de bloco (256 threads); `sm` com >= 8 floats. Devolve a soma a todas as threads.
 __device__ float block_sum(float v, float* sm) {
     for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
@@ -26,7 +31,7 @@ __device__ float block_sum(float v, float* sm) {
 __device__ void attn_prep_b(const float* qfull, const float* kraw, const float* vraw,
                                      const float* qw, const float* kw, unsigned pos, float base, float eps,
                                      __half* kc, __half* vc, unsigned max_ctx,
-                                     float* q_normed, float* q_rope, float* k_normed, const unsigned* posp, int kvm) {
+                                     float* q_normed, float* q_rope, float* k_normed, const unsigned* posp, int kvm, const unsigned* r4) {
     __shared__ float sm[8], y[HD], z[HD];
     if (posp) pos = *posp;                     // posicao vinda de um escalar de dispositivo (CUDA graph)
     int b = blockIdx.x, t = threadIdx.x, lane = t & 31, warp = t >> 5;
@@ -51,13 +56,13 @@ __device__ void attn_prep_b(const float* qfull, const float* kraw, const float* 
     nrm[t] = y[t];
     float o = y[t];
     if (t < NROT / 2) {
-        float th = (float)pos * powf(base, -(float)t / (NROT / 2));
+        float th = rope_pos(pos, r4, t) * powf(base, -(float)t / (NROT / 2));
         float s, c;
         sincosf(th, &s, &c);
         o = y[t] * c - y[t + NROT / 2] * s;
     } else if (t < NROT) {
         int p = t - NROT / 2;
-        float th = (float)pos * powf(base, -(float)p / (NROT / 2));
+        float th = rope_pos(pos, r4, p) * powf(base, -(float)p / (NROT / 2));
         float s, c;
         sincosf(th, &s, &c);
         o = y[p] * s + y[t] * c;
@@ -149,17 +154,19 @@ extern "C" __global__ void attn_prep(const float* qfull, const float* kraw, cons
                                      const float* qw, const float* kw, unsigned pos, float base, float eps,
                                      __half* kc, __half* vc, unsigned max_ctx,
                                      float* q_normed, float* q_rope, float* k_normed, const unsigned* posp, int kvm) {
-    attn_prep_b(qfull, kraw, vraw, qw, kw, pos, base, eps, kc, vc, max_ctx, q_normed, q_rope, k_normed, posp, kvm); }
+    attn_prep_b(qfull, kraw, vraw, qw, kw, pos, base, eps, kc, vc, max_ctx, q_normed, q_rope, k_normed, posp, kvm, nullptr); }
 extern "C" __global__ void attn_decode(const float* q, const float* qfull, const __half* kc, const __half* vc,
                                        unsigned max_ctx, unsigned n, float scale,
                                        float* pregate, float* gated, int emu, const unsigned* posp, int kvm) {
     attn_decode_b(q, qfull, kc, vc, max_ctx, n, scale, pregate, gated, emu, posp, kvm); }
 // Token t = gridDim.y: qkv com stride 9216 (q 8192 | k 512 | v 512), posicao em posp[t], saidas por token.
+// rp: (t, y, x, -) do rope por token ([T][4]) ou nulo (posp - g_rdel).
 extern "C" __global__ void attn_prep_t(const float* qkv, const float* qw, const float* kw, float base, float eps,
                                        __half* kc, __half* vc, unsigned max_ctx,
-                                       float* q_normed, float* q_rope, float* k_normed, const unsigned* posp, int kvm) {
+                                       float* q_normed, float* q_rope, float* k_normed, const unsigned* posp, int kvm, const unsigned* rp) {
     const size_t b = blockIdx.y; const float* x = qkv + b * 9216;
-    attn_prep_b(x, x + 8192, x + 8704, qw, kw, 0, base, eps, kc, vc, max_ctx, q_normed + b * 4096, q_rope + b * 4096, k_normed + b * 512, posp + b, kvm); }
+    attn_prep_b(x, x + 8192, x + 8704, qw, kw, 0, base, eps, kc, vc, max_ctx, q_normed + b * 4096, q_rope + b * 4096, k_normed + b * 512, posp + b, kvm,
+                rp ? rp + 4 * b : nullptr); }
 extern "C" __global__ void attn_decode_t(const float* q, const float* qkv, const __half* kc, const __half* vc,
                                          unsigned max_ctx, float scale, float* pregate, float* gated, int emu, const unsigned* posp, int kvm) {
     const size_t b = blockIdx.y;

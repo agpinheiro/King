@@ -12,7 +12,7 @@ use std::cmp::Reverse;
 use std::ops::Range;
 
 mod chat;
-pub use chat::{Effort, Message, Prompt, Role, ToolCall, format_chat};
+pub use chat::{Effort, IMAGE, Message, Prompt, Role, ToolCall, format_chat};
 
 // token_type do GGUF (enum llama_token_type)
 const TYPE_UNKNOWN: i32 = 2;

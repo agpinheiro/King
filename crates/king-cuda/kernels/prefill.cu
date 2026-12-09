@@ -36,11 +36,12 @@ __device__ __forceinline__ float ix_row(const u8* rw, const float* x, int lane) 
     }
     return wsum(acc);
 }
-__device__ __forceinline__ void ix_norm_rope(float v[4], const float* w, int p0, int lane) {
+// r4: (t, y, x) do rope (imagens, M-RoPE: o par p gira com a componente p % 3) ou nulo (p0)
+__device__ __forceinline__ void ix_norm_rope(float v[4], const float* w, int p0, int lane, const unsigned* r4) {
     const float r = rsqrtf(wsum(v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3]) * (1.f / 128.f) + 1e-6f);
 #pragma unroll
     for (int i = 0; i < 4; i++) v[i] *= r * __ldcg(w + lane + 32 * i);
-    float sn, cs; sincosf((float)p0 * powf(1e7f, -(float)lane * (1.f / 32.f)), &sn, &cs);
+    float sn, cs; sincosf((r4 ? (float)r4[lane % 3] : (float)p0) * powf(1e7f, -(float)lane * (1.f / 32.f)), &sn, &cs);
     const float a = v[0], b = v[1]; v[0] = a * cs - b * sn; v[1] = a * sn + b * cs;
 }
 
@@ -55,13 +56,14 @@ extern "C" __global__ void __launch_bounds__(512) pf_ix_proj(const u8* W, const 
 }
 
 // q normado/rodado das 4 cabecas (qi [T][512]) e k_raw arredondado a f16 (kr [T][128]). grid T, 160 threads.
-extern "C" __global__ void pf_ix_qk(const float* IX, const float* nw, const unsigned* posp, float* qi, float* kr) {
+// rp: posicoes do rope [T][4] (com imagens) ou nulo (posp).
+extern "C" __global__ void pf_ix_qk(const float* IX, const float* nw, const unsigned* posp, float* qi, float* kr, const unsigned* rp) {
     const int t = blockIdx.x, wid = threadIdx.x >> 5, lane = threadIdx.x & 31, pos = (int)posp[t];
     const float* ix = IX + (size_t)t * IXR;
     if (wid < 4) { float v[4];
 #pragma unroll
         for (int i = 0; i < 4; i++) v[i] = ix[wid * 128 + lane + 32 * i];
-        ix_norm_rope(v, nw, pos, lane);
+        ix_norm_rope(v, nw, pos, lane, rp ? rp + 4 * t : nullptr);
 #pragma unroll
         for (int i = 0; i < 4; i++) qi[(size_t)t * 512 + wid * 128 + lane + 32 * i] = v[i]; }
     else for (int i = 0; i < 4; i++) kr[(size_t)t * 128 + lane + 32 * i] = h2f(ix[512 + lane + 32 * i]);
@@ -69,7 +71,8 @@ extern "C" __global__ void pf_ix_qk(const float* IX, const float* nw, const unsi
 
 // Pools que fecham no lote (posicoes pos0..pos0+T-1 com pos & 3 == 3): um warp por pool; membros anteriores a pos0 vem
 // do anel (estado de antes do lote). grid npool, 32 threads; o pool k fecha na posicao pf + 4k.
-extern "C" __global__ void pf_ix_pool(const float* kr, const float* nw, float* ring, int pos0, int pf) {
+// rp: posicoes do rope da celula pos0 em diante (rp[4 (c - pos0)], c >= pos0 - 3) ou nulo (a celula).
+extern "C" __global__ void pf_ix_pool(const float* kr, const float* nw, float* ring, int pos0, int pf, const unsigned* rp) {
     const int lane = threadIdx.x, pos = pf + 4 * blockIdx.x;
     __half* PK = (__half*)(ring + 512);
     const float* r[4];
@@ -78,7 +81,7 @@ extern "C" __global__ void pf_ix_pool(const float* kr, const float* nw, float* r
     float v[4];
 #pragma unroll
     for (int i = 0; i < 4; i++) { const int d = lane + 32 * i; v[i] = (((r[0][d] + r[1][d]) + r[2][d]) + r[3][d]) * 0.25f; }
-    ix_norm_rope(v, nw + 128, pos - 3, lane);
+    ix_norm_rope(v, nw + 128, pos - 3, lane, rp ? rp + 4 * (pos - 3 - pos0) : nullptr);
     for (int i = 0; i < 4; i++) PK[(size_t)(pos >> 2) * 128 + lane + 32 * i] = __float2half(v[i]);
 }
 
@@ -650,3 +653,12 @@ extern "C" __global__ void __launch_bounds__(256) pf_sgemm_nt(const float* __res
 extern "C" __global__ void __launch_bounds__(256) pf_sgemm_bf16(const unsigned short* __restrict__ W, int ldw, int M, const float* __restrict__ X, int ldx,
                                                                 int N, int K, float* __restrict__ Y, int ldy) {
     sgemm_nt<true>(W, ldw, M, X, ldx, N, K, Y, ldy); }
+
+// Imagens: as colunas [0, n) do R (R_LEN = 4 x 2048 por coluna) recebem as linhas de `emb` ([n][2048] f32, a saida do
+// projetor da visao) nos 4 fluxos do HC, como o embedding de um token. grid n, 256 threads.
+extern "C" __global__ void pf_vis_put(float* R, const float* emb) {
+    const size_t c = blockIdx.x;
+    for (int d = threadIdx.x; d < 2048; d += 256) { const float v = emb[c * 2048 + d];
+#pragma unroll
+        for (int s = 0; s < 4; s++) R[c * 8192 + s * 2048 + d] = v; }
+}

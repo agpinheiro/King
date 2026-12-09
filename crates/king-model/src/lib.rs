@@ -12,6 +12,7 @@ pub mod sampler;
 pub mod spec;
 pub mod dflash;
 pub mod spec_df;
+pub mod vision;
 
 use king_cuda::{DevBuf, Stream};
 

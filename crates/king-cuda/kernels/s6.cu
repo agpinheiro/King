@@ -40,6 +40,9 @@
 
 typedef unsigned long long u64;
 typedef long long s64;
+// Imagens (M-RoPE): os tokens do decode/verificacao sao sempre texto, e o texto depois de uma imagem gira na posicao
+// `celula - g_rdel` (o host grava, Model::rope_sync). 0 sem imagem.
+__device__ unsigned g_rdel;
 
 #define NWK 64         // donos (fixo, veja o layout acima); o numero de SMs e C.nsm
 #define NSM_MIN 65     // s6.rs: NSM_MIN
@@ -557,7 +560,7 @@ __device__ __noinline__ void attn_gqa_part(const float* GQ8, const float* qw, co
     for (int e = tid; e < 2048; e += NT) q8[e] *= mz[24 + (e >> 8)] * __ldcg(qw + (e & 255));   // rms_norm * ganho, como qn
     __syncthreads();
     if (tid < 256) {   // IMROPE de texto, igual ao caminho curto, nas 8 cabecas
-        const int p = tid & 31; float* q = q8 + (tid >> 5) * 256; float sn, cs; sincosf((float)pos * powf(1e7f, -(float)p * (1.f / 32.f)), &sn, &cs);
+        const int p = tid & 31; float* q = q8 + (tid >> 5) * 256; float sn, cs; sincosf((float)(pos - (int)g_rdel) * powf(1e7f, -(float)p * (1.f / 32.f)), &sn, &cs);
         const float q0 = q[p], q1 = q[p + 32]; q[p] = q0 * cs - q1 * sn; q[p + 32] = q0 * sn + q1 * cs;
     }
     __syncthreads();
@@ -793,7 +796,7 @@ __device__ __forceinline__ void ix_norm_rope(float v[4], const float* w, int p0,
     const float r = rsqrtf(wsum(v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3]) * (1.f / 128.f) + 1e-6f);
 #pragma unroll
     for (int i = 0; i < 4; i++) v[i] *= r * __ldcg(w + lane + 32 * i);
-    float sn, cs; sincosf((float)p0 * powf(1e7f, -(float)lane * (1.f / 32.f)), &sn, &cs);
+    float sn, cs; sincosf((float)(p0 - (int)g_rdel) * powf(1e7f, -(float)lane * (1.f / 32.f)), &sn, &cs);
     const float a = v[0], b = v[1]; v[0] = a * cs - b * sn; v[1] = a * sn + b * cs;
 }
 // pooled de um pool fechado: media dos 4 k_raw (em ordem), norma, rope na posicao p0 do 1o membro
@@ -1689,7 +1692,7 @@ __device__ __forceinline__ void s6_body(const Cfg& C) {
                     if (tid < 256) { qn[tid] *= sc[RQ] * gq; x64[tid] *= sc[RQ + 1] * gk; }   // rms_norm * ganho, q e k novo
                     __syncthreads();
                     if (tid < 32) {   // IMROPE de texto: o par p gira (x[p], x[p+32]) com theta = pos * base^(-p/32)
-                        float sn, cs; sincosf((float)pos * powf(1e7f, -(float)tid * (1.f / 32.f)), &sn, &cs);
+                        float sn, cs; sincosf((float)(pos - g_rdel) * powf(1e7f, -(float)tid * (1.f / 32.f)), &sn, &cs);
                         const float q0 = qn[tid], q1 = qn[tid + 32], k0 = x64[tid], k1 = x64[tid + 32];
                         qn[tid] = q0 * cs - q1 * sn; qn[tid + 32] = q0 * sn + q1 * cs; x64[tid] = k0 * cs - k1 * sn; x64[tid + 32] = k0 * sn + k1 * cs;
                     }
@@ -1950,7 +1953,7 @@ __device__ __forceinline__ void s6_body(const Cfg& C) {
                             S[i] *= bm[2 * j] * __ldcg(gqp + d); S[2048 + i] *= bm[2 * j + 1] * __ldcg(gkp + d); }
                         __syncthreads();
                         for (int i = tid; i < NC * 32; i += NT) { const int j = i >> 5, p = i & 31; const u32 pj = pos + j;
-                            float sn, cs; sincosf((float)pj * powf(1e7f, -(float)p * (1.f / 32.f)), &sn, &cs);
+                            float sn, cs; sincosf((float)(pj - g_rdel) * powf(1e7f, -(float)p * (1.f / 32.f)), &sn, &cs);
                             float* q = S + j * 256; float* k = S + 2048 + j * 256;
                             const float q0 = q[p], q1 = q[p + 32], k0 = k[p], k1 = k[p + 32];
                             q[p] = q0 * cs - q1 * sn; q[p + 32] = q0 * sn + q1 * cs; k[p] = k0 * cs - k1 * sn; k[p + 32] = k0 * sn + k1 * cs; }

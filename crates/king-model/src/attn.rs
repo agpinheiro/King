@@ -109,14 +109,20 @@ impl Attn {
 
     /// `prep` de `t` tokens (F6b): `qkv` [t][9216] (q 8192 | k 512 | v 512), posicoes em `posp[t]`; `out` com q_normed/q_rope
     /// [t][4096] e k_normed [t][512] em sequencia (ponteiros dados). Os K/V de cada token vao para o cache na sua posicao.
-    pub fn prep_t(&self, s: &Stream, qkv: u64, qw: &DevBuf, kw: &DevBuf, posp: u64, kv: &KvCache, qn: u64, qr: u64, kn: u64, t: usize) -> Result<()> {
+    /// `rp`: posicoes do rope [t][4] (t, y, x, 0) com imagens (M-RoPE), ou 0 (a celula - `g_rdel`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn prep_t(&self, s: &Stream, qkv: u64, qw: &DevBuf, kw: &DevBuf, posp: u64, kv: &KvCache, qn: u64, qr: u64, kn: u64, t: usize, rp: u64) -> Result<()> {
+        let mut rp = rp;
         let (mut x, mut qwp, mut kwp, mut base, mut eps, mut mc) = (qkv, qw.ptr, kw.ptr, ROPE_BASE, RMS_EPS, kv.max_ctx as u32);
         let (mut kc, mut vc, mut qn, mut qr, mut kn, mut pd, mut kvm) = (kv.k.ptr, kv.v.ptr, qn, qr, kn, posp, kv.kvm());
         unsafe {
             s.launch(self.prep_t, Launch { grid: ((N_HEAD + 2 * N_KV) as u32, t as u32, 1), block: (256, 1, 1), smem: 0 },
-                &mut [arg!(x), arg!(qwp), arg!(kwp), arg!(base), arg!(eps), arg!(kc), arg!(vc), arg!(mc), arg!(qn), arg!(qr), arg!(kn), arg!(pd), arg!(kvm)])
+                &mut [arg!(x), arg!(qwp), arg!(kwp), arg!(base), arg!(eps), arg!(kc), arg!(vc), arg!(mc), arg!(qn), arg!(qr), arg!(kn), arg!(pd), arg!(kvm), arg!(rp)])
         }
     }
+
+    /// Endereco do `g_rdel` do modulo (u32: o rope do decode usa a celula - g_rdel; imagens antes encurtam o texto).
+    pub fn rdel_ptr(&self) -> Result<u64> { Ok(self._m.global("g_rdel")?.0) }
 
     /// `decode` de `t` tokens (F6b), cada um sobre as celulas `0..=posp[t]` (o K/V dos anteriores do lote ja esta no cache).
     pub fn decode_t(&self, s: &Stream, q: u64, qkv: u64, kv: &KvCache, posp: u64, pregate: u64, gated: u64, t: usize) -> Result<()> {

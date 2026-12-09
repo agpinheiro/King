@@ -12,7 +12,7 @@
 //! QR_S6_PROF_FROM=N: so as posicoes >= N), QR_S6_NSM=n (usa so n SMs, NSM_MIN <= n <= os do dispositivo: teste do layout
 //! de placas menores; abaixo de NSM_MIN o decode vai pelo graph).
 use super::*;
-use king_cuda::Module;
+use king_cuda::{Module, PinnedBuf};
 
 mod head;
 use head::HeadScr;
@@ -171,6 +171,9 @@ pub(super) fn pick_layout(dev: &king_cuda::Device) -> Res<Result<Layout, String>
 pub(super) struct S6 { _m: Module, f: Function, fl: Function, fi: Function, fpool: Function, pub(super) qsa: bool,
                       /// Por camada: (linhas BF16, normas, anel + pooled) do indexer QSA (para o prefill em lote).
                       pub(super) ix: Vec<Option<[u64; 3]>>, lp: DevBuf, acc: DevBuf, ctr0: DevBuf, err: DevBuf, scr: DevBuf, dbg: DevBuf, tl: Option<DevBuf>, _cols: Vec<DevBuf>,
+                      /// Copias por colunas (so o decode e a verificacao leem), o espelho delas em RAM pinned (feito no primeiro
+                      /// `lend`) e se o prefill as pegou emprestadas (`restore` antes do proximo uso)
+                      cb: DevBuf, mirror: RefCell<Option<PinnedBuf>>, lent: Cell<bool>,
                       /// Cabeca com triagem (`s6/head.rs`); None = `QR_HEAD=full` ou sem espaco na smem
                       hs: Option<HeadScr>,
                       epoch: Cell<u32>, flags: i32, eps: f32, max_ctx: u32, nht: u32, ly: Layout,
@@ -196,6 +199,32 @@ fn col_tile(out: &mut [u8], src: &[u8], nb: usize, lane: impl Fn(usize) -> Optio
     }
 }
 
+impl S6 {
+    /// Empresta as copias por colunas (base, bytes) ao workspace do prefill; ficam invalidas ate `restore`. Na primeira vez
+    /// guarda o espelho delas em RAM pinned.
+    pub(super) fn lend(&self, s: &Stream) -> Res<(u64, usize)> {
+        self.mirror(s)?;
+        self.lent.set(true);
+        Ok((self.cb.ptr, self.cb.bytes))
+    }
+    /// Monta o espelho das copias em RAM pinned, se ainda nao existe (~1 s: fixar 560 MiB custa caro).
+    pub(super) fn mirror(&self, s: &Stream) -> Res<()> {
+        if self.mirror.borrow().is_some() { return Ok(()); }
+        assert!(!self.lent.get());
+        let mut h = PinnedBuf::new(self.cb.bytes).map_err(e)?;
+        s.copy_dtoh(h.as_mut_slice(), &self.cb).map_err(e)?;
+        s.sync().map_err(e)?;
+        *self.mirror.borrow_mut() = Some(h);
+        Ok(())
+    }
+    pub(super) fn lend_bytes(&self) -> usize { self.cb.bytes }
+    /// Devolve as copias (do espelho, no stream: o proximo lancamento ja as ve) se o prefill as pegou.
+    fn restore(&self, s: &Stream) -> Res<()> {
+        if self.lent.replace(false) { s.copy_htod(&self.cb, self.mirror.borrow().as_ref().unwrap().as_slice()).map_err(e)?; }
+        Ok(())
+    }
+}
+
 impl<'g> Model<'g> {
     fn q8raw(&self, name: &str, cols: usize, rows: usize) -> Res<&'g [u8]> {
         let t = self.g.tensor(name).ok_or(format!("{name} ausente"))?;
@@ -203,23 +232,23 @@ impl<'g> Model<'g> {
         Ok(t.data)
     }
     /// hc_down por colunas: por SM, 33 tiles; lane pc = t * 32 + lane -> linha pc / 4, stream pc % 4 (bloco s * 64 + sm).
-    fn s6_hcd(&self, name: &str, rows: usize) -> Res<DevBuf> {
+    fn s6_hcd(&self, name: &str, rows: usize) -> Res<Vec<u8>> {
         let src = self.q8raw(name, R_LEN, rows)?;
         let mut v = vec![0u8; NWK * HCD];
         for eb in 0..NWK { for t in 0..33 {
             col_tile(&mut v[eb * HCD + t * TC8..][..TC8], src, 256, |l| { let pc = t * 32 + l; (pc >> 2 < rows).then_some((pc >> 2, (pc & 3) * 64 + eb)) });
         } }
-        upload(&self.s, &v).map_err(e)
+        Ok(v)
     }
     /// Saida do misturador ([4096 -> 2048]) por colunas: por SM, as 64 colunas a partir do bloco `cb0(sm)`; tile 2t + k =
     /// linhas [32t, 32t + 32) do bloco k.
-    fn s6_ocols(&self, name: &str, cb0: impl Fn(usize) -> usize) -> Res<DevBuf> {
+    fn s6_ocols(&self, name: &str, cb0: impl Fn(usize) -> usize) -> Res<Vec<u8>> {
         let src = self.q8raw(name, 4096, N_EMBD)?;
         let mut v = vec![0u8; NWK * 128 * TC8];
         for eb in 0..NWK { for t in 0..64 { for k in 0..2 {
             col_tile(&mut v[(eb * 128 + 2 * t + k) * TC8..][..TC8], src, 128, |l| Some((32 * t + l, cb0(eb) + k)));
         } } }
-        upload(&self.s, &v).map_err(e)
+        Ok(v)
     }
 
     /// Indexer QSA da camada `il`: 640 linhas BF16 [2048] (q_proj 512 ; k_proj 128), normas f32 (q 128 ; k 128) e o estado
@@ -250,6 +279,18 @@ impl<'g> Model<'g> {
         chk(&fw.head_hc.up, GgmlType::Q8_0, 1024 * 2176, "output_hc_up")?;
         chk(&fw.head_out, GgmlType::Q6K, fw.head_out.rows / 4 * 6720, "output.weight")?;
         let (mut lp, mut cols) = (vec![Lp::default(); NLAY + 1], Vec::new());
+        // copias por colunas num bloco so (o prefill o pega emprestado, `S6::lend`): hc_down x 81, saida do misturador
+        // x 40, down do shared expert x 40
+        let cb = DevBuf::new((2 * NLAY + 1) * NWK * HCD + NLAY * (NWK * 128 + 16 * 64) * TC8).map_err(e)?;
+        let mut off = 0usize;
+        let mut put = |v: Vec<u8>| -> Res<u64> {
+            if off + v.len() > cb.bytes { return Err("S6: copias por colunas maiores que o bloco".into()); }
+            let p = cb.ptr + off as u64;
+            self.s.copy_htod_raw(p, &v).map_err(e)?;
+            self.s.sync().map_err(e)?;
+            off += v.len();
+            Ok(p)
+        };
         let mut ix = vec![None; NLAY];
         let mut eps = 1e-6f32;
         let mut hsb = None;
@@ -258,9 +299,8 @@ impl<'g> Model<'g> {
         let qsa = std::env::var("QR_QSA").map_or(true, |v| v != "0") && kv_ctx > S6_MAX_POS;
         for (il, p) in lp.iter_mut().enumerate() {
             if il == NLAY {
-                let d = self.s6_hcd("output_hc_down.weight", 256)?;
-                p.hd[0] = d.ptr; p.hu[0] = fw.head_hc.up.buf.ptr; p.hg[0] = fw.head_hc.norm.ptr; p.mw = fw.head_out.buf.ptr;
-                cols.push(d);
+                p.hd[0] = put(self.s6_hcd("output_hc_down.weight", 256)?)?;
+                p.hu[0] = fw.head_hc.up.buf.ptr; p.hg[0] = fw.head_hc.norm.ptr; p.mw = fw.head_out.buf.ptr;
                 hsb = head::alloc(fw.head_out.rows / 4, ly, p)?;
                 continue;
             }
@@ -268,9 +308,8 @@ impl<'g> Model<'g> {
             for (i, side) in ["attn", "ffn"].iter().enumerate() {
                 if !lw.hc[i].fused { return Err(format!("S6: camada {il}: hc_up nao permutado (QR_NOFUSE?)")); }
                 chk(&lw.hc[i].up, GgmlType::Q6K, 256 * 6720, "hc_up")?;
-                let d = self.s6_hcd(&format!("blk.{il}.hc_{side}_down_inject.weight"), 260)?;
-                p.hd[i] = d.ptr; p.hu[i] = lw.hc[i].up.buf.ptr; p.hg[i] = lw.hc[i].norm.ptr;
-                cols.push(d);
+                p.hd[i] = put(self.s6_hcd(&format!("blk.{il}.hc_{side}_down_inject.weight"), 260)?)?;
+                p.hu[i] = lw.hc[i].up.buf.ptr; p.hg[i] = lw.hc[i].norm.ptr;
             }
             let o = match &lw.mixer {
                 FMixer::Gdn { qkvz, ba, w, .. } => {
@@ -297,17 +336,16 @@ impl<'g> Model<'g> {
                     self.s6_ocols(&format!("blk.{il}.attn_output.weight"), |eb| eb * 2)?
                 }
             };
-            p.mo = o.ptr;
-            cols.push(o);
+            p.mo = put(o)?;
             chk(&lw.router, GgmlType::F32, N_ROUTER * 8192, "router")?; chk(&lw.sh_gu, GgmlType::Q8_0, 1024 * 2176, "shared gate;up")?;
             chk(&lw.exp_gu, GgmlType::IQ4XS, N_EXPERT * 256 * 4352, "experts gate;up")?; chk(&lw.exp_down, GgmlType::Q4K, N_EXPERT * 128 * 4608, "experts down")?;
             let src = self.q8raw(&format!("blk.{il}.ffn_down_shexp.weight"), 512, N_EMBD)?;
             let mut v = vec![0u8; 16 * 64 * TC8];
             for j in 0..16 { for t in 0..64 { col_tile(&mut v[(j * 64 + t) * TC8..][..TC8], src, 16, |l| Some((32 * t + l, j))); } }
-            let sd = upload(&self.s, &v).map_err(e)?;
-            p.rt = lw.router.buf.ptr; p.sgu = lw.sh_gu.buf.ptr; p.sdn = sd.ptr; p.egu = lw.exp_gu.buf.ptr; p.edn = lw.exp_down.buf.ptr;
-            cols.push(sd);
+            p.sdn = put(v)?;
+            p.rt = lw.router.buf.ptr; p.sgu = lw.sh_gu.buf.ptr; p.egu = lw.exp_gu.buf.ptr; p.edn = lw.exp_down.buf.ptr;
         }
+        if off != cb.bytes { return Err(format!("S6: copias por colunas com {off} bytes, esperado {}", cb.bytes)); }
         self.vram_mark("S6: copias por colunas e QSA");
         let s = &self.s;
         let d_lp = upload(s, &lp).map_err(e)?;
@@ -348,11 +386,11 @@ impl<'g> Model<'g> {
         let flags = x8r as i32 | (ev("QR_S6_X8C") as i32) << 1 | (ev("QR_S6_PERT") as i32) << 2 | ((q4 && kv0.rot) as i32) << 3 | (qsa as i32) << 4
             | (std::env::var("QR_VERIFY_EXACT").is_ok_and(|v| v == "1") as i32) << 7;
         eprintln!("King Engine (S6): {} SMs ({NWK} donos + {} aux, {} com o shared expert); copias por colunas {} MiB; VRAM livre {} MiB; KV {:?}; flags {flags} (1 = linhas Q8_0 em int8, 2 = colunas, 4 = atrasos, 8 = rotacao, 16 = QSA, 128 = verificacao bit a bit); cabeca {}; verificacao {}",
-                  ly.nsm, ly.nsm - NWK, ly.nsh(), cols.iter().map(|b| b.bytes).sum::<usize>() >> 20, free >> 20, kv0.ty,
+                  ly.nsm, ly.nsm - NWK, ly.nsh(), (cb.bytes + cols.iter().map(|b| b.bytes).sum::<usize>()) >> 20, free >> 20, kv0.ty,
                   if hs.is_some() { "com triagem (planos de 4 + 1 bits, 337 MiB)" } else { "cheia" },
                   vb.as_ref().map_or("desligada (QR_S6_VER=0)".to_string(), |v| format!("de ate {NCMAX} colunas ({} MiB)", (v.bytes() + (NCMAX - 1) * CW * 4) >> 20)));
         if free < crate::min_free() { return Err(format!("S6: sobram {} MiB de VRAM (tinha {} antes das copias por colunas); o minimo e {} (KING_MIN_FREE_MIB)", free >> 20, free0 >> 20, crate::min_free() >> 20)); }
-        Ok(S6 { _m: m, f, fl, fi, fpool, qsa, ix, lp: d_lp, acc, ctr0, err, scr, dbg, tl, _cols: cols, hs, epoch: Cell::new(0), flags, eps,
+        Ok(S6 { _m: m, f, fl, fi, fpool, qsa, ix, lp: d_lp, acc, ctr0, err, scr, dbg, tl, _cols: cols, cb, mirror: RefCell::new(None), lent: Cell::new(false), hs, epoch: Cell::new(0), flags, eps,
                 max_ctx: self.kv.iter().flatten().next().map_or(0, |k| k.max_ctx) as u32, nht: (fw.head_out.rows / 4) as u32, ly, fv, fvl, scr_len, vb, facc, fcom, fring, pend: Cell::new(None), hcol: Cell::new(0),
                 prof: RefCell::new((vec![0f64; 6 * NST + ly.nsm], 0)) })
     }
@@ -370,6 +408,7 @@ impl<'g> Model<'g> {
         if fw.pending() { return Err("King Engine com um graph pendente do caminho rapido".into()); }
         if fw.s6.get().is_none() { let k = self.s6_build(fw)?; let _ = fw.s6.set(k); }
         let k = fw.s6.get().unwrap();
+        k.restore(&self.s)?;
         // PLE: o host so calcula o hash aqui; com a tabela quente (`PleTable::warm`) as 16 linhas cruas saem do mmap depois
         // do lancamento, enquanto a camada 0 roda, e o kernel as espera na camada da PLE. Fria, a copia vem antes (uma falta
         // de pagina de disco passa do que a camada 0 leva, e o kernel nao pode esperar o disco: TIMEOUT_CYC, TDR).
@@ -517,6 +556,7 @@ impl<'g> Model<'g> {
         if fw.pending() { return Err("King Engine com um graph pendente do caminho rapido".into()); }
         if fw.s6.get().is_none() { let k = self.s6_build(fw)?; let _ = fw.s6.set(k); }
         let k = fw.s6.get().unwrap();
+        k.restore(&self.s)?;
         // caminho longo (pos >= S6_MAX_POS: attn_gqa + QSA por coluna) ou curto (pos + n <= S6_MAX_POS); nunca cruzando
         let long = pos >= S6_MAX_POS;
         if !long && pos + n > S6_MAX_POS { return Err(format!("verificacao de {pos} a {}: cruza S6_MAX_POS {S6_MAX_POS} (passo T = 1 ate la)", pos + n)); }

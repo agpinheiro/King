@@ -507,6 +507,16 @@ fn prefill_t_up(m: &Model) -> Res<()> {
     if let Some(up) = [PREFILL_T_MAX, 2048].into_iter().find(|&u| u > t && free >= min_free() + ws(u)) {
         m.set_prefill_t(up);
         eprintln!("VRAM: prefill em blocos de {up} colunas ({} MiB a mais de workspace)", (ws(up) - ws(t)) >> 20);
+        return Ok(());
+    }
+    // sem espaco: em prompts longos o workspace usa as copias por colunas do King Engine (restauradas da RAM depois)
+    if std::env::var("KING_PF_LEND").is_ok_and(|v| v == "0") { return Ok(()); }
+    let lent = |u: usize| m.prefill_ws_lent(u).map(|b| b + (32 << 20));
+    if let Some(up) = [PREFILL_T_MAX, 2048].into_iter().find(|&u| u > t && lent(u).is_some_and(|b| free >= min_free() + b)) {
+        m.set_prefill_t(up);
+        m.set_prefill_lend(t)?;
+        eprintln!("VRAM: prefill em blocos de {up} colunas nos prompts de 2048 tokens ou mais, com as copias por colunas do King Engine emprestadas ao workspace ({} MiB de VRAM, {} MiB de RAM pinned, ~25 ms por pedido); nos outros, {t}",
+                  lent(up).unwrap() >> 20, m.prefill_lend_bytes() >> 20);
     }
     Ok(())
 }

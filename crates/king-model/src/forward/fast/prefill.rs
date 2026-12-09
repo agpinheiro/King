@@ -38,6 +38,8 @@ fn fa1_on() -> bool { std::env::var("QR_PF_FA1").map_or(true, |v| v != "0") }
 fn gdn_chunk_min() -> usize { std::env::var("QR_PF_GDN").ok().and_then(|v| v.parse().ok()).map_or(64, |n: usize| if n == 0 { usize::MAX } else { n.max(64) }) }
 /// hc_pre fundido no fim do matmul do hc_up (MMQ Q6_K)? `QR_PF_HCE=0` volta ao gate na memoria + `hc_pre_t`.
 fn hce_on() -> bool { std::env::var("QR_PF_HCE").map_or(true, |v| v != "0") }
+/// Prompt minimo (tokens) para o prefill pegar as copias por colunas emprestadas (`Model::set_prefill_lend`).
+const LEND_MIN: usize = 2048;
 const NCAT: usize = 10;
 const CATS: [&str; NCAT] = ["hc (mix/norm/post)", "densos (gemv_t)", "GDN recorrencia", "atencao", "indexer QSA", "roteador", "experts", "shared", "PLE", "cabeca/logits"];
 
@@ -113,48 +115,66 @@ struct Ws {
     prof: Option<RefCell<([f64; NCAT], Instant)>>,
 }
 impl Ws {
-    fn new(t: usize, qsa_ctx: Option<usize>) -> Res<Self> {
+    /// Workspace de `t` colunas. Com `lent` (as copias por colunas do King Engine, `S6::lend`) a arena usa essa memoria antes
+    /// de pedir regioes ao driver (`need`).
+    fn new(t: usize, qsa_ctx: Option<usize>, lent: Option<(u64, usize)>) -> Res<Self> {
         // ~40 buffers que caem juntos: numa arena, a regiao inteira volta ao driver no drop
-        let _arena = king_cuda::Arena::open();
-        let ix = match qsa_ctx {
-            Some(ctx) => { let scs = ctx.div_ceil(4);
-                Some((f32buf(t * IXR)?, f32buf(t * 512)?, f32buf(t * 128)?, f32buf(TS * scs)?, f32buf(t * CLMAX)?, f32buf(t)?, scs)) }
-            None => None,
-        };
-        let g = 2 * t + N_EXPERT;
-        let grp = if std::env::var("QR_PF_GROUP").map_or(true, |v| v != "0") {
-            Some((f32buf(g)?, f32buf(4 * g)?, f32buf(1)?, f32buf(4 * g * N_EMBD)?, f32buf(4 * g * 2 * N_FF)?)) } else { None };
-        let mmq = if mmq_on() { Some((DevBuf::new(crate::mmq::y_bytes(MMQ_KMAX, t)).map_err(e)?, f32buf(MMQ_TMP)?)) } else { None };
-        let (mgrp, grp) = if mmq.is_some() && grp.is_some() && std::env::var("QR_MMQ_MOE").map_or(true, |v| v != "0") {
-            let np = t * N_USED;
-            let mg = crate::mmq::max_tiles(np, 16);
-            (Some([f32buf(mg)?, f32buf(mg)?, f32buf(np)?, f32buf(1)?, DevBuf::new(crate::mmq::y_bytes(N_EMBD, np)).map_err(e)?, f32buf(np * 2 * N_FF)?,
-                   DevBuf::new(crate::mmq::y_bytes(N_FF, np)).map_err(e)?]), None)
-        } else { (None, grp) };
-        Ok(Self { mmq, mgrp, grp, t, r: f32buf(t * R_LEN)?, xn: f32buf(t * R_LEN)?, li: f32buf(t * 260)?, lo: f32buf(t * 256)?, inj: f32buf(t * 4)?, hk: f32buf(t * 4)?,
-            a: f32buf(t * N_EMBD)?, y: f32buf(t * N_EMBD)?, big: f32buf(t * 20480)?, bb: f32buf(t * 8192)?, ba: f32buf(t * 64)?, kn: f32buf(t * 512)?,
-            logits_r: f32buf(t * N_ROUTER)?, ids: f32buf(t * N_USED)?, wts: f32buf(t * N_USED)?, sgu: f32buf(t * 2 * N_FF)?, sh: f32buf(t * N_EMBD)?,
-            moe: f32buf(t * N_EMBD)?, ffn: f32buf(t * N_EMBD)?, c: f32buf(t * N_EMBD)?, toks: f32buf(t)?, pos: f32buf(t)?, rows: DevBuf::new(t * EROW).map_err(e)?,
-            lg: f32buf(4 * 248320)?, out: f32buf(4)?, ix,
-            prof: std::env::var("QR_PF_PROF").is_ok_and(|v| v == "1").then(|| RefCell::new(([0.0; NCAT], Instant::now()))) })
+        let arena = king_cuda::Arena::open();
+        if let Some((base, n)) = lent { arena.lend(base, n); }
+        // do maior para o menor (os grandes no emprestimo, os pequenos dividem regioes), entregues na ordem de `sizes`
+        let sz = Self::sizes(t, qsa_ctx);
+        let mut bufs: Vec<Option<DevBuf>> = (0..sz.len()).map(|_| None).collect();
+        for i in Self::order(&sz) { bufs[i] = Some(DevBuf::new(sz[i]).map_err(e)?); }
+        let mut it = bufs.into_iter().map(Option::unwrap);
+        let mut nb = move || it.next().expect("Ws::sizes");
+        let (grp, mmq, moe) = Self::cfg();
+        let ix = qsa_ctx.map(|ctx| (nb(), nb(), nb(), nb(), nb(), nb(), ctx.div_ceil(4)));
+        let mmq = mmq.then(|| (nb(), nb()));
+        let mgrp = moe.then(|| [nb(), nb(), nb(), nb(), nb(), nb(), nb()]);
+        let grp = (grp && !moe).then(|| (nb(), nb(), nb(), nb(), nb()));
+        let w = Self { mmq, mgrp, grp, t, r: nb(), xn: nb(), li: nb(), lo: nb(), inj: nb(), hk: nb(), a: nb(), y: nb(), big: nb(), bb: nb(), ba: nb(), kn: nb(),
+            logits_r: nb(), ids: nb(), wts: nb(), sgu: nb(), sh: nb(), moe: nb(), ffn: nb(), c: nb(), toks: nb(), pos: nb(), rows: nb(), lg: nb(), out: nb(), ix,
+            prof: std::env::var("QR_PF_PROF").is_ok_and(|v| v == "1").then(|| RefCell::new(([0.0; NCAT], Instant::now()))) };
+        debug_assert_eq!(w.bytes(), sz.iter().sum::<usize>());
+        Ok(w)
     }
-    /// Bytes que `new(t, qsa_ctx)` pede, sem alocar (o teste `ws_plan_matches` confere com `bytes`).
-    fn plan(t: usize, qsa_ctx: Option<usize>) -> usize {
-        let mut f = t * (2 * R_LEN + 260 + 256 + 4 + 4 + 2 * N_EMBD + 20480 + 8192 + 64 + 512 + N_ROUTER + 2 * N_USED + 2 * N_FF + 4 * N_EMBD + 2) + 4 * 248320 + 4;
-        if let Some(ctx) = qsa_ctx { f += t * (IXR + 512 + 128 + CLMAX + 1) + TS * ctx.div_ceil(4); }
-        let mut b = t * EROW;
+    /// (experts agrupados, MMQ, experts em MMQ): QR_PF_GROUP, QR_MMQ, QR_MMQ_MOE.
+    fn cfg() -> (bool, bool, bool) {
         let grp = std::env::var("QR_PF_GROUP").map_or(true, |v| v != "0");
         let mmq = mmq_on();
-        if mmq { b += crate::mmq::y_bytes(MMQ_KMAX, t); f += MMQ_TMP; }
-        if mmq && grp && std::env::var("QR_MMQ_MOE").map_or(true, |v| v != "0") {
+        (grp, mmq, mmq && grp && std::env::var("QR_MMQ_MOE").map_or(true, |v| v != "0"))
+    }
+    /// Bytes de cada buffer de `new(t, qsa_ctx)`, na ordem dos campos: ix, mmq, mgrp | grp, depois r .. out.
+    fn sizes(t: usize, qsa_ctx: Option<usize>) -> Vec<usize> {
+        let (grp, mmq, moe) = Self::cfg();
+        let mut v = vec![];
+        if let Some(ctx) = qsa_ctx { v.extend([t * IXR, t * 512, t * 128, TS * ctx.div_ceil(4), t * CLMAX, t].map(|n| 4 * n)); }
+        if mmq { v.extend([crate::mmq::y_bytes(MMQ_KMAX, t), 4 * MMQ_TMP]); }
+        if moe {
             let np = t * N_USED;
-            f += 2 * crate::mmq::max_tiles(np, 16) + np + 1 + np * 2 * N_FF;
-            b += crate::mmq::y_bytes(N_EMBD, np) + crate::mmq::y_bytes(N_FF, np);
+            let mg = crate::mmq::max_tiles(np, 16);
+            v.extend([4 * mg, 4 * mg, 4 * np, 4, crate::mmq::y_bytes(N_EMBD, np), 4 * np * 2 * N_FF, crate::mmq::y_bytes(N_FF, np)]);
         } else if grp {
             let g = 2 * t + N_EXPERT;
-            f += g + 4 * g + 1 + 4 * g * N_EMBD + 4 * g * 2 * N_FF;
+            v.extend([g, 4 * g, 1, 4 * g * N_EMBD, 4 * g * 2 * N_FF].map(|n| 4 * n));
         }
-        4 * f + b
+        v.extend([t * R_LEN, t * R_LEN, t * 260, t * 256, t * 4, t * 4, t * N_EMBD, t * N_EMBD, t * 20480, t * 8192, t * 64, t * 512,
+                  t * N_ROUTER, t * N_USED, t * N_USED, t * 2 * N_FF, t * N_EMBD, t * N_EMBD, t * N_EMBD, t * N_EMBD, t, t].map(|n| 4 * n));
+        v.extend([t * EROW, 4 * 4 * 248320, 4 * 4]);
+        v
+    }
+    /// Ordem de alocacao: do maior para o menor (estavel).
+    fn order(sz: &[usize]) -> Vec<usize> {
+        let mut o: Vec<usize> = (0..sz.len()).collect();
+        o.sort_by_key(|&i| std::cmp::Reverse(sz[i]));
+        o
+    }
+    /// Bytes que `new(t, qsa_ctx)` pede, sem alocar (o teste `ws_plan_matches` confere com `bytes`).
+    fn plan(t: usize, qsa_ctx: Option<usize>) -> usize { Self::sizes(t, qsa_ctx).iter().sum() }
+    /// VRAM que `new(t, qsa_ctx, lent)` pede ao driver (regioes da arena), com `lent` bytes emprestados.
+    fn need(t: usize, qsa_ctx: Option<usize>, lent: usize) -> usize {
+        let sz = Self::sizes(t, qsa_ctx);
+        king_cuda::arena_need(&Self::order(&sz).into_iter().map(|i| sz[i]).collect::<Vec<_>>(), lent)
     }
     fn bytes(&self) -> usize {
         let mut n = [&self.r, &self.xn, &self.li, &self.lo, &self.inj, &self.hk, &self.a, &self.y, &self.big, &self.bb, &self.ba, &self.kn, &self.logits_r, &self.ids,
@@ -185,6 +205,28 @@ impl<'g> Model<'g> {
         Some(Ws::plan(t.clamp(1, PREFILL_T_MAX), qsa.then_some(max_ctx)))
     }
 
+    /// Blocos de prefill acima de `own` colunas (ate `prefill_t`) usam as copias por colunas do King Engine como workspace
+    /// (`prefill_ws_lent`), em prompts de 2048 tokens ou mais; nos outros o bloco fica em `own`. 0 desliga.
+    /// Com `own` > 0 e o King Engine montado, ja monta o espelho em RAM pinned das copias (~1 s, senao no primeiro prompt longo).
+    pub fn set_prefill_lend(&self, own: usize) -> Res<()> {
+        self.pf_lend.set(own);
+        if own > 0 { if let Some(k) = self.fast.as_ref().and_then(|f| f.s6.get()) { k.mirror(&self.s)?; } }
+        Ok(())
+    }
+
+    /// Bytes das copias por colunas do King Engine (o que `prefill_ws_lent` empresta); 0 sem ele montado.
+    pub fn prefill_lend_bytes(&self) -> usize { self.fast.as_ref().and_then(|f| f.s6.get()).map_or(0, |k| k.lend_bytes()) }
+
+    /// VRAM que o workspace de `t` colunas pede ao driver com as copias por colunas do King Engine emprestadas (`S6::lend`,
+    /// ~560 MiB que so o decode le, restauradas de um espelho em RAM pinned antes do proximo token). None sem o King
+    /// Engine montado.
+    pub fn prefill_ws_lent(&self, t: usize) -> Option<usize> {
+        let fw = self.fast.as_ref()?;
+        let k = fw.s6.get().filter(|_| fw.mk == 2)?;
+        let max_ctx = self.kv.iter().flatten().next()?.max_ctx;
+        Some(Ws::need(t.clamp(1, PREFILL_T_MAX), k.qsa.then_some(max_ctx), k.lend_bytes()))
+    }
+
     /// Liga o prefill em lote? (caminho rapido e `QR_PREFILL` != 0)
     pub fn prefill_on(&self) -> bool { self.fast.is_some() && std::env::var("QR_PREFILL").map_or(true, |v| v != "0") }
 
@@ -208,7 +250,16 @@ impl<'g> Model<'g> {
             if fw.s6.get().is_none() { let k = self.s6_build(fw)?; let _ = fw.s6.set(k); }
             fw.s6.get().unwrap().qsa
         } else { false };
-        let w = Ws::new(self.pf_t.get().min(toks.len()), qsa.then_some(max_ctx))?;
+        // blocos acima de `pf_lend` colunas so com as copias por colunas emprestadas, e so em prompts longos (a volta delas
+        // custa ~25 ms antes do proximo token)
+        // (QR_PF_LEND=n no lugar do `set_prefill_lend`, lido a cada prefill)
+        let own = std::env::var("QR_PF_LEND").ok().and_then(|v| v.parse().ok()).unwrap_or(self.pf_lend.get());
+        let mut t = self.pf_t.get().min(toks.len());
+        let k6 = fw.s6.get().filter(|_| fw.mk == 2);
+        let lend = own > 0 && t > own && toks.len() >= LEND_MIN && k6.is_some();
+        if own > 0 && t > own && !lend { t = own; }
+        let lent = if lend { Some(k6.unwrap().lend(&self.s)?) } else { None };
+        let w = Ws::new(t, qsa.then_some(max_ctx), lent)?;
         self.vram_mark(&format!("workspace do prefill (T = {})", w.t));
         let mut last = 0u32;
         let (n0, ahead) = (self.tokens.len(), ahead_on());
@@ -630,7 +681,31 @@ mod tests {
     fn ws_plan_matches() {
         let _dev = Device::new().unwrap();
         for (t, ctx) in [(1, None), (37, Some(4096)), (256, Some(262144)), (1024, None)] {
-            assert_eq!(Ws::plan(t, ctx), Ws::new(t, ctx).unwrap().bytes(), "t {t} ctx {ctx:?}");
+            assert_eq!(Ws::plan(t, ctx), Ws::new(t, ctx, None).unwrap().bytes(), "t {t} ctx {ctx:?}");
+        }
+    }
+
+    /// Com as copias emprestadas: os buffers que `need` poe no emprestimo caem dentro dele, e o resto da VRAM pedida e a de
+    /// `need` (contada pelos buffers fora do emprestimo e pelas regioes que eles abrem).
+    #[test]
+    fn ws_lends() {
+        let _dev = Device::new().unwrap();
+        // de uma arena, como as copias do King Engine (o emprestimo fica dentro da regiao do dono)
+        let lent = { let _ar = king_cuda::Arena::open(); DevBuf::new(560 << 20).unwrap() };
+        for (t, ctx) in [(512, Some(256000)), (2048, Some(256000)), (2048, None)] {
+            let w = Ws::new(t, ctx, Some((lent.ptr, lent.bytes))).unwrap();
+            let mut all: Vec<&DevBuf> = vec![&w.r, &w.xn, &w.li, &w.lo, &w.inj, &w.hk, &w.a, &w.y, &w.big, &w.bb, &w.ba, &w.kn, &w.logits_r, &w.ids,
+                &w.wts, &w.sgu, &w.sh, &w.moe, &w.ffn, &w.c, &w.toks, &w.pos, &w.rows, &w.lg, &w.out];
+            if let Some((a, b, c, d, f, g, _)) = &w.ix { all.extend([a, b, c, d, f, g]); }
+            if let Some((a, b)) = &w.mmq { all.extend([a, b]); }
+            if let Some(m) = &w.mgrp { all.extend(m.iter()); }
+            if let Some((a, b, c, d, f)) = &w.grp { all.extend([a, b, c, d, f]); }
+            let inside = |b: &DevBuf| b.ptr >= lent.ptr && b.ptr + b.bytes as u64 <= lent.ptr + lent.bytes as u64;
+            assert!(all.iter().all(|b| inside(b) || b.ptr + (b.bytes as u64) <= lent.ptr || b.ptr >= lent.ptr + lent.bytes as u64));
+            let out: usize = all.iter().filter(|b| !inside(b)).map(|b| b.bytes).sum();
+            let need = Ws::need(t, ctx, lent.bytes);
+            eprintln!("t {t} ctx {ctx:?}: plan {} MiB, need {} MiB (sem emprestimo {}), fora {} MiB", Ws::plan(t, ctx) >> 20, need >> 20, Ws::need(t, ctx, 0) >> 20, out >> 20);
+            assert!(out <= need && need < out + (32 << 20), "t {t} ctx {ctx:?}: fora {out}, need {need}");
         }
     }
 

@@ -267,6 +267,8 @@ $K --spec --prompt prompt.txt -n 400 --kv q4_0 --ctx 32768   # decodificacao esp
 | `QR_KV=q4_0` | KV cache em q4_0 com rotação de Hadamard (o mesmo que `--kv q4_0`) |
 | `QR_PREFILL=0` / `QR_MMQ=0` | prefill token a token / prefill em lote sem MMQ |
 | `QR_PREFILL_T=n` | colunas por bloco do prefill (padrão 1024, máximo 4096; o `king-server` sobe para 4096 ou 2048 se a VRAM deixa): menos VRAM, prefill mais lento; fixa o bloco |
+| `KING_PF_LEND=0` | king-server: sem VRAM para o bloco de 2048, não empresta ao workspace as cópias por colunas do King Engine (~560 MiB que só o decode lê; com o empréstimo, prompts de 2048 tokens ou mais vão em blocos de 2048 e as cópias voltam de um espelho em RAM pinned, ~25 ms por pedido) |
+| `QR_PF_LEND=n` | `king`: blocos acima de n colunas usam esse empréstimo (prompts de 2048 tokens ou mais; abaixo disso o bloco fica em n) |
 | `QR_PF_GDN=0` / `QR_PF_HCE=0` / `QR_PF_HCQ=0` | prefill com a recorrência do GDN token a token / sem o `hc_pre` fundido no `hc_up` / sem o `xn` já quantizado para o `hc_down` |
 | `QR_VRAM=1` | imprime na carga a VRAM pedida e usada por parte (pesos, KV, King Engine, workspace) |
 | `QR_PLE_WARM=1` / `0` | sempre / nunca leva a tabela PLE inteira (10,7 GiB) para o cache de páginas numa thread na carga; sem a variável, só com RAM disponível ≥ 2× a tabela |

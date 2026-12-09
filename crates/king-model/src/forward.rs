@@ -117,6 +117,8 @@ pub struct Model<'g> {
     vmark: Cell<Option<(usize, usize)>>,
     /// Colunas por bloco do prefill (`QR_PREFILL_T`, padrao 1024, teto `PREFILL_T_MAX`): o workspace e ~330 KiB por coluna.
     pf_t: Cell<usize>,
+    /// Blocos de prefill acima de tantas colunas pegam as copias por colunas do King Engine emprestadas (0 = nunca).
+    pf_lend: Cell<usize>,
     /// O retrato do estado (`save_state`, ~63 MiB) fica na RAM pinned em vez da VRAM (`QR_SNAP_HOST=1`).
     snap_host: Cell<bool>,
     /// Gancho do DFlash2 (`enable_hook`, fast/hook.rs): None = desligado.
@@ -163,6 +165,7 @@ impl<'g> Model<'g> {
             gdn: (0..N_LAYER).map(|_| None).collect(), kv: (0..N_LAYER).map(|_| None).collect(),
             tokens: vec![], b: Bufs::new()?, max_ctx, hp, dev, s, min_free: Cell::new(usize::MAX), fast: None, timing: Default::default(), head_stale: Cell::new(false), hook: None, topk: Default::default(), router: std::rc::Rc::new(Cell::new([0.0; N_EXPERT])),
             vmark: Cell::new(None),
+            pf_lend: Cell::new(0),
             pf_t: Cell::new(std::env::var("QR_PREFILL_T").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1024).clamp(1, PREFILL_T_MAX)),
             snap_host: Cell::new(std::env::var("QR_SNAP_HOST").is_ok_and(|v| v == "1")),
         };

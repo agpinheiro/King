@@ -169,16 +169,24 @@ fn base64(s: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Argumentos de uma chamada (objeto, ou string JSON de objeto) -> pares renderizados como o template.
-fn render_args(a: Option<&Value>) -> Result<Vec<(String, String)>, String> {
-    let o = match a {
-        None | Some(Value::Null) => return Ok(vec![]),
-        Some(Value::String(s)) if s.trim().is_empty() => return Ok(vec![]),
-        Some(Value::String(s)) => serde_json::from_str::<Value>(s).map_err(|e| bad(format!("arguments nao e JSON: {e}")))?,
+/// Argumentos de uma chamada (objeto, ou string JSON de objeto) -> pares renderizados como o template. O que nao e objeto
+/// (o JetBrains AI Assistant manda array; string que nao e JSON) vira um parametro so, `arguments`, em vez de recusar o
+/// pedido: e historico, o modelo so precisa ler.
+fn render_args(a: Option<&Value>) -> Vec<(String, String)> {
+    let text = |v: Value| match v { Value::String(s) => s, v => pyjson(&v) };
+    let v = match a {
+        None | Some(Value::Null) => return vec![],
+        Some(Value::String(s)) if s.trim().is_empty() => return vec![],
+        Some(Value::String(s)) => match serde_json::from_str::<Value>(s) {
+            Ok(v) => v,
+            Err(_) => return vec![("arguments".into(), s.clone())],
+        },
         Some(v) => v.clone(),
     };
-    let Value::Object(o) = o else { return Err(bad("arguments: esperado objeto")) };
-    Ok(o.into_iter().map(|(k, v)| (k, match v { Value::String(s) => s, v => pyjson(&v) })).collect())
+    match v {
+        Value::Object(o) => o.into_iter().map(|(k, v)| (k, text(v))).collect(),
+        v => vec![("arguments".into(), text(v))],
+    }
 }
 
 fn num<T: serde::de::DeserializeOwned>(b: &Value, k: &str) -> Result<Option<T>, String> {
@@ -249,7 +257,7 @@ pub fn parse_openai(text: &str) -> Result<Parsed, String> {
                 a.reasoning = m.get("reasoning_content").or(m.get("reasoning")).and_then(Value::as_str).map(String::from);
                 for c in m.get("tool_calls").and_then(Value::as_array).into_iter().flatten() {
                     let f = c.get("function").unwrap_or(c);
-                    a.tool_calls.push(ToolCall { name: f.get("name").and_then(Value::as_str).unwrap_or("").into(), args: render_args(f.get("arguments"))? });
+                    a.tool_calls.push(ToolCall { name: f.get("name").and_then(Value::as_str).unwrap_or("").into(), args: render_args(f.get("arguments")) });
                 }
                 a
             }
@@ -322,7 +330,7 @@ pub fn parse_anthropic(text: &str) -> Result<Parsed, String> {
                         Some("text") => a.content.push_str(bl.get("text").and_then(Value::as_str).unwrap_or("")),
                         Some("thinking") => a.reasoning.get_or_insert_default().push_str(bl.get("thinking").and_then(Value::as_str).unwrap_or("")),
                         Some("redacted_thinking") => {}
-                        Some("tool_use") => a.tool_calls.push(ToolCall { name: bl.get("name").and_then(Value::as_str).unwrap_or("").into(), args: render_args(bl.get("input"))? }),
+                        Some("tool_use") => a.tool_calls.push(ToolCall { name: bl.get("name").and_then(Value::as_str).unwrap_or("").into(), args: render_args(bl.get("input")) }),
                         Some(t) => return Err(bad(format!("bloco `{t}` nao suportado no assistente"))),
                         None => return Err(bad("bloco sem `type`")),
                     }
@@ -347,16 +355,19 @@ pub fn parse_anthropic(text: &str) -> Result<Parsed, String> {
         _ => Effort::Off,
     };
     let tj: Vec<String> = tools.iter().map(pyjson).collect();
+    let stream = b.get("stream") == Some(&Value::Bool(true));
     let req = Req {
         prompt: king_tok::format_chat(&out, &tj, effort, true),
         params: params(&b)?,
         max_tokens: num::<usize>(&b, "max_tokens")?,
         stop: strings(b.get("stop_sequences")),
         debug: b.get("king_debug") == Some(&Value::Bool(true)),
+        // no stream o prefill longo manda `message_start` e `ping`s (o cliente nao fica mudo), e o cliente que sai o interrompe
+        progress: stream,
         images: imgs,
         ..Req::default()
     };
-    Ok(Parsed { req, stream: b.get("stream") == Some(&Value::Bool(true)), tools, per_token: false })
+    Ok(Parsed { req, stream, tools, per_token: false })
 }
 
 /// Texto entre `<tool_call>` e `</tool_call>` (`<function=N>\n<parameter=P>\nV\n</parameter>\n...</function>`) -> (nome,
@@ -432,11 +443,22 @@ pub struct Out {
     /// Anthropic stream: bloco aberto (0 = nenhum, 1 = thinking, 2 = text) e o indice do proximo.
     open: u8,
     idx: usize,
+    /// Anthropic stream: `message_start` ja saiu (no primeiro bloco do prefill ou no `Start`).
+    started: bool,
 }
 
 impl Out {
     pub fn new(anthropic: bool, id: String, model: String, created: u64, tools: Vec<Value>) -> Self {
-        Self { anthropic, id, model, created, tools, per_token: false, start: (0, 0), prompt_ms: 0.0, think: String::new(), text: String::new(), calls: vec![], open: 0, idx: 0 }
+        Self { anthropic, id, model, created, tools, per_token: false, start: (0, 0), prompt_ms: 0.0, think: String::new(), text: String::new(), calls: vec![], open: 0, idx: 0, started: false }
+    }
+
+    /// Anthropic: o `message_start` (uma vez), com o uso do prompt ja conhecido.
+    fn message_start(&mut self, prompt: usize, cached: usize, ev: &mut Vec<String>) {
+        if self.started { return; }
+        self.started = true;
+        let msg = json!({"id": self.id, "type": "message", "role": "assistant", "model": self.model, "content": [], "stop_reason": null,
+                         "stop_sequence": null, "usage": {"input_tokens": prompt - cached, "output_tokens": 0, "cache_read_input_tokens": cached, "cache_creation_input_tokens": 0}});
+        ev.push(sse(Some("message_start"), &json!({"type": "message_start", "message": msg}).to_string()));
     }
 
     fn chunk_oa(&self, delta: Value, finish: Option<&str>) -> Value {
@@ -471,7 +493,10 @@ impl Out {
         let mut ev = vec![];
         match e {
             Ev::Progress { total, cache, processed, ms } => {
-                if !self.anthropic {
+                if self.anthropic {
+                    // o protocolo nao tem progresso: o primeiro bloco abre a mensagem, os outros mantem a conexao viva
+                    if self.started { ev.push(sse(Some("ping"), r#"{"type": "ping"}"#)); } else { self.message_start(total, cache, &mut ev); }
+                } else {
                     let mut c = self.chunk_oa(json!({"role": "assistant", "content": null}), None);
                     c["prompt_progress"] = json!({"total": total, "cache": cache, "processed": processed, "time_ms": ms});
                     ev.push(sse(None, &c.to_string()));
@@ -480,9 +505,7 @@ impl Out {
             Ev::Start { prompt, cached, prompt_ms } => {
                 (self.start, self.prompt_ms) = ((prompt, cached), prompt_ms);
                 if self.anthropic {
-                    let msg = json!({"id": self.id, "type": "message", "role": "assistant", "model": self.model, "content": [], "stop_reason": null,
-                                     "stop_sequence": null, "usage": {"input_tokens": prompt - cached, "output_tokens": 0, "cache_read_input_tokens": cached, "cache_creation_input_tokens": 0}});
-                    ev.push(sse(Some("message_start"), &json!({"type": "message_start", "message": msg}).to_string()));
+                    self.message_start(prompt, cached, &mut ev);
                 } else {
                     ev.push(sse(None, &self.chunk_oa(json!({"role": "assistant", "content": ""}), None).to_string()));
                 }
@@ -779,8 +802,36 @@ Reasoning effort is set to {e}.<|im_end|>")), "{}", p.req.prompt.text);
         assert_eq!(d[0]["choices"][0]["delta"]["content"], Value::Null);
         let t = &d[2]["timings"];
         assert_eq!((t["prompt_n"].clone(), t["cache_n"].clone(), t["predicted_n"].clone(), t["predicted_per_second"].clone()), (json!(6), json!(4), json!(2), json!(200.0)));
-        // no Anthropic o progresso nao sai
-        assert!(Out::new(true, "m".into(), "king".into(), 1, vec![]).on(Ev::Progress { total: 1, cache: 0, processed: 1, ms: 1.0 }).is_empty());
+    }
+
+    /// Anthropic stream com prefill em blocos: `message_start` no primeiro bloco, `ping` nos outros, e o `Start` nao repete.
+    #[test]
+    fn anthropic_prefill_progress() {
+        assert!(parse_anthropic(r#"{"max_tokens": 5, "stream": true, "messages": [{"role": "user", "content": "u"}]}"#).unwrap().req.progress);
+        assert!(!parse_anthropic(r#"{"max_tokens": 5, "messages": [{"role": "user", "content": "u"}]}"#).unwrap().req.progress);
+        let mut o = Out::new(true, "m".into(), "king".into(), 1, vec![]);
+        let mut all = o.on(Ev::Progress { total: 10, cache: 4, processed: 7, ms: 1.0 });
+        all.extend(o.on(Ev::Progress { total: 10, cache: 4, processed: 10, ms: 2.0 }));
+        all.extend(o.on(Ev::Start { prompt: 10, cached: 4, prompt_ms: 3.0 }));
+        all.extend(o.on(Ev::Text { think: false, text: "c".into(), n: 1, ms: 1.0 }));
+        let names: Vec<&str> = all.iter().map(|e| e.lines().next().unwrap().strip_prefix("event: ").unwrap()).collect();
+        assert_eq!(names, ["message_start", "ping", "content_block_start", "content_block_delta"]);
+        let d = data(&all);
+        assert_eq!((d[0]["message"]["usage"]["input_tokens"].clone(), d[0]["message"]["usage"]["cache_read_input_tokens"].clone()), (json!(6), json!(4)));
+        assert_eq!(d[1], json!({"type": "ping"}));
+    }
+
+    /// Argumentos que nao sao objeto (array do JetBrains, string que nao e JSON) viram o parametro `arguments`.
+    #[test]
+    fn tool_call_arguments_not_object() {
+        let call = |args: &str| format!(r#"{{"messages": [{{"role": "user", "content": "u"}}, {{"role": "assistant", "content": null,
+            "tool_calls": [{{"id": "a", "type": "function", "function": {{"name": "get", "arguments": {args}}}}}]}}]}}"#);
+        let p = parse_openai(&call(r#""[\"Moscow\", \"C\"]""#)).unwrap();
+        assert!(p.req.prompt.text.contains("<function=get>\n<parameter=arguments>\n[\"Moscow\", \"C\"]\n</parameter>"), "{}", p.req.prompt.text);
+        let p = parse_openai(&call(r#""Moscow""#)).unwrap();
+        assert!(p.req.prompt.text.contains("<parameter=arguments>\nMoscow\n</parameter>"), "{}", p.req.prompt.text);
+        let p = parse_openai(&call(r#""{\"city\": \"Rio\"}""#)).unwrap();
+        assert!(p.req.prompt.text.contains("<parameter=city>\nRio\n</parameter>"), "{}", p.req.prompt.text);
     }
 
     #[test]

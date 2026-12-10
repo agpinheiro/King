@@ -7,11 +7,12 @@
 //!
 //! king-server [--model GGUF] [--ctx 32768] [--kv q4_0|f16] [--host 127.0.0.1] [--port 8090] [--alias king]
 //!             [--reasoning off|low|high|xhigh]  (esforco quando o pedido nao diz; o pedido ainda manda) [--env ARQ]
+//!             [--temp T]  (temperatura quando o pedido nao diz; 0 = greedy; padrao 0,8)
 //!             [--ui-mcp-proxy]  (KING_MCP_PROXY=1: a UI aceita servidores MCP, por `/cors-proxy`; ver proxy.rs)
 //!             [--mmproj GGUF]  (KING_MMPROJ: o encoder de imagens; com ele os pedidos aceitam imagens em data: URL / base64.
 //!                               KING_IMAGE_MAX_TOKENS, padrao 4096: o teto de celulas por imagem)
-//! Tudo isso tambem vem de um `.env` (KING_MODEL, KING_CTX, KING_KV, KING_HOST, KING_PORT, KING_ALIAS, KING_REASONING e
-//! qualquer QR_*); veja `.env.example`. Prioridade: flag > ambiente > arquivo.
+//! Tudo isso tambem vem de um `.env` (KING_MODEL, KING_CTX, KING_KV, KING_HOST, KING_PORT, KING_ALIAS, KING_REASONING,
+//! KING_TEMP e qualquer QR_*); veja `.env.example`. Prioridade: flag > ambiente > arquivo.
 //! KING_SPEC=1: decodificacao especulativa (`king_model::spec_df`; lookup e, com KING_DFLASH2, o DFlash2), os mesmos
 //! tokens que sem ela, greedy ou amostrado. Desligada por padrao: num prompt sem repeticao ela custa ~2 %.
 mod api;
@@ -630,6 +631,7 @@ fn main() -> Res<()> {
         env("KING_ALIAS", "king"),
     );
     let mut reasoning = std::env::var("KING_REASONING").ok();
+    let mut temp = std::env::var("KING_TEMP").ok().filter(|v| !v.is_empty());
     let mut think_budget = std::env::var("KING_THINK_BUDGET").ok().filter(|v| !v.is_empty())
         .map(|v| v.parse::<usize>().map_err(|_| "KING_THINK_BUDGET")).transpose()?;
     let mut mcp_proxy = std::env::var("KING_MCP_PROXY").is_ok_and(|v| v == "1");
@@ -643,6 +645,7 @@ fn main() -> Res<()> {
             "--port" => port = v()?.parse().map_err(|_| "--port")?,
             "--alias" => alias = v()?,
             "--reasoning" => reasoning = Some(v()?),
+            "--temp" => temp = Some(v()?),
             "--think-budget" => think_budget = Some(v()?.parse().map_err(|_| "--think-budget")?),
             "--ui-mcp-proxy" => mcp_proxy = true,
             "--mmproj" => mmproj = Some(v()?),
@@ -654,6 +657,10 @@ fn main() -> Res<()> {
     }
     if let Some(r) = reasoning {
         api::DEFAULT_EFFORT.set(api::effort_of(&r).map_err(|_| "--reasoning / KING_REASONING: off|low|high|xhigh")?).ok();
+    }
+    if let Some(t) = temp {
+        let t = t.trim().parse::<f32>().ok().filter(|t| t.is_finite() && *t >= 0.0).ok_or("--temp / KING_TEMP: numero >= 0 (0 = greedy)")?;
+        sample::DEFAULT_TEMP.set(t).ok();
     }
     let model = model.ok_or("--model GGUF (o primeiro shard) ou KING_MODEL obrigatorio")?;
     let g = Gguf::open(&model).map_err(|e| format!("{model}: {e}"))?;

@@ -697,6 +697,20 @@ static __device__ __forceinline__ void quant_body(const float* __restrict__ x, i
 extern "C" __global__ void __launch_bounds__(128) mmq_quant_d4(QARGS) { quant_body<false>(x, ldx, gcol, gshift, ngp, gw, sw, K, ycols, vy); }
 extern "C" __global__ void __launch_bounds__(128) mmq_quant_ds4(QARGS) { quant_body<true>(x, ldx, gcol, gshift, ngp, gw, sw, K, ycols, vy); }
 
+// y quantizado por token ([K/128][T][144 B]) -> y das colunas compactas dos pares: dst[kb][c] = src[kb][gcol[c] >> 3], o mesmo
+// resultado do quant com gather (que relia o x f32 8 vezes, um por par) copiando blocos de 144 B. Colunas c >= *ngp * gw
+// ou >= np nao sao escritas (como no quant); gcol[c] < 0 zera o bloco. Um thread por pedaco de 16 B; thread = (kb, c, pedaco).
+extern "C" __global__ void __launch_bounds__(256) mmq_gather_y(const int4* __restrict__ src, const int* __restrict__ gcol, const int* __restrict__ ngp,
+        int gw, int nkb, int T, int np, int4* __restrict__ dst) {
+    const long long idx = (long long)blockIdx.x * 256 + threadIdx.x;
+    const int q = (int)(idx % 9);
+    const long long r = idx / 9;
+    const int c = (int)(r % np), kb = (int)(r / np);
+    if (kb >= nkb || c >= *ngp * gw) return;
+    const int p = gcol[c];
+    dst[(r) * 9 + q] = p < 0 ? make_int4(0, 0, 0, 0) : src[((long long)kb * T + (p >> 3)) * 9 + q];
+}
+
 // ------------------------------------------------------------------------------------------ MoE: tiles por expert
 // Os npair pares (token*8 + slot, ids[p] = expert) ordenados por expert em gcol (colunas compactas, sem enchimento) e
 // os tiles de ate gw colunas de um mesmo expert: gid[g] = expert, gcl[g] = coluna inicial << 8 | colunas, *ngp = tiles

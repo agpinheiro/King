@@ -53,7 +53,7 @@ pub fn pick_split(tiles: usize, nit: usize, cap: usize, nsm: usize) -> usize {
     (1..=nit.min(16).min(cap.max(1))).min_by(|&a, &b| cost(a).partial_cmp(&cost(b)).unwrap()).unwrap_or(1)
 }
 
-pub struct Mmq { _m: Module, f: HashMap<String, Function>, quant: [Function; 2], reduce: Function, group: Function, nsm: usize }
+pub struct Mmq { _m: Module, f: HashMap<String, Function>, quant: [Function; 2], reduce: Function, group: Function, gather: Function, nsm: usize }
 
 impl Mmq {
     /// `nsm`: SMs do dispositivo (`Device::attr(ATTR_SM_COUNT)`), para o split-K.
@@ -72,7 +72,7 @@ impl Mmq {
                 }
             }
         }
-        Ok(Self { quant: [m.function("mmq_quant_d4")?, m.function("mmq_quant_ds4")?], reduce: m.function("mmq_reduce")?, group: m.function("mmq_moe_group")?, f, _m: m, nsm })
+        Ok(Self { quant: [m.function("mmq_quant_d4")?, m.function("mmq_quant_ds4")?], reduce: m.function("mmq_reduce")?, group: m.function("mmq_moe_group")?, gather: m.function("mmq_gather_y")?, f, _m: m, nsm })
     }
 
     /// Quantiza `ncols` colunas de `k` valores para `y` (layout do `ty` que vai consumir). Coluna c le `x + src*ldx`, com
@@ -86,6 +86,16 @@ impl Mmq {
         let cfg = Launch { grid: (ncols as u32, k.div_ceil(512) as u32, 1), block: (128, 1, 1), smem: 0 };
         // SAFETY: mmq_quant_*(const float*, int, const int*, int, const int*, int, int, int, int, void*).
         unsafe { s.launch(self.quant[ds4(ty) as usize], cfg, &mut [arg!(x), arg!(ldx), arg!(gc), arg!(gsh), arg!(ng), arg!(gw), arg!(sw), arg!(kk), arg!(yc), arg!(y)]) }
+    }
+
+    /// `y` por coluna das colunas compactas dos pares a partir do `y` por token (`quant` de `t` colunas, `k` valores): a coluna
+    /// c de `dst` (np colunas) e a coluna `gcol[c] >> 3` de `src`. Igual ao `quant` com gather, sem reler o x f32 8 vezes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gather_y(&self, s: &Stream, src: u64, gcol: u64, ngp: u64, gw: usize, k: usize, t: usize, np: usize, dst: u64) -> king_cuda::Result<()> {
+        let (mut src, mut gc, mut ng, mut gw, mut nkb, mut t, mut np_, mut dst) = (src, gcol, ngp, gw as i32, (k / 128) as i32, t as i32, np as i32, dst);
+        let cfg = Launch { grid: ((np * (k / 128) * 9).div_ceil(256) as u32, 1, 1), block: (256, 1, 1), smem: 0 };
+        // SAFETY: mmq_gather_y(const int4*, const int*, const int*, int, int, int, int, int4*).
+        unsafe { s.launch(self.gather, cfg, &mut [arg!(src), arg!(gc), arg!(ng), arg!(gw), arg!(nkb), arg!(t), arg!(np_), arg!(dst)]) }
     }
 
     /// Lancamento cru. `w` = matriz `rows x cols` repacked (ou a primeira de varias, `mat_bytes` cada, com `moe`).

@@ -372,10 +372,10 @@ llama-server. It is an open proxy for whoever reaches the port: with `KING_HOST=
 One model, batch 1, requests queued; decode goes through the King Engine, as in `king` (`QR_MK=0` swaps in the graph).
 Flags: `--model`, `--ctx` (32768; up to ~345k, see [Long context](#long-context)), `--kv q4_0|f16` (q4_0; f16 at ctx 32768 leaves only ~1.4 GiB of VRAM free), `--host` (127.0.0.1), `--port` (8090), `--alias` (`king`, the name
 in `/v1/models`), `--reasoning off|low|high|xhigh` (reasoning effort when the request names none; default
-`high`), `--think-budget N` (ceiling of reasoning tokens when the request does not bring a smaller one; without it: only the automatic one
+`high`), `--temp T` (temperature when the request names none; 0 = greedy; default 0.8), `--think-budget N` (ceiling of reasoning tokens when the request does not bring a smaller one; without it: only the automatic one
 below), `--ui-mcp-proxy` (off), `--mmproj GGUF` (without: text only).
 All of this can also come from a `.env` in the folder the server runs from (or `--env FILE`): `KING_MODEL`, `KING_CTX`,
-`KING_KV`, `KING_HOST`, `KING_PORT`, `KING_ALIAS`, `KING_REASONING`, `KING_THINK_BUDGET`, `KING_MCP_PROXY`, `KING_MMPROJ`, `KING_CACHE_*` and any `QR_*`. Template in `.env.example`;
+`KING_KV`, `KING_HOST`, `KING_PORT`, `KING_ALIAS`, `KING_REASONING`, `KING_TEMP`, `KING_THINK_BUDGET`, `KING_MCP_PROXY`, `KING_MMPROJ`, `KING_CACHE_*` and any `QR_*`. Template in `.env.example`;
 priority: flag > environment variable > file.
 
 - Reasoning comes out in `reasoning_content` (OpenAI) or in a `thinking` block (Anthropic). Effort via `reasoning_effort`

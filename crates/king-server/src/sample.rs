@@ -20,10 +20,13 @@ pub struct Params {
     pub repeat_last_n: usize,
 }
 
+/// Temperatura quando o pedido nao diz (`--temp` / KING_TEMP; sem: 0,8, a do llama-server). 0 = greedy.
+pub static DEFAULT_TEMP: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+
 impl Default for Params {
-    /// Padroes do llama-server.
+    /// Padroes do llama-server, com a temperatura de `DEFAULT_TEMP`.
     fn default() -> Self {
-        Self { temperature: 0.8, top_k: 40, top_p: 0.95, min_p: 0.05, seed: None, repeat_penalty: 1.0, repeat_last_n: 64 }
+        Self { temperature: *DEFAULT_TEMP.get().unwrap_or(&0.8), top_k: 40, top_p: 0.95, min_p: 0.05, seed: None, repeat_penalty: 1.0, repeat_last_n: 64 }
     }
 }
 

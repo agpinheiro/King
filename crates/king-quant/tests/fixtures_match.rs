@@ -55,5 +55,7 @@ fn length_validation() {
     assert_eq!(dequant_row(GgmlType::Q8_0, &[0; 34], &mut d[..31]), Err(QuantError::BadElems { ty: GgmlType::Q8_0, n: 31 }));
     assert!(dequant_row(GgmlType::IQ4XS, &[0; 136], &mut d).is_ok());
     assert_eq!(GgmlType::from_id(23), Ok(GgmlType::IQ4XS));
-    assert_eq!(GgmlType::from_id(2), Err(QuantError::UnknownType(2)));
+    assert_eq!(GgmlType::from_id(2), Ok(GgmlType::Q4_0));
+    assert_eq!(GgmlType::from_id(16), Ok(GgmlType::IQ2XXS));
+    assert_eq!(GgmlType::from_id(24), Err(QuantError::UnknownType(24)));
 }

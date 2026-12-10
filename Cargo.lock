@@ -379,6 +379,9 @@ dependencies = [
 [[package]]
 name = "king-quant"
 version = "0.1.0"
+dependencies = [
+ "king-gguf",
+]
 
 [[package]]
 name = "king-server"

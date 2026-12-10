@@ -17,7 +17,9 @@ pub fn ty_from_gguf(t: king_gguf::GgmlType) -> Option<GgmlType> {
         G::Q6K => GgmlType::Q6K,
         G::IQ4XS => GgmlType::IQ4XS,
         G::IQ4NL => GgmlType::IQ4NL,
-        G::Unknown(_) => return None,
+        // tipos que so o king-convert le
+        G::Q4_0 | G::Q4_1 | G::Q5_0 | G::Q5_1 | G::Q2K | G::Q3K => return None,
+        G::IQ2XXS | G::IQ2XS | G::IQ2S | G::IQ3XXS | G::IQ3S | G::IQ1S | G::IQ1M | G::Unknown(_) => return None,
     })
 }
 
@@ -49,6 +51,7 @@ impl Gemv {
             GgmlType::Q6K => "gemv_q6_k",
             GgmlType::IQ4NL => "gemv_iq4_nl",
             GgmlType::IQ4XS => "gemv_iq4_xs",
+            t => return Err(bad(format!("gemv: sem kernel para {}", t.name()))),
         })
     }
 

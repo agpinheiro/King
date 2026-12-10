@@ -21,6 +21,16 @@ together with the PWA icons and the UI's service workers (`king-server` serves i
 files left out, the same lines stripped from `index.html`), and `crates/king-server/build.rs` generates the asset table
 from whatever is there.
 
+`crates/king-quant/src/quantize.rs` (the quantizers of `king-convert`: Q4_K, Q5_K, Q6_K, Q8_0, IQ4_XS, IQ4_NL, F16,
+BF16, with and without an importance matrix) the Q4_0/Q4_1/Q5_0/Q5_1/Q2_K/Q3_K dequantizers in
+`crates/king-quant/src/lib.rs` and the IQ1/IQ2/IQ3 dequantizers in `crates/king-quant/src/iq.rs` are ported line by line from `ggml/src/ggml-quants.c` and `ggml/src/ggml-impl.h`
+of the llama.cpp build in use (`make_qx_quants`, `make_qkx2_quants`, `make_qkx3_quants`, `make_qp_quants`,
+`quantize_row_*_ref`/`_impl`, `quantize_row_iq4_nl_impl`, the fp16/bf16 conversions, `dequantize_row_*`); the grids in `crates/king-quant/src/iq_grids.rs` are the tables of
+`ggml/src/ggml-common.h`, generated from it by
+`tools/quantgold/mkgrids.py`. The imatrix reader in
+`crates/king-quant/src/bin/king-convert/imatrix.rs` reads the formats of llama.cpp's `tools/imatrix` and
+`tools/quantize`. `tools/quantgold/` links llama.cpp's `ggml-base` to check that they agree bit for bit.
+
 ```
 MIT License
 

@@ -5,6 +5,7 @@ macro_rules! err { ($($t:tt)*) => { Error(format!($($t)*)) } }
 
 mod hparams;
 pub use hparams::Qwen4Hparams;
+pub mod write;
 
 use std::collections::HashMap;
 use std::fmt;
@@ -76,12 +77,25 @@ pub enum GgmlType {
     F32,
     F16,
     BF16,
+    Q4_0,
+    Q4_1,
+    Q5_0,
+    Q5_1,
     Q8_0,
+    Q2K,
+    Q3K,
     Q4K,
     Q5K,
     Q6K,
     IQ4XS,
     IQ4NL,
+    IQ2XXS,
+    IQ2XS,
+    IQ2S,
+    IQ3XXS,
+    IQ3S,
+    IQ1S,
+    IQ1M,
     Unknown(u32),
 }
 
@@ -91,13 +105,53 @@ impl GgmlType {
             0 => Self::F32,
             1 => Self::F16,
             30 => Self::BF16,
+            2 => Self::Q4_0,
+            3 => Self::Q4_1,
+            6 => Self::Q5_0,
+            7 => Self::Q5_1,
             8 => Self::Q8_0,
+            10 => Self::Q2K,
+            11 => Self::Q3K,
             12 => Self::Q4K,
             13 => Self::Q5K,
             14 => Self::Q6K,
             23 => Self::IQ4XS,
             20 => Self::IQ4NL,
+            16 => Self::IQ2XXS,
+            17 => Self::IQ2XS,
+            22 => Self::IQ2S,
+            18 => Self::IQ3XXS,
+            21 => Self::IQ3S,
+            19 => Self::IQ1S,
+            29 => Self::IQ1M,
             n => Self::Unknown(n),
+        }
+    }
+    pub fn id(self) -> u32 {
+        match self {
+            Self::F32 => 0,
+            Self::F16 => 1,
+            Self::BF16 => 30,
+            Self::Q4_0 => 2,
+            Self::Q4_1 => 3,
+            Self::Q5_0 => 6,
+            Self::Q5_1 => 7,
+            Self::Q8_0 => 8,
+            Self::Q2K => 10,
+            Self::Q3K => 11,
+            Self::Q4K => 12,
+            Self::Q5K => 13,
+            Self::Q6K => 14,
+            Self::IQ4XS => 23,
+            Self::IQ4NL => 20,
+            Self::IQ2XXS => 16,
+            Self::IQ2XS => 17,
+            Self::IQ2S => 22,
+            Self::IQ3XXS => 18,
+            Self::IQ3S => 21,
+            Self::IQ1S => 19,
+            Self::IQ1M => 29,
+            Self::Unknown(n) => n,
         }
     }
     /// (elements per block, bytes per block); None for types this crate has no size for.
@@ -105,12 +159,25 @@ impl GgmlType {
         Some(match self {
             Self::F32 => (1, 4),
             Self::F16 | Self::BF16 => (1, 2),
+            Self::Q4_0 => (32, 18),
+            Self::Q4_1 => (32, 20),
+            Self::Q5_0 => (32, 22),
+            Self::Q5_1 => (32, 24),
             Self::Q8_0 => (32, 34),
             Self::IQ4NL => (32, 18),
+            Self::Q2K => (256, 84),
+            Self::Q3K => (256, 110),
             Self::Q4K => (256, 144),
             Self::Q5K => (256, 176),
             Self::Q6K => (256, 210),
             Self::IQ4XS => (256, 136),
+            Self::IQ2XXS => (256, 66),
+            Self::IQ2XS => (256, 74),
+            Self::IQ2S => (256, 82),
+            Self::IQ3XXS => (256, 98),
+            Self::IQ3S => (256, 110),
+            Self::IQ1S => (256, 50),
+            Self::IQ1M => (256, 56),
             Self::Unknown(_) => return None,
         })
     }
@@ -207,6 +274,8 @@ impl<'a> Cur<'a> {
 
 struct Parsed {
     meta: HashMap<String, Value>,
+    /// (key, byte range of the whole encoded entry), in file order.
+    kv_raw: Vec<(String, std::ops::Range<usize>)>,
     tensors: Vec<TensorInfo>,
     alignment: u64,
 }
@@ -239,10 +308,13 @@ fn parse(b: &[u8], shard: usize) -> Result<Parsed> {
         return Err(err!("header counts ({n_kv} kv, {n_tensors} tensors) exceed file size"));
     }
     let mut meta = HashMap::new();
+    let mut kv_raw = Vec::with_capacity(n_kv as usize);
     for _ in 0..n_kv {
+        let start = c.p;
         let key = c.string()?;
         let ty = c.u32()?;
         let v = c.value(ty, 0).map_err(|e| err!("key {key}: {e}"))?;
+        kv_raw.push((key.clone(), start..c.p));
         if meta.insert(key.clone(), v).is_some() {
             return Err(err!("duplicate metadata key {key}"));
         }
@@ -291,7 +363,7 @@ fn parse(b: &[u8], shard: usize) -> Result<Parsed> {
         }
         tensors.push(TensorInfo { name, ty, shape, offset, nbytes, shard });
     }
-    Ok(Parsed { meta, tensors, alignment })
+    Ok(Parsed { meta, kv_raw, tensors, alignment })
 }
 
 /// `foo-00001-of-00002.gguf` -> Some((prefix "foo", total 2)); the shard number must be 1.
@@ -307,7 +379,9 @@ fn split_pattern(path: &Path) -> Option<(String, u32)> {
 
 pub struct Gguf {
     shards: Vec<memmap2::Mmap>,
+    paths: Vec<PathBuf>,
     meta: HashMap<String, Value>,
+    kv_raw: Vec<(String, std::ops::Range<usize>)>,
     tensors: Vec<TensorInfo>,
     index: HashMap<String, usize>,
     alignment: u64,
@@ -338,7 +412,15 @@ impl Gguf {
                 paths.push(first.with_file_name(format!("{prefix}-{i:05}-of-{count:05}.gguf")));
             }
         }
-        let mut g = Gguf { shards: vec![m0], meta: p0.meta, tensors: vec![], index: HashMap::new(), alignment: p0.alignment };
+        let mut g = Gguf {
+            shards: vec![m0],
+            paths: paths.clone(),
+            meta: p0.meta,
+            kv_raw: p0.kv_raw,
+            tensors: vec![],
+            index: HashMap::new(),
+            alignment: p0.alignment,
+        };
         g.add_tensors(p0.tensors)?;
         for (i, p) in paths.iter().enumerate().skip(1) {
             let (m, pp) = map(p)?;
@@ -373,6 +455,14 @@ impl Gguf {
 
     pub fn alignment(&self) -> u64 { self.alignment }
     pub fn n_shards(&self) -> usize { self.shards.len() }
+    pub fn shard_path(&self, i: usize) -> &Path { &self.paths[i] }
+    /// Every byte of shard `i` (header included).
+    pub fn shard_bytes(&self, i: usize) -> &[u8] { &self.shards[i] }
+    /// The first shard's metadata entries in file order, each as its exact encoded bytes
+    /// (key, type, value), ready to be written to another GGUF.
+    pub fn metadata_raw(&self) -> impl Iterator<Item = (&str, &[u8])> {
+        self.kv_raw.iter().map(|(k, r)| (k.as_str(), &self.shards[0][r.clone()]))
+    }
     /// Metadata of the first shard.
     pub fn metadata(&self) -> &HashMap<String, Value> { &self.meta }
     pub fn tensors(&self) -> &[TensorInfo] { &self.tensors }

@@ -1,0 +1,10 @@
+@echo off
+rem Builds quantgold.exe against the existing llama.cpp build (does not touch it).
+rem Run with:  set PATH=E:\DEV\turboquant\llama.cpp\build\bin\Release;%PATH%   and then quantgold.exe
+setlocal
+set LCPP=E:\DEV\turboquant\llama.cpp
+call "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
+cd /d %~dp0
+cl /nologo /std:c++17 /O2 /EHsc /MD /W3 /wd4996 /utf-8 /I%LCPP%\ggml\include quantgold.cpp ^
+   /Fe:quantgold.exe /link /LIBPATH:%LCPP%\build\ggml\src\Release ggml-base.lib || exit /b 1
+echo built %~dp0quantgold.exe

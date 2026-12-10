@@ -17,6 +17,39 @@ todo mundo confunde com poder. Aqui o motor existe de verdade.
 
 ## Quick start
 
+### Com o instalador (o jeito fácil)
+
+Precisa de uma RTX 3090 (24 GB), do driver da NVIDIA 580 ou mais novo, de 32 GB de RAM e de ~33 GB de disco para os
+modelos. Sem CUDA Toolkit, Rust nem compilador.
+
+**1. Instalar.** O instalador confere o driver, baixa o último [release](https://github.com/agpinheiro/King/releases) e
+confere o SHA256. Com `-Models` / `--models` ele baixa também o modelo e o drafter (33 GB; precisa do `hf`:
+`pip install -U huggingface_hub`).
+
+```powershell
+# Windows (PowerShell): instala em %LOCALAPPDATA%\King, com os modelos
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/agpinheiro/King/main/install.ps1))) -Models
+# em outra pasta
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/agpinheiro/King/main/install.ps1))) -Dir D:\King -Models
+```
+
+```sh
+# Linux ou WSL2 (glibc 2.35+, p. ex. Ubuntu 22.04): instala em ~/king, com os modelos
+curl -fsSL https://raw.githubusercontent.com/agpinheiro/King/main/install.sh | sh -s -- --models
+```
+
+**2. Subir.** `king.bat` na pasta da instalação (Windows; dá para abrir com dois cliques) ou `~/king/king.sh` (Linux). A
+subida leva ~2 min.
+
+**3. Usar.** Abra `http://127.0.0.1:8090/`. O Claude Code e os clientes OpenAI apontam para o mesmo endereço (veja
+[Servidor](#servidor)).
+
+Já tem o modelo? Instale sem `-Models` / `--models` e ajuste `KING_MODEL` (e, para a decodificação especulativa,
+`KING_SPEC=1` e `KING_DFLASH2`) no `.env` da pasta da instalação. O instalador só grava o `.env` na primeira
+instalação: rodar de novo atualiza os binários e mantém a sua configuração.
+
+### Compilando do código
+
 **Requisitos**
 
 | | |

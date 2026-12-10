@@ -42,4 +42,9 @@ fn main() {
     }
     s += "];\n";
     std::fs::write(PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("ui_assets.rs"), s).unwrap();
+    // icone do king-server.exe (assets/king.ico)
+    if std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|o| o == "windows") {
+        println!("cargo:rerun-if-changed=assets/king.ico");
+        embed_resource::compile("assets/king.rc", embed_resource::NONE).manifest_optional().unwrap();
+    }
 }

@@ -14,11 +14,13 @@ esac
 export CARGO_TARGET_DIR=target/dist QR_CUDA_ARCHS=86,120
 cargo build --release -p king-server
 cargo build --release -p king-model --example king
+cargo build --release -p king-quant --bin king-convert
 name=king-$V-$os-x64
 out=dist/$name
 rm -rf "$out" && mkdir -p "$out"
-cp target/dist/release/king-server$exe target/dist/release/examples/king$exe "$out/"
+cp target/dist/release/king-server$exe target/dist/release/examples/king$exe target/dist/release/king-convert$exe "$out/"
 cp .env.example LICENSE THIRD_PARTY.md README*.md "$out/"
+mkdir -p "$out/docs" && cp docs/convert.md "$out/docs/"
 if [ $os = windows ]; then
     # lancador: sobe o king-server com o .env desta pasta; argumentos extras vencem o .env
     printf '%s\r\n' '@echo off' 'rem Sobe o king-server com o .env desta pasta. Argumentos extras vencem o .env: king.bat --ctx 65536' \
@@ -28,7 +30,7 @@ if [ $os = windows ]; then
 else
     printf '%s\n' '#!/bin/sh' '# Sobe o king-server com o .env desta pasta. Argumentos extras vencem o .env: ./king.sh --ctx 65536' \
         'cd "$(dirname "$0")"' '[ -f .env ] || cp .env.example .env' 'exec ./king-server "$@"' > "$out/king.sh"
-    chmod +x "$out/king.sh" "$out/king-server" "$out/king"
+    chmod +x "$out/king.sh" "$out/king-server" "$out/king" "$out/king-convert"
     tar -C dist -czf "dist/$name.tar.gz" "$name"
     pkg=$name.tar.gz
 fi

@@ -266,6 +266,12 @@ King is not a generic GGUF runner:
 - **CUDA graph (`QR_MK=0`, ~25 % slower):** accepts the types `king-quant` knows (F32, F16, BF16, Q8_0,
   Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS), but was only tested with this file. Q2_K/Q3_K, IQ1/IQ2/IQ3, Q4_0/Q5_0 and MXFP4
   do not run on any path.
+- **Other quantizations: convert them with `king-convert`.** It takes any `qwen4exp` GGUF (F32/F16/BF16, Q4_0–Q8_0,
+  Q2_K–Q6_K, IQ1–IQ4; not MXFP4) and writes exactly the types the King Engine expects, bit-exact with llama.cpp's
+  quantizer: `king-convert IN-00001-of-00002.gguf OUT-00001-of-00002.gguf`. The PLE shard, when identical, becomes a hard
+  link. The output always has this file's size (20.5 GB + PLE) and at most the source's quality. Tested from `UD-Q4_K_M`
+  (PPL 4.53, the same as `UD-IQ4_XS`) and `UD-Q2_K_XL`; it ships in the release packages. Details and `--imatrix` in
+  [`docs/convert.md`](docs/convert.md).
 
 - **Windows:** CUDA 13.2 in the default path and the MSVC build tools (`build.rs` finds `cl.exe` through `vswhere`).
 - **Linux** (tested on WSL2, Ubuntu 22.04): NVIDIA driver, `gcc`, CUDA 13.2 in `/usr/local/cuda` (or `QR_NVCC`

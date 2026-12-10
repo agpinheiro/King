@@ -312,6 +312,7 @@ $K --spec --prompt prompt.txt -n 400 --kv q4_0 --ctx 32768   # speculative decod
 | `KING_PF_LEND=0` | king-server: without VRAM for the 2048 block, does not lend the workspace the King Engine's per-column copies (~560 MiB that only decode reads; with the loan, prompts of 2048 tokens or more go in blocks of 2048 and the copies come back from a pinned-RAM mirror, ~25 ms per request) |
 | `QR_PF_LEND=n` | `king`: blocks above n columns use this loan (prompts of 2048 tokens or more; below that the block stays at n) |
 | `QR_PF_GDN=0` / `QR_PF_HCE=0` / `QR_PF_HCQ=0` | prefill with the GDN recurrence token by token / without the `hc_pre` fused into `hc_up` / without the `xn` already quantized for `hc_down` |
+| `QR_PF_HCM=0` / `QR_PF_GQ=0` | prefill with the old 4-block `moe_post_norm` / with the old per-pair quantization of the MoE input (both bit-exact with the default) |
 | `QR_VRAM=1` | prints at load the VRAM requested and used per part (weights, KV, King Engine, workspace) |
 | `QR_PLE_WARM=1` / `0` | always / never brings the whole PLE table (10.7 GiB) into the page cache in a thread at load; without the variable, only with available RAM ≥ 2× the table |
 | `QR_PLE_PRE=1` | the King Engine goes back to building `ple_embd` on the host before the launch (instead of the 16 raw rows with the kernel already running), for A/B |

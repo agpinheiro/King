@@ -200,3 +200,59 @@ sh tools/gpulock.sh target/release/examples/king --ppl E:/DEV/King/logs/novel.tx
 # teste do GDN em chunks contra a recorrencia
 cargo test --release -p king-model gdn_chunk   # (na GPU: --no-run e o exe sob o tools/gpulock.sh)
 ```
+
+## Rodada 2: fusão do HC (branch ke-hcf)
+
+Ponto de partida: main depois do ke-pf/ke-pf2. O `hc_pre` já estava fundido no epílogo do `hc_up`, o `post_norm` já
+saía quantizado e só gravava a escala `kout`; sobrou medir de novo a cadeia do HC e atacar o que estava longe do teto.
+
+### Contabilidade das passadas (nsys, T=2048, por chamada)
+
+| passada | antes | depois | nota |
+|---|---|---|---|
+| `hc_post_norm_t` | 204 us | 204 us | ~832 GB/s, no teto |
+| `moe_post_norm_t` | 520 us (~585 GB/s) | 362 us (`moe_post_norm4_t`, ~840 GB/s) | 4 blocos por token releiam o mesmo `down` [8][2048] do L2 |
+| hc_down + `mmq_reduce` | 148 + 17 us | igual | MMQ q8_0, uma tile de 4 linhas desperdiçada |
+| `hc_split_t` + quant do lo | 5,5 + 3,5 us | igual | |
+| hc_up (`mmq_q6_k_h128`) | 255 us | igual | 255 regs, 1 bloco/SM; a sigmoide (expf + divisão IEEE) custa ~66 us |
+| quant `a` do MoE para os pares | 120 us (gather-quant) + 28 us (shared) | 53 us (`mmq_gather_y`) + 26 us (`mmq_quant_d4`) | |
+
+A cadeia do HC era ~1580 us por camada (~16-19% do prefill; `QR_PF_PROF=1`: 0,156 s de 0,814 s a 4096).
+
+### Mudanças
+
+| # | mudança | chave | bit-exato | 4096 | 16k | 32k | sessão 16k+8k |
+|---|---|---|---|---|---|---|---|
+| 0 | main | | | 5139 | 4867 | 4615 | 4363 |
+| 1 | `moe_post_norm4_t`: um bloco de 1024 por token, o ffn sai uma vez (smem), mesma ordem de soma | `QR_PF_HCM=0` volta | sim (logits 0, S igual, greedy 50/50) | 5158 | 4878 | 4628 | 4541 |
+| 2 | o `a` do MoE é quantizado uma vez por token e `mmq_gather_y` copia os blocos q8_1 para as colunas dos pares; o shared reaproveita | `QR_PF_GQ=0` volta | sim (idem) | 5274 | 4958 | 4732 | 4568 |
+
+t/s, T=2048, KV q4_0, 2 rodadas intercaladas por variante (ruído ~2%). Ganho total: +2,6% a 4k, +1,9% a 16k, +2,5% a
+32k, +4,7% na linha de sessão. O caso 512 ficou dentro do ruído (uma rodada do e4 caiu para 3337).
+PPL warpeace ctx 4096, 24 chunks: 5,0839 +/- 0,0522, idêntico à main (mesmo binário de referência). Workspace igual
+(642,7 MiB a T=2048): sem VRAM nova. `cargo test --release --workspace` verde. O decode não mudou: só os kernels do
+prefill foram tocados e o fatbin do `s6.cu` nem foi recompilado.
+
+### O que falhou e foi revertido
+
+- `__launch_bounds__(256,3)` no `moe_post_norm_t`: 520 -> 642 us (spills).
+- Ler o y dos pares por índice dentro do MMQ gate/up: bit-exato, mas `mmq_iq4_xs_m64` foi de 1536 para 2506 us (leituras
+  de 144 B espalhadas). Trocado pela cópia `mmq_gather_y`.
+- hc_up com J=64/32 e `__launch_bounds__(256,2)`: 260/241 us contra 255, sem ganho real. Tirar os loads de R do
+  epílogo também não mudou nada (259 us).
+
+### O que sobra no balde do HC
+
+`hc_post_norm` está no teto de banda; hc_down é taxa de MMQ; o hc_up (255 us) é limitado pela sigmoide exata e por 1
+bloco/SM. Fundir `mmq_reduce` + `hc_split` + quant do lo daria ~0,3%; guardar `down` em bf16 não é bit-exato.
+
+### Reproduzir
+
+```
+# bit-exato
+QR_PFCHECK_T="QR_PF_HCM=0,QR_PF_HCM=1" sh tools/gpulock.sh target/release/examples/king --pfcheck E:/DEV/turboquant/data/warpeace.txt --pflen 4096 -n 50 --ctx 8192
+QR_PFCHECK_T="QR_PF_GQ=0,QR_PF_GQ=1"   sh tools/gpulock.sh target/release/examples/king --pfcheck E:/DEV/turboquant/data/warpeace.txt --pflen 4096 -n 50 --ctx 8192
+# velocidade: os mesmos comandos acima com QR_PREFILL_T=2048, alternando QR_PF_HCM=0 QR_PF_GQ=0 (main) e o padrão
+# PPL
+sh tools/gpulock.sh target/release/examples/king --ppl E:/DEV/turboquant/data/warpeace.txt --ctx 4096 --chunks 24
+```

@@ -1443,6 +1443,22 @@ O custo medio do rascunho caiu de 1,2-1,3 ms para 1,0-1,1 ms: o portao corta os 
 - **Conserto.** `observe_v` passa a aceitar cada amostra limitada a 2x a media atual: um passo travado move a media
   10 %, e nao 100x.
 
+**Custo que um trecho lento inflou nao voltava (corrigido em 2026-12-10, branch `ke-polfix`).**
+- **O caso (log do usuario).** king-server com ctx 256000 e so ~1 GiB de VRAM livre. Num pedido, ~1170 rascunhos de 3
+  sairam a ~14 ms cada (o normal e ~1,1; a VRAM no limite, o WDDM paginando). O custo do rascunho de 3 foi a 6,63 ms e o
+  V(4) de ~13,8 a 16,7 ms.
+- **Por que nao voltava.** O limite de 2x por amostra so segura um passo isolado; um trecho lento longo leva a media
+  junto. Passado o trecho, o tamanho caro deixa de ser escolhido, nao e mais medido e a estimativa fica parada:
+  `rascunhos de 3` congelou em 2784 pelo resto da sessao, com mais passos T = 1 nos pedidos seguintes. O custo do
+  rascunho por tamanho nem tinha o limite de 2x.
+- **Conserto (`observe` em `spec.rs`).** O custo do rascunho por tamanho e o V(T) usam a mesma media movel com o limite
+  de 2x. Cada tamanho sem amostra ha mais de 64 observacoes anda 2 % por observacao para o tamanho medido agora, vezes
+  a razao dos priors (`d_cost0`, a tabela inicial do V(T)). O de 3 a 6,63 ms volta a ~1,1 em ~250 rascunhos de 7 e
+  volta a ser escolhido (`stale_cost_recovers`).
+- **Sem mudanca no caso normal.** O `deep-edit` (29k, q4_0, ctx 32768, 1500 tokens) mede o mesmo antes e depois, com
+  ids iguais: T 0 375,2 -> 376,8 t/s, T 0,8 371,8 -> 373,7. Com o `.env` do usuario (ctx 256000, `QR_GDN16=1`, mmproj,
+  folga 1024) o main mede 372,8 / 375,1: a lentidao do log era a VRAM, nao o motor.
+
 **Achado: a saida amostrada nao e invariante a politica (pre-existente; corrigido em 2026-12-07, branch `ke-samp`).**
 - **O caso.** `deep-new/high/T0,8` (semente 7) diverge do T = 1 no token 259 com a regra antiga (2a rodada), com a
   nova e com `QR_VERIFY_EXACT=1`. A 1a rodada da regra antiga nao diverge. `deep-explain/high/T0,8` diverge no 459 em

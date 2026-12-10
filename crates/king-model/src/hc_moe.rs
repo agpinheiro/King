@@ -17,7 +17,7 @@ pub const MOE_SUM_CLAMP: f32 = 6.103_515_6e-5;
 
 pub struct HcMoe {
     _m: Module,
-    norm: Function, split: Function, pre: Function, post: Function, post_norm: Function, moe_pn: Function, moe_pn_t: Function,
+    norm: Function, split: Function, pre: Function, post: Function, post_norm: Function, moe_pn: Function, moe_pn_t: Function, moe_pn4_t: Function,
     route: Function, swiglu: Function, swiglu_gu: Function, dot: Function, out: Function,
     norm_t: Function, split_t: Function, pre_t: Function, post_t: Function, post_norm_t: Function, route_t: Function, dot_t: Function, out_t: Function,
 }
@@ -29,7 +29,7 @@ impl HcMoe {
         let m = Module::load(cubin::HC_MOE)?;
         Ok(Self {
             norm: m.function("hc_norm")?, split: m.function("hc_split")?, pre: m.function("hc_pre")?,
-            post: m.function("hc_post")?, post_norm: m.function("hc_post_norm")?, moe_pn: m.function("moe_post_norm")?, moe_pn_t: m.function("moe_post_norm_t")?, route: m.function("moe_route")?, swiglu: m.function("swiglu")?,
+            post: m.function("hc_post")?, post_norm: m.function("hc_post_norm")?, moe_pn: m.function("moe_post_norm")?, moe_pn_t: m.function("moe_post_norm_t")?, moe_pn4_t: m.function("moe_post_norm4_t")?, route: m.function("moe_route")?, swiglu: m.function("swiglu")?,
             swiglu_gu: m.function("swiglu_gu")?,
             dot: m.function("dot_f32")?, out: m.function("moe_out")?,
             norm_t: m.function("hc_norm_t")?, split_t: m.function("hc_split_t")?, pre_t: m.function("hc_pre_t")?, post_t: m.function("hc_post_t")?,
@@ -151,7 +151,13 @@ impl HcMoe {
     pub fn moe_post_norm_t(&self, s: &Stream, down: u64, wts: u64, shexp: u64, sgate: u64, ssg: usize, r: u64, inject: u64, gamma: u64, xn: u64, yq: u64, kout: u64, t: usize) -> Result<()> {
         let (mut d, mut w, mut sh, mut sg, mut r, mut i, mut g, mut x, mut eps, mut ko) = (down, wts, shexp, sgate, r, inject, gamma, xn, RMS_EPS, kout);
         let (mut ssg, mut sr, mut si, mut sx, mut yq, mut yc) = (ssg as i32, (HC * N_EMBD) as i32, 4i32, (HC * N_EMBD) as i32, yq, t as i32);
-        unsafe { s.launch(self.moe_pn_t, Self::cfg_t(HC as u32, t, 256), &mut [arg!(d), arg!(w), arg!(sh), arg!(sg), arg!(r), arg!(i), arg!(g), arg!(x), arg!(eps), arg!(ssg), arg!(sr), arg!(si), arg!(sx), arg!(yq), arg!(yc), arg!(ko)]) }
+        let args = &mut [arg!(d), arg!(w), arg!(sh), arg!(sg), arg!(r), arg!(i), arg!(g), arg!(x), arg!(eps), arg!(ssg), arg!(sr), arg!(si), arg!(sx), arg!(yq), arg!(yc), arg!(ko)];
+        // QR_PF_HCM=0: 4 blocos de 256 por token (cada um relendo o `down`); padrao: 1 bloco de 1024 (moe_post_norm4_t)
+        if std::env::var("QR_PF_HCM").is_ok_and(|v| v == "0") {
+            unsafe { s.launch(self.moe_pn_t, Self::cfg_t(HC as u32, t, 256), args) }
+        } else {
+            unsafe { s.launch(self.moe_pn4_t, Launch { grid: (t as u32, 1, 1), block: (1024, 1, 1), smem: 0 }, args) }
+        }
     }
     pub fn moe_route_t(&self, s: &Stream, logits: u64, ids: u64, wts: u64, t: usize) -> Result<()> {
         let (mut l, mut i, mut w, mut sl, mut si, mut sw) = (logits, ids, wts, N_ROUTER as i32, N_USED as i32, N_USED as i32);

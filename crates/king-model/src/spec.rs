@@ -194,6 +194,22 @@ const DKS: [usize; 3] = [3, 5, 7];
 /// Peso do ultimo rascunho na estimativa da aceitacao por slot do proximo (o que escolhe o tamanho).
 const DK_EMA: f64 = 0.5;
 fn d_cost0(dk: usize) -> f64 { 1.05 + 0.12 * dk.saturating_sub(3) as f64 }
+/// Observacoes sem amostra de um tamanho a partir das quais a estimativa dele anda para a dos medidos (`observe`).
+const STALE: u32 = 64;
+
+/// Media movel de `est[i]` com a amostra `ms`, limitada a 2x a media (um passo travado nao prende a estimativa la em
+/// cima), e, para cada tamanho sem amostra ha mais de `STALE` observacoes, 2 % do caminho ate est[i] * prior[j] / prior[i]
+/// (o medido agora, na razao dos priors). Sem isso um tamanho que um trecho lento deixou caro nao era mais escolhido, nao
+/// era mais medido e ficava caro para sempre (log do usuario, 2026-12-10: o rascunho de 3 foi a 6,63 ms num trecho com a
+/// VRAM no limite e nunca mais rascunhou; o normal e ~1,1 ms).
+fn observe(est: &mut [f64], age: &mut [u32], prior: &[f64], i: usize, ms: f64) {
+    est[i] = 0.9 * est[i] + 0.1 * ms.min(2.0 * est[i]);
+    for j in 1..est.len() {
+        if j == i { age[j] = 0; continue; }
+        age[j] = age[j].saturating_add(1);
+        if age[j] > STALE && prior[i] > 0.0 { est[j] += 0.02 * (est[i] * prior[j] / prior[i] - est[j]); }
+    }
+}
 
 /// Uma continuacao proposta em `hist.len() == at` (o lookup inteiro, ate KMAX, ou o rascunho inteiro do DFlash2), esperando
 /// os tokens emitidos para ser resolvida: quantas posicoes teriam sido aceitas se ela inteira tivesse sido verificada.
@@ -258,6 +274,10 @@ pub struct Policy {
     /// custo do rascunho por tamanho (ms, media movel 0,1 por tamanho) e quantos de cada
     pub d_costk: [f64; KMAX + 1],
     pub dk_n: [u64; KMAX + 1],
+    /// observacoes desde a ultima amostra de cada tamanho (rascunho, V(T)) e a tabela inicial do V(T) (`observe`)
+    dk_age: [u32; KMAX + 1],
+    v_age: [u32; KMAX + 2],
+    v0: [f64; KMAX + 2],
     /// tamanho do ultimo rascunho e a estimativa da aceitacao calibrada por slot do proximo (media movel dos rascunhos)
     last_dk: usize,
     prev_acc: Vec<f64>,
@@ -268,7 +288,7 @@ pub struct Policy {
 
 impl Policy {
     pub fn new(cost: Cost, dflash: bool, dk: usize) -> Self {
-        Policy { cost, tried: [[2.0; KMAX + 1]; BUCKETS.len()], accd: [[L_PRIOR; KMAX + 1]; BUCKETS.len()], pend: vec![], lk: Lookup::new(),
+        Policy { v0: cost.0, v_age: [0; KMAX + 2], dk_age: [0; KMAX + 1], cost, tried: [[2.0; KMAX + 1]; BUCKETS.len()], accd: [[L_PRIOR; KMAX + 1]; BUCKETS.len()], pend: vec![], lk: Lookup::new(),
                  dk: k_fit(dk.clamp(1, KMAX)), dflash, dflash_min: std::env::var("KING_SPEC_DMIN").ok().and_then(|v| v.parse().ok()).unwrap_or(6),
                  lookup: true, d_force: false, d_tried: [2.0; KMAX + 1], d_accd: [1.4; KMAX + 1],
                  d_cost: 1.4, d_skip: 0, d_shadow: 0, stats: [[0; 4]; 2], t1_steps: 0,
@@ -475,12 +495,15 @@ impl Policy {
         // o preco do ms: tokens/ms deste passo pela tabela online (o rascunho do DFlash2 entra se foi feito)
         let dc = if self.conf && !self.d_force { self.d_costk[self.last_dk] } else { self.d_cost };
         let t = self.cost.v(k + 1) + if self.drafted { dc } else { 0.0 };
-        if self.drafted && ms > 0.0 { let c = &mut self.d_costk[self.last_dk]; *c = 0.9 * *c + 0.1 * ms; }
+        if self.drafted && ms > 0.0 && self.last_dk > 0 {
+            let prior: [f64; KMAX + 1] = std::array::from_fn(d_cost0);
+            observe(&mut self.d_costk, &mut self.dk_age, &prior, self.last_dk, ms);
+        }
         if self.lam > 0.0 && t > 0.0 { self.lam = 0.98 * self.lam + 0.02 * (a + 1) as f64 / t; }
         let i = match p.src {
             Src::None => { self.t1_steps += 1; return; }
             Src::Lookup => 0,
-            Src::Dflash => { if ms > 0.0 { self.d_cost = 0.9 * self.d_cost + 0.1 * ms; } 1 }
+            Src::Dflash => { if ms > 0.0 { self.d_cost = 0.9 * self.d_cost + 0.1 * ms.min(2.0 * self.d_cost); } 1 }
         };
         let s = &mut self.stats[i];
         s[0] += 1; s[1] += k as u64; s[2] += a as u64; s[3] += a as u64 + 1;
@@ -491,12 +514,10 @@ impl Policy {
     /// O V(1) tambem: a tabela diz 4,75 ms e o passo real no server fica em 5,5-5,9 (QSA, contexto), o que exigia ~85 %
     /// de aceitacao do DFlash2 para pagar em vez de ~72 %.
     /// Cada amostra entra limitada a 2x a media atual: um passo travado (medido: um T = 1 de ~570 ms no king-server)
-    /// levava o V(1) a 66 ms, a politica passava a rascunhar todo passo e, sem T = 1, a media nunca mais voltava.
+    /// levava o V(1) a 66 ms, a politica passava a rascunhar todo passo e, sem T = 1, a media nunca mais voltava. Um T
+    /// sem amostra ha muito anda para os medidos (`observe`).
     pub fn observe_v(&mut self, t: usize, ms: f64) {
-        if (1..=KMAX + 1).contains(&t) && ms > 0.0 {
-            let c = &mut self.cost.0[t];
-            *c = 0.9 * *c + 0.1 * ms.min(2.0 * *c);
-        }
+        if (1..=KMAX + 1).contains(&t) && ms > 0.0 { observe(&mut self.cost.0, &mut self.v_age, &self.v0, t, ms); }
     }
 
     /// Resumo para o log: "lookup p passos k/a; dflash ...; T=1 n".
@@ -803,5 +824,35 @@ mod tests {
         assert!((p.cost.v(1) - 5.6).abs() < 0.01);
         for _ in 0..30 { p.observe_v(4, 13.0); }
         assert!((p.cost.v(4) - 13.0).abs() < 0.1);
+    }
+
+    /// Um tamanho que um trecho lento deixou caro volta quando nao e mais medido (log do usuario, 2026-12-10): o rascunho
+    /// de 3 a 6,63 ms e o V(4) a 30 ms, depois so rascunhos de 7 e passos de T = 8 no custo normal.
+    #[test]
+    fn stale_cost_recovers() {
+        let mut p = Policy::new(Cost::measured(), true, 7);
+        p.lookup = false;
+        // um rascunho travado entra limitado a 2x
+        let pl = p.plan(&[1, 2, 99], &mut |k| ((0..k as u32).collect(), vec![(0.999, 1.0); k]));
+        assert_eq!(p.last_dk, 3);
+        p.learn(&pl, pl.draft.len(), 500.0);
+        assert!((p.d_costk[3] - 1.1 * d_cost0(3)).abs() < 1e-9, "{:?}", p.d_costk);
+        p.d_costk[3] = 6.63;
+        p.cost.0[4] = 30.0;
+        let v8 = p.cost.v(8);
+        for i in 0..300u32 {
+            let pl = p.plan(&[1, 2, 100 + i], &mut |k| ((0..k as u32).collect(), vec![(0.999, 1.0); k]));
+            p.learn(&pl, pl.draft.len(), d_cost0(7));
+            p.observe_v(8, v8);
+        }
+        assert!((p.d_costk[3] - d_cost0(3)).abs() < 0.1, "{:?}", p.d_costk);
+        assert!((p.cost.v(4) - Cost::measured().v(4)).abs() < 0.5, "{:?}", p.cost);
+        // com o drafter inseguro o tamanho volta a ser 3
+        let mut asked = vec![];
+        for i in 0..10u32 {
+            let pl = p.plan(&[1, 2, 500 + i], &mut |k| { asked.push(k); ((0..k as u32).collect(), vec![(0.6, 1.0); k]) });
+            p.learn(&pl, pl.draft.len(), d_cost0(*asked.last().unwrap()));
+        }
+        assert_eq!(asked.last(), Some(&3), "{asked:?}");
     }
 }

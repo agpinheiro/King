@@ -312,6 +312,7 @@ $K --spec --prompt prompt.txt -n 400 --kv q4_0 --ctx 32768   # decodificacao esp
 | `KING_PF_LEND=0` | king-server: sem VRAM para o bloco de 2048, não empresta ao workspace as cópias por colunas do King Engine (~560 MiB que só o decode lê; com o empréstimo, prompts de 2048 tokens ou mais vão em blocos de 2048 e as cópias voltam de um espelho em RAM pinned, ~25 ms por pedido) |
 | `QR_PF_LEND=n` | `king`: blocos acima de n colunas usam esse empréstimo (prompts de 2048 tokens ou mais; abaixo disso o bloco fica em n) |
 | `QR_PF_GDN=0` / `QR_PF_HCE=0` / `QR_PF_HCQ=0` | prefill com a recorrência do GDN token a token / sem o `hc_pre` fundido no `hc_up` / sem o `xn` já quantizado para o `hc_down` |
+| `QR_PF_HCM=0` / `QR_PF_GQ=0` | prefill com o `moe_post_norm` antigo de 4 blocos / com a quantização antiga da entrada do MoE por par (os dois bit a bit iguais ao padrão) |
 | `QR_VRAM=1` | imprime na carga a VRAM pedida e usada por parte (pesos, KV, King Engine, workspace) |
 | `QR_PLE_WARM=1` / `0` | sempre / nunca leva a tabela PLE inteira (10,7 GiB) para o cache de páginas numa thread na carga; sem a variável, só com RAM disponível ≥ 2× a tabela |
 | `QR_PLE_PRE=1` | o King Engine volta a montar o `ple_embd` no host antes do lançamento (em vez das 16 linhas cruas com o kernel já rodando), para A/B |

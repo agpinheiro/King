@@ -42,6 +42,9 @@ fn fa1_on() -> bool { std::env::var("QR_PF_FA1").map_or(true, |v| v != "0") }
 fn gdn_chunk_min() -> usize { std::env::var("QR_PF_GDN").ok().and_then(|v| v.parse().ok()).map_or(64, |n: usize| if n == 0 { usize::MAX } else { n.max(64) }) }
 /// hc_pre fundido no fim do matmul do hc_up (MMQ Q6_K)? `QR_PF_HCE=0` volta ao gate na memoria + `hc_pre_t`.
 fn hce_on() -> bool { std::env::var("QR_PF_HCE").map_or(true, |v| v != "0") }
+/// `a` quantizado uma vez por token e copiado para as colunas dos pares (o shared reaproveita a quantizacao)? `QR_PF_GQ=0`
+/// volta ao `mmq_quant_d4` com gather, que relia o `a` f32 8 vezes (um por par).
+fn gq_on() -> bool { std::env::var("QR_PF_GQ").map_or(true, |v| v != "0") }
 /// Prompt minimo (tokens) para o prefill pegar as copias por colunas emprestadas (`Model::set_prefill_lend`).
 const LEND_MIN: usize = 2048;
 const NCAT: usize = 10;
@@ -638,6 +641,10 @@ impl<'g> Model<'g> {
         let (g, d) = (&lw.exp_gu, &lw.exp_down);
         let (gu, ed) = (w.bb.ptr, w.big.ptr);
         let mmq_moe = std::env::var("QR_MMQ_MOE").map_or(true, |v| v != "0");
+        // o `a` quantizado por token (D4, K 2048) vai para as colunas dos pares; o shared reaproveita essa quantizacao
+        let gq = gq_on() && mmq_moe && w.mgrp.is_some() && w.mmq.is_some() && fw.pf.get().unwrap().mq.is_some() && crate::mmq::supported(g.ty)
+            && !crate::mmq::ds4(g.ty) && g.cols == N_EMBD;
+        let sh_pre = gq && crate::mmq::supported(lw.sh_gu.ty) && !crate::mmq::ds4(lw.sh_gu.ty) && lw.sh_gu.cols == N_EMBD;
         if let (Some([gid, gcl, gcol, ngb, yq, yg, yq2]), Some(mq), true) = (w.mgrp.as_ref(), fw.pf.get().unwrap().mq.as_ref(), mmq_moe) {
             // MMQ por expert, sem sincronizar com o host: pares ordenados por expert (colunas compactas) em tiles de ate gw
             // colunas de um mesmo expert; tiles alem de *ng saem logo
@@ -645,7 +652,11 @@ impl<'g> Model<'g> {
             let gw = moe_g(np);
             let moe = Some((gid.ptr, gcl.ptr, ngb.ptr, crate::mmq::max_tiles(np, gw)));
             mq.group(s, w.ids.ptr, np, gw, gid.ptr, gcl.ptr, gcol.ptr, ngb.ptr).map_err(e)?;
-            mq.quant(s, g.ty, w.a.ptr, N_EMBD, g.cols, np, np, yq.ptr, Some((gcol.ptr, 0, 0)), 0).map_err(e)?;
+            if gq {
+                let wyq = w.mmq.as_ref().unwrap().0.ptr;
+                mq.quant(s, g.ty, w.a.ptr, N_EMBD, g.cols, t, t, wyq, None, 0).map_err(e)?;
+                mq.gather_y(s, wyq, gcol.ptr, ngb.ptr, gw, g.cols, t, np, yq.ptr).map_err(e)?;
+            } else { mq.quant(s, g.ty, w.a.ptr, N_EMBD, g.cols, np, np, yq.ptr, Some((gcol.ptr, 0, 0)), 0).map_err(e)?; }
             mq.launch(s, g.ty, gw, g.buf.ptr, crate::gemv_fast::packed_len(g.ty, g.rows, g.cols), g.rows, g.cols, yq.ptr, np, np, yg.ptr, g.rows,
                       moe, 0, 0, 1, 0).map_err(e)?;
             mq.quant(s, d.ty, yg.ptr, g.rows, d.cols, np, np, yq2.ptr, None, d.cols).map_err(e)?;
@@ -671,7 +682,7 @@ impl<'g> Model<'g> {
             fw.fast.batch_y_sw(s, d.ty, d.buf.ptr, w.ids.ptr, t * N_USED, gu, 2 * N_FF, 1, ed, d.rows, d.cols, true).map_err(e)?;
         }
         self.tick(w, 6)?;
-        self.pmm(fw, w, &lw.sh_gu, w.a.ptr, N_EMBD, w.sgu.ptr, t, 0)?;
+        self.pmm_q(fw, w, &lw.sh_gu, w.a.ptr, N_EMBD, w.sgu.ptr, t, 0, sh_pre)?;
         let m = &lw.sh_down;
         match (fw.pf.get().unwrap().mq.as_ref(), &w.mmq) {
             (Some(mq), Some((yq, tmp))) if crate::mmq::supported(m.ty) && m.cols % 256 == 0 && std::env::var("QR_MMQ_SH").map_or(true, |v| v != "0") => {

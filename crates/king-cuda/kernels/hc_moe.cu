@@ -133,6 +133,79 @@ __device__ void hc_post_norm_b(const float* y, float* R, const float* inject, co
     }
 }
 
+// moe_post_norm com um bloco de 1024 por token (uma stream por grupo de 256 threads): o y do hc_post (ffn = soma dos
+// 8 experts + shared) e igual nas 4 streams, e o kernel de 4 blocos por token lia o `down` [8][2048] (64 KiB) quatro vezes
+// da L2. Aqui o ffn sai uma vez para a memoria compartilhada. Mesma conta e mesma ordem de soma (bit a bit igual).
+__device__ float group_sum(float v, float* sh) {  // soma do grupo de 8 warps, na ordem do block_sum de 256
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    const int w = threadIdx.x >> 5;
+    __syncthreads();
+    if ((threadIdx.x & 31) == 0) sh[w] = v;
+    __syncthreads();
+    float t = 0.f;
+    for (int i = 0; i < 8; i++) t += sh[(w & ~7) + i];
+    return t;
+}
+extern "C" __global__ void __launch_bounds__(1024) moe_post_norm4_t(const float* down, const float* wts, const float* shexp, const float* sgate, float* R, const float* inject, const float* g, float* xn, float eps, int ssg, int sr, int si, int sx, q8_1_mmq* yq, int ycols, float* kout) {
+    __shared__ float sh[32], ys[NE];
+    const size_t b = blockIdx.x;
+    down += b * N_USED * NE;
+    float wk[N_USED];
+    #pragma unroll
+    for (int k = 0; k < N_USED; k++) wk[k] = wts[b * N_USED + k];
+    const float sg = sigm(sgate[b * ssg]);
+    #pragma unroll
+    for (int j = 0; j < NE / 1024; j++) {
+        const int e = threadIdx.x + j * 1024;
+        float dn[N_USED];
+        #pragma unroll
+        for (int k = 0; k < N_USED; k++) dn[k] = down[k * NE + e];
+        const float se = shexp[b * NE + e];
+        float acc = 0.f;
+        #pragma unroll
+        for (int k = 0; k < N_USED; k++) acc += wk[k] * dn[k];
+        ys[e] = acc + sg * se;
+    }
+    __syncthreads();
+    const int s = threadIdx.x >> 8, tid = threadIdx.x & 255;
+    float* r = R + b * sr + s * NE;
+    float v[NE / 256], gg[NE / 256];
+    #pragma unroll
+    for (int j = 0; j < NE / 256; j++) {
+        gg[j] = g[s * NE + tid + j * 256];
+        v[j] = r[tid + j * 256];
+    }
+    const float ij = 2.0f * sigm(inject[b * si + s]);
+    float ss = 0.f;
+    #pragma unroll
+    for (int j = 0; j < NE / 256; j++) {
+        const int i = tid + j * 256;
+        v[j] = v[j] + ys[i] * ij;
+        r[i] = v[j];
+    }
+    #pragma unroll
+    for (int j = 0; j < NE / 256; j++) ss += v[j] * v[j];
+    ss = group_sum(ss, sh);
+    const float k = rsqrtf(ss / NE + eps);
+    if (kout && tid == 0) kout[b * HC + s] = k;
+    #pragma unroll
+    for (int j = 0; j < NE / 256; j++) {
+        const int i = tid + j * 256;
+        const float x = v[j] * k * gg[j];
+        if (!kout) xn[b * sx + s * NE + i] = x;
+        if (yq) {
+            float amax = fabsf(x);
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+            const float d_inv = 127.0f / amax;
+            const int kk = s * NE + i;
+            q8_1_mmq* bq = yq + (long long)(kk / 128) * ycols + b;
+            bq->qs[kk % 128] = (signed char)roundf(x * d_inv);
+            if ((threadIdx.x & 31) == 0) bq->d4[(kk % 128) / 32] = 1.0f / d_inv;
+        }
+    }
+}
+
 // Roteador: softmax sobre 256 logits, top-8, pesos renormalizados.
 //   wts[k] = p[ids[k]] / max(sum_k p[ids[k]], 6.103515625e-5)   (clamp f16-min do build_moe_ffn; o GGUF nao tem
 //   expert_weights_norm_eps). Saida ordenada por p decrescente; empate -> menor indice de expert (igual topk-moe.cu).

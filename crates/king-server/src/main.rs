@@ -22,6 +22,8 @@ mod sample;
 mod ui;
 mod libra;
 mod voice;
+#[cfg_attr(not(feature = "voz"), allow(dead_code))]
+mod extenso;
 
 use api::{chunk, error_json, Done, Ev, Finish, Info, Out, Req};
 use king_cuda::PinnedBuf;
@@ -541,7 +543,7 @@ fn transcription(mut rq: Request) -> std::io::Result<()> {
 fn speech(mut rq: Request) -> std::io::Result<()> {
     if !voice::has_tts() { return reply(rq, 501, &error_json(false, "sem fala: inicie o king-server com --tts DIR")); }
     let r = body_bytes(&mut rq, 1 << 20).and_then(|b| {
-        let b: serde_json::Value = serde_json::from_slice(&b).map_err(|e| format!("JSON invalido: {e}"))?;
+        let b: serde_json::Value = serde_json::from_slice(&voice::mend_surrogates(&b)).map_err(|e| format!("JSON invalido: {e}"))?;
         let s = |k: &str| b.get(k).and_then(|v| v.as_str()).map(str::to_string);
         let fmt = s("response_format").unwrap_or("wav".into());
         if fmt != "wav" && fmt != "pcm" { return Err(format!("response_format `{fmt}` nao suportado (wav ou pcm)")); }

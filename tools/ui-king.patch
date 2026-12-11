@@ -783,10 +783,10 @@ index 0000000..c294446
 +export const kingVoice = new KingVoiceStore();
 diff --git a/ui/apps/chat/src/lib/utils/king-voice.ts b/ui/apps/chat/src/lib/utils/king-voice.ts
 new file mode 100644
-index 0000000..c06f4f7
+index 0000000..84aa678
 --- /dev/null
 +++ b/ui/apps/chat/src/lib/utils/king-voice.ts
-@@ -0,0 +1,91 @@
+@@ -0,0 +1,97 @@
 +/**
 + * King Engine voice conversation: the text of a streaming reply turned into pieces to speak.
 + * Pure helpers, so they are tested without a microphone or a server.
@@ -800,7 +800,7 @@ index 0000000..c06f4f7
 +/**
 + * Markdown as it is heard: code blocks (also one still streaming) and inline code
 + * dropped, links reduced to their text, bare URLs, emphasis, headings, quotes, list
-+ * marks and table pipes gone.
++ * marks, table pipes and emoji gone.
 + */
 +export function speakable(markdown: string): string {
 +	return markdown
@@ -811,6 +811,7 @@ index 0000000..c06f4f7
 +		.replace(/^\s{0,3}(#{1,6}|>|[-*+]|\d+[.)])\s+/gm, '')
 +		.replace(/\|/g, ' ')
 +		.replace(/[*_~#`[\]]/g, '')
++		.replace(/\p{Extended_Pictographic}|\p{Emoji_Modifier}|\u200d|\ufe0f|\u20e3/gu, '')
 +		.replace(/[ \t]+/g, ' ');
 +}
 +
@@ -832,7 +833,12 @@ index 0000000..c06f4f7
 +
 +			if (cut <= 0) break;
 +
-+			const piece = rest.slice(0, cut).replace(/\s+/g, ' ').trim();
++			// a half of a UTF-16 pair would make the request invalid JSON
++			const piece = rest
++				.slice(0, cut)
++				.replace(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g, '')
++				.replace(/\s+/g, ' ')
++				.trim();
 +
 +			this.done += cut;
 +
@@ -911,10 +917,10 @@ index 7ed35e0..ca2db35 100644
  	{/if}
 diff --git a/ui/apps/chat/tests/unit/king-voice.test.ts b/ui/apps/chat/tests/unit/king-voice.test.ts
 new file mode 100644
-index 0000000..b26fb7c
+index 0000000..fa397b9
 --- /dev/null
 +++ b/ui/apps/chat/tests/unit/king-voice.test.ts
-@@ -0,0 +1,62 @@
+@@ -0,0 +1,72 @@
 +import { pcmDb, SentenceSplitter, speakable } from '../../src/lib/utils/king-voice';
 +import { describe, expect, it } from 'vitest';
 +
@@ -967,6 +973,16 @@ index 0000000..b26fb7c
 +		const s = new SentenceSplitter();
 +
 +		expect(s.push('Custa 3.5 reais. ', false)).toEqual(['Custa 3.5 reais.']);
++	});
++
++	it('drops emoji and never sends half of one', () => {
++		const s = new SentenceSplitter();
++
++		expect(s.push('Pronto! \u{1f60a} Mais uma 1\ufe0f\u20e3 coisa. ', false)).toEqual([
++			'Pronto!',
++			'Mais uma 1 coisa.'
++		]);
++		expect(new SentenceSplitter().push('\udc4d Oi \ud83d', true)).toEqual(['Oi']);
 +	});
 +});
 +

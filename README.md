@@ -417,7 +417,9 @@ priority: flag > environment variable > file.
   `warm`, `serious`, `whispering`... 12 of them) or the free-text `instructions` ("calm and steady, quickly"), which
   become the instruction turn the model was trained with; its own `pace` (`slow`, `fast`) changes little (~10-15 %), so
   `speed` (0.25-4) is a pitch-keeping time stretch (WSOLA, streamed) of its output; silence at the edges is cut to
-  60 ms before and 0.15 s after the voice, since the UI asks for one sentence at a time. Its three models (talker, predictor and
+  60 ms before and 0.15 s after the voice, since the UI asks for one sentence at a time. In Portuguese the text is
+  spelled out first (`src/extenso.rs`): numbers with the gender of the next word, decimals and thousands, money, %,
+  times, dates, phones, units and the common abbreviations, which the model reads badly as written. Its three models (talker, predictor and
   decoder) run on the ONNX Runtime that sherpa-onnx brings, the decoder in a thread beside the generation, so audio
   comes out in ~640 ms pieces. Kokoro: voices `pf_dora` (default), `pm_alex`, `pm_santa`. `KING_TTS_VOICE` picks the
   default voice, `KING_TTS_LANG` the language (`pt-br`). `KING_VOICE_THREADS` (4) CPU threads each.

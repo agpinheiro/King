@@ -154,6 +154,34 @@ pub fn multipart<'a>(ctype: &str, body: &'a [u8]) -> Result<Vec<(String, &'a [u8
 /// Fala mais longa que isto vira erro: o pedido e por frase (a UI corta), e o TTS na CPU leva ~0,2-0,8 s por segundo de audio.
 pub const SPEECH_MAX_CHARS: usize = 4000;
 
+/// O JSON com `\uXXXX` de surrogate solto (um cliente que cortou um emoji ao meio, em UTF-16) passa com U+FFFD no lugar:
+/// o serde_json recusaria o pedido inteiro.
+pub fn mend_surrogates(b: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    let hex = |i: usize| b.get(i + 2..i + 6).and_then(|h| std::str::from_utf8(h).ok()).and_then(|h| u16::from_str_radix(h, 16).ok());
+    let esc = |i: usize| b.get(i) == Some(&b'\\') && b.get(i + 1) == Some(&b'u');
+    let (mut out, mut i, mut last) = (Vec::new(), 0, 0);
+    while i < b.len() {
+        if b[i] != b'\\' { i += 1; continue; }
+        let Some(u) = esc(i).then(|| hex(i)).flatten() else { i += 2; continue; };
+        let pair = (0xd800..0xdc00).contains(&u) && esc(i + 6) && hex(i + 6).is_some_and(|l| (0xdc00..0xe000).contains(&l));
+        if pair { i += 12; continue; }
+        if (0xd800..0xe000).contains(&u) {
+            out.extend_from_slice(&b[last..i]);
+            out.extend_from_slice(b"\\ufffd");
+            last = i + 6;
+        }
+        i += 6;
+    }
+    if last == 0 { return b.into(); }
+    out.extend_from_slice(&b[last..]);
+    out.into()
+}
+
+/// O texto sem o que nao se le: emoji, pictogramas, seletores de variacao, juntores e U+FFFD.
+pub fn audible(text: &str) -> String {
+    text.chars().filter(|c| !matches!(*c as u32, 0x1f000..=0x1faff | 0x2600..=0x27bf | 0x2b00..=0x2bff | 0xfe00..=0xfe0f | 0x200d | 0x20e3 | 0xfffd | 0xe0000..=0xe007f)).collect()
+}
+
 /// As vozes pt-br do Kokoro multi-lang v1.0 e o `sid` de cada uma (tabela do sherpa-onnx).
 #[cfg_attr(not(feature = "voz"), allow(dead_code))]
 const VOICES: [(&str, i32); 3] = [("pf_dora", 42), ("pm_alex", 43), ("pm_santa", 44)];
@@ -335,6 +363,8 @@ pub fn voices() -> Vec<String> {
 pub fn speak(text: &str, voice: Option<&str>, speed: f32, tone: &Tone, emit: &mut (dyn FnMut(&[f32], u32) -> bool + Send)) -> Result<(), String> {
     if text.chars().count() > SPEECH_MAX_CHARS { return Err(format!("`input` com mais de {SPEECH_MAX_CHARS} caracteres: mande por frase")); }
     if !(0.25..=4.0).contains(&speed) { return Err("`speed` entre 0.25 e 4".into()); }
+    let text = &audible(text);
+    if !text.chars().any(char::is_alphanumeric) { return Err("`input` sem nada para falar".into()); }
     #[cfg(feature = "voz")]
     {
         // uma fala por vez: duas juntas so dividiriam as mesmas threads de CPU, e o espeak-ng do Kokoro tem estado global
@@ -361,7 +391,9 @@ pub fn speak(text: &str, voice: Option<&str>, speed: f32, tone: &Tone, emit: &mu
                     None => crate::libra::instruction(&l.cfg, tone.style.filter(|s| !s.is_empty()), tone.pace.filter(|s| !s.is_empty() && *s != "normal"))?,
                 };
                 let mut st = Stretch::new(rate, speed);
-                l.speak(text, v, &lang, i.as_deref(), seed, &mut |s| { let o = st.push(s); o.is_empty() || count(&o, rate) })?;
+                // numeros, simbolos e abreviacoes por extenso: o Libra le mal "1.234", "R$ 10,50", "14h30"
+                let text = if lang == "pt" { crate::extenso::pt(text) } else { text.to_string() };
+                l.speak(&text, v, &lang, i.as_deref(), seed, &mut |s| { let o = st.push(s); o.is_empty() || count(&o, rate) })?;
                 let o = st.finish();
                 if !o.is_empty() { count(&o, rate); }
             }
@@ -379,6 +411,18 @@ pub fn speak(text: &str, voice: Option<&str>, speed: f32, tone: &Tone, emit: &mu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mends_lone_surrogates() {
+        let m = |s: &str| String::from_utf8(mend_surrogates(s.as_bytes()).into_owned()).unwrap();
+        assert_eq!(m(r#"{"input":"\ud83d Oi"}"#), r#"{"input":"\ufffd Oi"}"#);
+        assert_eq!(m(r#"{"input":"a\ude00"}"#), r#"{"input":"a\ufffd"}"#);
+        // par inteiro, barra escapada e texto comum ficam
+        for s in [r#"{"input":"\ud83d\ude00 \\ud83d \u00e9"}"#, r#"{"input":"ok"}"#] { assert_eq!(m(s), s); }
+        let v: serde_json::Value = serde_json::from_slice(&mend_surrogates(br#"{"input":"\ud83d Oi"}"#)).unwrap();
+        assert_eq!(audible(v["input"].as_str().unwrap()), " Oi");
+        assert_eq!(audible("Pronto! \u{1f60a}\u{1f44d}\u{1f3fd} \u{2764}\u{fe0f} 1\u{fe0f}\u{20e3} ok"), "Pronto!   1 ok");
+    }
 
     #[test]
     fn stretch_keeps_pitch() {

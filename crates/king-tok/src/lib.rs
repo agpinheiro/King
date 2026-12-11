@@ -72,6 +72,11 @@ impl Tokenizer {
     /// `merges` no formato do GGUF (`"a b"`), `token_types` = `tokenizer.ggml.token_type`.
     /// `ignore_merges` = true para `pre = qwen4`.
     pub fn new(tokens: Vec<String>, merges: Vec<String>, token_types: Vec<i32>) -> Result<Self, Error> {
+        Self::with_pre(tokens, merges, token_types, PRE_REGEX, true)
+    }
+
+    /// Outro BPE byte-level do mesmo jeito, com o seu regex de pre-tokenizador e `ignore_merges` (o do Libra-TTS na voz).
+    pub fn with_pre(tokens: Vec<String>, merges: Vec<String>, token_types: Vec<i32>, pre: &str, ignore_merges: bool) -> Result<Self, Error> {
         if tokens.len() != token_types.len() {
             return Err(Error::Mismatch("tokens e token_type com tamanhos diferentes"));
         }
@@ -90,9 +95,9 @@ impl Tokenizer {
             .filter(|&i| !tokens[i as usize].is_empty())
             .collect();
         specials.sort_by_key(|&i| Reverse(tokens[i as usize].len()));
-        let regex = Regex::new(PRE_REGEX).map_err(|e| Error::Regex(e.to_string()))?;
+        let regex = Regex::new(pre).map_err(|e| Error::Regex(e.to_string()))?;
         let (byte_char, char_byte) = byte_tables();
-        Ok(Self { tokens, types: token_types, ids, ranks, specials, regex, byte_char, char_byte, ignore_merges: true })
+        Ok(Self { tokens, types: token_types, ids, ranks, specials, regex, byte_char, char_byte, ignore_merges })
     }
 
     pub fn vocab_size(&self) -> usize {

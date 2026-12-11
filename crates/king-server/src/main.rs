@@ -20,6 +20,8 @@ mod cache;
 mod proxy;
 mod sample;
 mod ui;
+mod libra;
+mod voice;
 
 use api::{chunk, error_json, Done, Ev, Finish, Info, Out, Req};
 use king_cuda::PinnedBuf;
@@ -31,7 +33,7 @@ use king_model::spec_df::{Dfl, Spec};
 use king_tok::{StreamDecoder, Tokenizer};
 use sample::{last_dist, penalty_ids, sample, Params, Rng, Stopper};
 use serde_json::json;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
@@ -428,6 +430,10 @@ impl Engine<'_> {
 fn hdr(k: &str, v: &str) -> Header { Header::from_bytes(k.as_bytes(), v.as_bytes()).unwrap() }
 
 fn reply(rq: Request, code: u16, v: &serde_json::Value) -> std::io::Result<()> {
+    // o erro vai tambem para o log (o cliente pode nao mostrar); o 403 do `/tools` sai a cada carga da UI
+    if code >= 400 && code != 403 {
+        eprintln!("http {} {}: {code} {}", rq.method(), rq.url(), v.pointer("/error/message").and_then(|m| m.as_str()).unwrap_or(""));
+    }
     rq.respond(Response::from_string(v.to_string()).with_status_code(code).with_header(hdr("Content-Type", "application/json")))
 }
 
@@ -501,6 +507,79 @@ fn generate(mut rq: Request, anthropic: bool, jobs: &Sender<Job>, alias: &str) -
     w.flush()
 }
 
+/// O corpo inteiro, ate `max` bytes.
+fn body_bytes(rq: &mut Request, max: usize) -> Result<Vec<u8>, String> {
+    let mut b = vec![];
+    rq.as_reader().take(max as u64 + 1).read_to_end(&mut b).map_err(|e| e.to_string())?;
+    if b.len() > max { return Err(format!("corpo maior que {} MiB", max >> 20)); }
+    Ok(b)
+}
+
+/// `POST /v1/audio/transcriptions` (OpenAI): multipart com o WAV em `file`; `response_format` `text` ou JSON `{text}`. A
+/// lingua sai do audio (o Parakeet detecta); `language`, `model` e `prompt` sao aceitos e ignorados.
+fn transcription(mut rq: Request) -> std::io::Result<()> {
+    if !voice::has_stt() { return reply(rq, 501, &error_json(false, "sem transcricao: inicie o king-server com --stt DIR")); }
+    let ct = rq.headers().iter().find(|h| h.field.equiv("Content-Type")).map(|h| h.value.as_str().to_string()).unwrap_or_default();
+    let r = body_bytes(&mut rq, 64 << 20).and_then(|b| {
+        let parts = voice::multipart(&ct, &b)?;
+        let field = |k: &str| parts.iter().find(|p| p.0 == k).map(|p| p.1);
+        let text = voice::transcribe(field("file").ok_or("multipart sem o campo `file`")?)?;
+        Ok((text, field("response_format").map(|f| String::from_utf8_lossy(f).trim().to_string())))
+    });
+    match r {
+        Ok((t, Some(f))) if f == "text" => rq.respond(Response::from_string(t).with_header(hdr("Content-Type", "text/plain; charset=utf-8"))),
+        Ok((t, _)) => reply(rq, 200, &json!({"text": t})),
+        Err(m) => reply(rq, 400, &error_json(false, &m)),
+    }
+}
+
+/// `POST /v1/audio/speech` (OpenAI): `{input, voice?, speed?, instructions?, response_format?}` e, do Libra, `style`
+/// (`warm`, `calm`... o `/props` lista) e `pace` (`slow`, `fast`) -> WAV (padrao, inteiro) ou `pcm` (s16le mono na taxa do
+/// modelo, 24 kHz, em fluxo: cada pedaco sai assim que gerado; a taxa vai em `X-Sample-Rate`). A fala
+/// roda numa thread; se o cliente fecha a conexao (a UI interrompe a fala), a escrita falha e a geracao para no proximo
+/// pedaco. Uma frase por pedido: a UI corta a resposta e pede a proxima enquanto toca esta.
+fn speech(mut rq: Request) -> std::io::Result<()> {
+    if !voice::has_tts() { return reply(rq, 501, &error_json(false, "sem fala: inicie o king-server com --tts DIR")); }
+    let r = body_bytes(&mut rq, 1 << 20).and_then(|b| {
+        let b: serde_json::Value = serde_json::from_slice(&b).map_err(|e| format!("JSON invalido: {e}"))?;
+        let s = |k: &str| b.get(k).and_then(|v| v.as_str()).map(str::to_string);
+        let fmt = s("response_format").unwrap_or("wav".into());
+        if fmt != "wav" && fmt != "pcm" { return Err(format!("response_format `{fmt}` nao suportado (wav ou pcm)")); }
+        let speed = b.get("speed").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+        Ok((fmt, s("input").ok_or("`input` ausente")?, s("voice"), speed, [s("style"), s("pace"), s("instructions")]))
+    });
+    let (fmt, text, v, speed, [style, pace, instructions]) = match r { Ok(x) => x, Err(m) => return reply(rq, 400, &error_json(false, &m)) };
+    let (tx, rx) = mpsc::channel::<Result<(Vec<f32>, u32), String>>();
+    std::thread::spawn(move || {
+        let tone = voice::Tone { style: style.as_deref(), pace: pace.as_deref(), instructions: instructions.as_deref() };
+        let r = voice::speak(&text, v.as_deref(), speed, &tone, &mut |s, rate| tx.send(Ok((s.to_vec(), rate))).is_ok());
+        if let Err(m) = r { let _ = tx.send(Err(m)); }
+    });
+    // o primeiro pedaco decide entre erro (JSON) e audio
+    let (first, rate) = match rx.recv() {
+        Ok(Ok(x)) => x,
+        Ok(Err(m)) => return reply(rq, 400, &error_json(false, &m)),
+        Err(_) => return reply(rq, 500, &error_json(false, "o TTS nao gerou audio")),
+    };
+    let pcm16 = |s: &[f32]| voice::wav_encode(s, rate)[44..].to_vec();
+    if fmt == "wav" {
+        let mut all = first;
+        for x in rx.iter() { match x { Ok((s, _)) => all.extend(s), Err(m) => return reply(rq, 500, &error_json(false, &m)) } }
+        return rq.respond(Response::from_data(voice::wav_encode(&all, rate)).with_header(hdr("Content-Type", "audio/wav")).with_header(hdr("X-Sample-Rate", &rate.to_string())));
+    }
+    let mut w = rq.into_writer();
+    write!(w, "HTTP/1.1 200 OK\r\nContent-Type: audio/pcm\r\nX-Sample-Rate: {rate}\r\nCache-Control: no-cache\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n")?;
+    for s in std::iter::once(first).chain(rx.iter().map_while(Result::ok).map(|x| x.0)) {
+        let b = pcm16(&s);
+        write!(w, "{:x}\r\n", b.len())?;
+        w.write_all(&b)?;
+        w.write_all(b"\r\n")?;
+        w.flush()?;
+    }
+    w.write_all(b"0\r\n\r\n")?;
+    w.flush()
+}
+
 fn handle(rq: Request, jobs: &Sender<Job>, info: &Info) {
     let url = rq.url().split('?').next().unwrap_or("").to_string();
     let r = match (rq.method(), url.as_str()) {
@@ -510,9 +589,13 @@ fn handle(rq: Request, jobs: &Sender<Job>, info: &Info) {
         (Method::Post, "/v1/chat/completions" | "/chat/completions") => generate(rq, false, jobs, &info.alias),
         (Method::Post, "/v1/messages") => generate(rq, true, jobs, &info.alias),
         (Method::Post, "/v1/chat/completions/control") => control(rq),
+        (Method::Post, "/v1/audio/transcriptions") => transcription(rq),
+        (Method::Post, "/v1/audio/speech") => speech(rq),
         // a UI pergunta por streams retomaveis e por ferramentas do servidor; o King nao tem nenhum dos dois (o 403 e o
         // do llama-server sem `--tools`, que a UI entende como desligado)
         (Method::Post, "/v1/streams/lookup") => reply(rq, 200, &json!([])),
+        // e, ao parar uma resposta, apaga o buffer de retomada dela: nao ha nenhum
+        (Method::Delete, "/v1/stream") => reply(rq, 200, &json!({"success": true})),
         (_, "/cors-proxy") if info.mcp_proxy => proxy::handle(rq),
         (_, "/tools") => reply(rq, 403, &json!({"error": {"message": "sem ferramentas no servidor", "type": "not_supported_error"}})),
         (Method::Get, "/service-worker.js" | "/sw.js") => rq.respond(Response::from_string(ui::SW_JS).with_header(hdr("Content-Type", "application/javascript")).with_header(hdr("Cache-Control", "no-cache"))),
@@ -636,6 +719,8 @@ fn main() -> Res<()> {
         .map(|v| v.parse::<usize>().map_err(|_| "KING_THINK_BUDGET")).transpose()?;
     let mut mcp_proxy = std::env::var("KING_MCP_PROXY").is_ok_and(|v| v == "1");
     let mut mmproj = std::env::var("KING_MMPROJ").ok().filter(|v| !v.is_empty());
+    let mut stt = std::env::var("KING_STT").ok().filter(|v| !v.is_empty());
+    let mut tts = std::env::var("KING_TTS").ok().filter(|v| !v.is_empty());
     while let Some(k) = a.next() {
         let mut v = || a.next().ok_or(format!("{k} precisa de valor"));
         match k.as_str() {
@@ -649,6 +734,8 @@ fn main() -> Res<()> {
             "--think-budget" => think_budget = Some(v()?.parse().map_err(|_| "--think-budget")?),
             "--ui-mcp-proxy" => mcp_proxy = true,
             "--mmproj" => mmproj = Some(v()?),
+            "--stt" => stt = Some(v()?),
+            "--tts" => tts = Some(v()?),
             "--env" => { v()?; } // ja lido em load_env
             // SAFETY: ainda single-thread; o Model le QR_KV ao criar os caches.
             "--kv" => unsafe { std::env::set_var("QR_KV", v()?) },
@@ -663,6 +750,8 @@ fn main() -> Res<()> {
         sample::DEFAULT_TEMP.set(t).ok();
     }
     let model = model.ok_or("--model GGUF (o primeiro shard) ou KING_MODEL obrigatorio")?;
+    // voz antes do modelo: um diretorio errado falha logo, sem esperar a carga
+    voice::load(stt.as_deref(), tts.as_deref())?;
     let g = Gguf::open(&model).map_err(|e| format!("{model}: {e}"))?;
     let tok = tokenizer(&g)?;
     let id = |s: &str| tok.token_id(s).ok_or(format!("token {s} ausente"));
@@ -720,7 +809,7 @@ hi<|im_end|>
         n_ctx_train: meta("qwen4exp.context_length").and_then(GV::as_u64).unwrap_or(0),
         template: meta("tokenizer.chat_template").and_then(GV::as_str).unwrap_or("").to_string(),
         bos: meta("tokenizer.ggml.bos_token_id").and_then(GV::as_u64).map_or(String::new(), |b| tok.decode(&[b as u32])),
-        eos: tok.decode(&[eos]), mcp_proxy, vision: vis.is_some(),
+        eos: tok.decode(&[eos]), mcp_proxy, vision: vis.is_some(), audio: voice::has_stt(), voices: voice::voices(), styles: voice::styles(),
     });
     // KING_SPEC=1: decodificacao especulativa (f16 e q4_0 em qualquer posicao; um bloco que cruzaria 2048 vira T = 1)
     // Configuracao que nao sabe verificar T colunas (p. ex. QR_S6_NSM < 82 na 3090): avisa e fica no T = 1, nunca falha o pedido

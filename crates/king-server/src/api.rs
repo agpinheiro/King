@@ -94,7 +94,15 @@ impl Content {
                     t => return Err(bad(format!("imagem: `source.type` {t:?} nao suportado (base64 ou url)"))),
                 }
             }
-            Some(t) => return Err(bad(format!("parte de conteudo `{t}` nao suportada (so texto e imagem)"))),
+            // audio (a UI manda o WAV gravado): entra o que foi dito, transcrito na CPU (`--stt`)
+            Some("input_audio") => {
+                let a = p.get("input_audio").ok_or("parte `input_audio` sem `input_audio`")?;
+                if let Some(f) = a.get("format").and_then(Value::as_str).filter(|f| *f != "wav") { return Err(bad(format!("audio `{f}` nao suportado (so wav)"))); }
+                let t = crate::voice::transcribe(&base64(a.get("data").and_then(Value::as_str).ok_or("`input_audio` sem `data`")?)?)?;
+                if !self.text.is_empty() && !self.text.ends_with(char::is_whitespace) { self.text.push('\n'); }
+                self.text.push_str(&t);
+            }
+            Some(t) => return Err(bad(format!("parte de conteudo `{t}` nao suportada (so texto, imagem e audio)"))),
             None => if let Some(t) = p.as_str() { self.text.push_str(t) } else { return Err(bad("parte de conteudo sem `type`")) },
         }
         Ok(())
@@ -619,6 +627,12 @@ pub struct Info {
     pub mcp_proxy: bool,
     /// `--mmproj`: aceita imagens.
     pub vision: bool,
+    /// `--stt`: aceita audio (transcrito); `--tts`: fala (`/v1/audio/speech`).
+    pub audio: bool,
+    /// As vozes do `--tts`, a padrao primeiro; vazio = sem fala.
+    pub voices: Vec<String>,
+    /// Os estilos de entonacao da fala (os do Libra).
+    pub styles: Vec<String>,
 }
 
 /// `GET /props` no formato do llama-server (`get_res_props`), um slot, so texto. Os parametros sao os padroes do King; os
@@ -639,7 +653,9 @@ pub fn props(i: &Info) -> Value {
         "total_slots": 1,
         "model_alias": i.alias,
         "model_path": i.path,
-        "modalities": {"vision": i.vision, "video": false, "audio": false},
+        "modalities": {"vision": i.vision, "video": false, "audio": i.audio},
+        // so do King: o modo conversa da UI fala com `/v1/audio/speech` quando ha `--tts`
+        "king_voice": {"transcription": i.audio, "speech": !i.voices.is_empty(), "voices": i.voices, "styles": i.styles},
         "endpoint_slots": false,
         "endpoint_props": false,
         "endpoint_metrics": false,
@@ -667,7 +683,8 @@ pub fn props(i: &Info) -> Value {
 pub fn models(i: &Info, created: u64) -> Value {
     json!({"object": "list", "data": [{
         "id": i.alias, "object": "model", "created": created, "owned_by": "king", "aliases": [], "tags": [],
-        "architecture": {"input_modalities": if i.vision { json!(["text", "image"]) } else { json!(["text"]) }, "output_modalities": ["text"]},
+        "architecture": {"input_modalities": (["text"].into_iter().chain(i.vision.then_some("image")).chain(i.audio.then_some("audio")).collect::<Vec<_>>()),
+                         "output_modalities": ["text"]},
         "meta": {"n_ctx": i.n_ctx, "n_ctx_train": i.n_ctx_train, "n_vocab": i.n_vocab},
     }]})
 }
@@ -877,7 +894,7 @@ r{im}
     #[test]
     fn props_and_models_like_llama_server() {
         let i = Info { alias: "king".into(), path: "m.gguf".into(), n_ctx: 4096, n_ctx_train: 262144, n_vocab: 7, template: "{% if x %}<think>{% endif %}".into(),
-                       bos: "".into(), eos: "<|im_end|>".into(), mcp_proxy: false, vision: false };
+                       bos: "".into(), eos: "<|im_end|>".into(), mcp_proxy: false, vision: false, audio: false, voices: vec![], styles: vec![] };
         let p = props(&i);
         assert_eq!((p["default_generation_settings"]["n_ctx"].clone(), p["total_slots"].clone(), p["model_path"].clone()), (json!(4096), json!(1), json!("m.gguf")));
         assert_eq!(p["modalities"], json!({"vision": false, "video": false, "audio": false}));
@@ -892,6 +909,16 @@ r{im}
         let m = models(&i, 5);
         assert_eq!((m["data"][0]["id"].clone(), m["data"][0]["meta"]["n_ctx_train"].clone()), (json!("king"), json!(262144)));
         assert_eq!(m["data"][0]["architecture"]["input_modalities"], json!(["text"]));
+        assert_eq!(p["king_voice"], json!({"transcription": false, "speech": false, "voices": [], "styles": []}));
+        // com --stt o modelo "ouve" (a UI grava mensagens de voz e dita); com --tts a UI ganha o modo conversa
+        let i = Info { vision: true, audio: true, voices: vec!["nina".into(), "omar".into()], styles: vec!["calm".into()], ..i };
+        assert_eq!(props(&i)["modalities"], json!({"vision": true, "video": false, "audio": true}));
+        assert_eq!(props(&i)["king_voice"], json!({"transcription": true, "speech": true, "voices": ["nina", "omar"], "styles": ["calm"]}));
+        assert_eq!(models(&i, 5)["data"][0]["architecture"]["input_modalities"], json!(["text", "image", "audio"]));
+        // sem --stt, audio no chat e erro claro (nao some calado)
+        let e = parse_openai(r#"{"messages": [{"role": "user", "content": [{"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}}]}]}"#).err().unwrap();
+        assert!(e.contains("--stt") || e.contains("voz"), "{e}");
+        assert!(parse_openai(r#"{"messages": [{"role": "user", "content": [{"type": "input_audio", "input_audio": {"data": "", "format": "mp3"}}]}]}"#).err().unwrap().contains("so wav"));
     }
 
     #[test]

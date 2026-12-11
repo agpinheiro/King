@@ -13,8 +13,9 @@ softmax with P repacked from the S accumulators into A fragments). It was rewrit
 one warp per token pair, f16 or Hadamard-rotated q4_0 KV, QSA cell lists), under the same license.
 
 `crates/king-server/ui/` is the built web UI of llama.cpp ("Llama Chat", `ui/apps/chat`, a SvelteKit app; build
-`b12994`, taken from `build/ui/apps/chat/dist/`), gzip-compressed and embedded in `king-server`. It is unmodified except
-that `index.html` no longer links the Apple splash screens, the touch icon and the PWA manifest, which were left out
+`b12994`, taken from `build/ui/apps/chat/dist/`), gzip-compressed and embedded in `king-server`. It is built with
+`VITE_PUBLIC_APP_NAME="King Engine"` and `tools/ui-king.patch` applied (the search page title and the voice conversation
+mode); otherwise it is unmodified, except that `index.html` no longer links the Apple splash screens, the touch icon and the PWA manifest, which were left out
 together with the PWA icons and the UI's service workers (`king-server` serves its own no-op worker at
 `service-worker.js` and at the older `sw.js`). To refresh it, build the UI in llama.cpp and run
 `tools/ui-refresh.sh <llama.cpp>/build/ui/apps/chat/dist`: it replaces `crates/king-server/ui/` (`gzip -9 -n`, the same
@@ -54,6 +55,21 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+## sherpa-onnx
+
+With the `voz` feature, `king-server` links [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) 1.13.8 (Apache-2.0)
+through its Rust crate, which downloads the prebuilt libraries (sherpa-onnx, ONNX Runtime, espeak-ng inside) and
+copies the DLLs next to the binary. The models (Parakeet TDT, Kokoro) are not in the repository: each keeps its own
+license, from where it is downloaded.
+
+## Libra-TTS and ort
+
+With `--tts` on a Libra-TTS folder, `king-server` runs [Libra-TTS](https://github.com/ekambrar100/Libra-TTS) (Ekam,
+Apache-2.0) through [ort](https://github.com/pykeio/ort) 2.0.0-rc.15 (MIT OR Apache-2.0), loading the ONNX Runtime
+that sherpa-onnx brings. `crates/king-server/src/libra.rs` follows the Libra package (`prompt.py`, `sampling.py`,
+`frontend.py`, `api.py`) by way of the Freegma voice worker; the model folder (the ONNX conversion, with the talker
+requantized by `tools/libra-n8.py`) is not in the repository.
 
 ## QEngine
 

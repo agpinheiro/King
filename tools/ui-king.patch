@@ -1,0 +1,995 @@
+diff --git a/ui/apps/chat/src/routes/search/+page.svelte b/ui/apps/chat/src/routes/search/+page.svelte
+index 98ca281..df4d24c 100644
+--- a/ui/apps/chat/src/routes/search/+page.svelte
++++ b/ui/apps/chat/src/routes/search/+page.svelte
+@@ -1,6 +1,6 @@
+ <script lang="ts">
+ 	import { SearchInput, SidebarNavigationSearchResults } from '#lib/components/app/index.ts';
+-	import { ROUTES } from '#lib/constants/index.ts';
++	import { APP_NAME, ROUTES } from '#lib/constants/index.ts';
+ 	import { RouterService } from '#lib/services/router.service.ts';
+ 	import { chatStore, conversationsStore, deviceStore } from '#lib/stores/index.ts';
+ 	import { goto, shouldReplaceHistory } from '#lib/utils/navigation.ts';
+@@ -59,7 +59,7 @@
+ </script>
+ 
+ <svelte:head>
+-	<title>Search · llama.cpp</title>
++	<title>Search - {APP_NAME}</title>
+ </svelte:head>
+ 
+ <div class="fixed top-0 z-10 left-0 right-0 p-2">
+diff --git a/ui/apps/chat/src/lib/components/app/chat/ChatForm/ChatFormActions/ChatFormActions.svelte b/ui/apps/chat/src/lib/components/app/chat/ChatForm/ChatFormActions/ChatFormActions.svelte
+index 7db0cdf..e888991 100644
+--- a/ui/apps/chat/src/lib/components/app/chat/ChatForm/ChatFormActions/ChatFormActions.svelte
++++ b/ui/apps/chat/src/lib/components/app/chat/ChatForm/ChatFormActions/ChatFormActions.svelte
+@@ -1,6 +1,6 @@
+ <script lang="ts">
+ 	import { Button } from '@ggml-org/llama-ui/ui/button';
+-	import { LoaderCircle, SkipForward, Square } from '@lucide/svelte';
++	import { AudioLines, LoaderCircle, SkipForward, Square } from '@lucide/svelte';
+ 	import {
+ 		ChatFormActionRecord,
+ 		ChatFormActionsAdd,
+@@ -18,6 +18,7 @@
+ 	import { useShowContextGauge } from '#lib/hooks/use-context-gauge.svelte.ts';
+ 	import { ChatService } from '#lib/services/index.ts';
+ 	import { conversationsStore, deviceStore, settingsStore, toolsStore } from '#lib/stores/index.ts';
++	import { kingVoice } from '#lib/stores/king-voice.svelte.ts';
+ 	import { abbreviateWorkingDir } from '#lib/utils/index.ts';
+ 
+ 	interface Props {
+@@ -237,6 +238,24 @@
+ 		{@render record(false)}
+ 	{/if}
+ 
++	<!-- King Engine: the hands-free voice conversation, on an empty message -->
++	{#if kingVoice.available && !canSend && !showStop}
++		<Button
++			class="group size-8 rounded-full p-0 max-md:size-9"
++			{disabled}
++			onclick={() => (kingVoice.open = true)}
++			title="Conversa por voz"
++			type="button"
++			variant="secondary"
++		>
++			<span class="sr-only">Conversa por voz</span>
++
++			<AudioLines
++				class="{ICON_CLASS_DEFAULT} stroke-muted-foreground group-hover:stroke-foreground"
++			/>
++		</Button>
++	{/if}
++
+ 	{#if showStop}
+ 		<Button
+ 			class="group size-8 rounded-full p-0 max-md:size-9 hover:bg-destructive/10!"
+diff --git a/ui/apps/chat/src/lib/components/app/voice/KingVoiceMode.svelte b/ui/apps/chat/src/lib/components/app/voice/KingVoiceMode.svelte
+new file mode 100644
+index 0000000..5f6cf6e
+--- /dev/null
++++ b/ui/apps/chat/src/lib/components/app/voice/KingVoiceMode.svelte
+@@ -0,0 +1,643 @@
++<script lang="ts">
++	/**
++	 * King Engine voice conversation: hands-free, over the whole screen. The microphone
++	 * stays open; a turn ends after a pause, is transcribed by the server
++	 * (`/v1/audio/transcriptions`) and sent as a chat message with reasoning off. The
++	 * reply is spoken sentence by sentence as it streams (`/v1/audio/speech`), and
++	 * speaking over it stops it (barge-in).
++	 */
++	import {
++		describeMicrophoneError,
++		encodeWav,
++		SpeechDetector,
++		transcribeClip,
++		VoiceCapture
++	} from '@ggml-org/llama-voice';
++	import { Mic, MicOff, X } from '@lucide/svelte';
++	import { MessageRole, ReasoningEffort } from '#lib/enums/index.ts';
++	import { VoiceService } from '#lib/services/index.ts';
++	import { chatStore, conversationsStore } from '#lib/stores/index.ts';
++	import { kingVoice } from '#lib/stores/king-voice.svelte.ts';
++	import { pcmDb, SentenceSplitter } from '#lib/utils/king-voice.ts';
++	import { onDestroy, onMount, untrack } from 'svelte';
++
++	type Phase = 'starting' | 'listening' | 'hearing' | 'transcribing' | 'thinking' | 'speaking';
++
++	const RATE = 16000;
++	const CHUNK_MS = 50;
++	/** Audio kept from before speech is heard, so the first syllable is not lost. */
++	const PREROLL = 8;
++	/** Speech this long starts a turn. */
++	const START = 3;
++	/** A pause this long ends it. */
++	const END_SILENCE = 16;
++	/** A turn with less speech than this is a noise, not words. */
++	const MIN_SPEECH = 6;
++	const MAX_CHUNKS = (30 * 1000) / CHUNK_MS;
++	/** Over a reply, speech must be this far above the room (speech is 9 dB), and this long, to cut in. */
++	const BARGE_DB = 17;
++	const BARGE = 6;
++	const VOICE_KEY = 'king-voice-voice';
++	const STYLE_KEY = 'king-voice-style';
++	const SPEED_KEY = 'king-voice-speed';
++
++	const STYLE_LABEL: Record<string, string> = {
++		calm: 'Calma',
++		cheerful: 'Alegre',
++		documentary: 'Narração',
++		dramatic: 'Dramática',
++		excited: 'Animada',
++		frightened: 'Assustada',
++		sad: 'Triste',
++		serious: 'Séria',
++		tender: 'Carinhosa',
++		warm: 'Acolhedora',
++		whispering: 'Sussurrando',
++		wry: 'Irônica'
++	};
++
++	const LABEL: Record<Phase, string> = {
++		hearing: 'Ouvindo…',
++		listening: 'Pode falar',
++		speaking: 'Falando',
++		starting: 'Abrindo o microfone…',
++		thinking: 'Pensando…',
++		transcribing: 'Entendendo…'
++	};
++
++	let phase = $state<Phase>('starting');
++	let heard = $state('');
++	let saying = $state('');
++	let error = $state('');
++	let muted = $state(false);
++	let voice = $state(localStorage.getItem(VOICE_KEY) ?? '');
++	let style = $state(localStorage.getItem(STYLE_KEY) ?? '');
++	let speed = $state(Number(localStorage.getItem(SPEED_KEY)) || 1);
++	let canvas: HTMLCanvasElement | undefined = $state();
++
++	const prefs = conversationsStore.preferences;
++	const openConvId = conversationsStore.activeConversation?.id ?? null;
++	const savedEffort = prefs.getReasoningEffort();
++	const savedDefault = prefs.pendingReasoningEffort;
++
++	let capture: VoiceCapture | null = null;
++	let detector = new SpeechDetector();
++	let ring: Int16Array[] = [];
++	let utter: Int16Array[] = [];
++	let speechRun = 0;
++	let silenceRun = 0;
++	let speechChunks = 0;
++	let bargeRun = 0;
++	let micLevel = 0;
++
++	let ctx: AudioContext | null = null;
++	let analyser: AnalyserNode | null = null;
++	let sources: AudioBufferSourceNode[] = [];
++	let playEnd = 0;
++	let queue: string[] = [];
++	let fetching = false;
++	let streaming = false;
++	let abort = new AbortController();
++	let splitter = new SentenceSplitter();
++	let turn = 0;
++	let frame = 0;
++	let closed = false;
++
++	onMount(async () => {
++		if (savedEffort !== ReasoningEffort.OFF) await prefs.setReasoningEffort(ReasoningEffort.OFF);
++
++		ctx = new AudioContext();
++		analyser = ctx.createAnalyser();
++		analyser.fftSize = 512;
++		analyser.connect(ctx.destination);
++		frame = requestAnimationFrame(draw);
++
++		// the browser hands out the microphone only to a secure page: https, or localhost on this machine
++		if (!window.isSecureContext) {
++			error = `O navegador só libera o microfone em HTTPS ou em localhost. Neste PC, abra http://localhost:${location.port || 80}/; de outro aparelho, é preciso HTTPS.`;
++
++			return;
++		}
++
++		capture = new VoiceCapture({
++			chunkMs: CHUNK_MS,
++			constraints: { autoGainControl: true, echoCancellation: true, noiseSuppression: true },
++			sampleRate: RATE
++		});
++		capture.onPcm(onPcm);
++
++		try {
++			await capture.start();
++
++			if (!closed) phase = 'listening';
++		} catch (e) {
++			error = describeMicrophoneError(e);
++		}
++	});
++
++	onDestroy(() => {
++		closed = true;
++		interrupt();
++		capture?.cancel();
++		cancelAnimationFrame(frame);
++		void ctx?.close();
++
++		if (openConvId && conversationsStore.activeConversation?.id === openConvId) {
++			if (savedEffort !== ReasoningEffort.OFF) void prefs.setReasoningEffort(savedEffort);
++		} else if (!openConvId) {
++			// a chat started here keeps reasoning off; the default for the next one comes back
++			prefs.setReasoningEffortDefault(savedDefault);
++		}
++	});
++
++	function onPcm(chunk: Int16Array) {
++		const db = muted ? -100 : pcmDb(chunk);
++		const speech = detector.push(db, CHUNK_MS);
++
++		micLevel = Math.max(0, Math.min(1, (db + 60) / 45));
++
++		if (phase === 'hearing') {
++			utter.push(chunk);
++
++			if (speech) {
++				silenceRun = 0;
++				speechChunks++;
++			} else silenceRun++;
++
++			if (silenceRun >= END_SILENCE || utter.length >= MAX_CHUNKS) void endTurn();
++
++			return;
++		}
++
++		ring.push(chunk);
++
++		if (ring.length > PREROLL) ring.shift();
++
++		if (phase === 'listening') {
++			speechRun = speech ? speechRun + 1 : 0;
++
++			if (speechRun >= START) startTurn(speechRun);
++		} else if (phase === 'thinking' || phase === 'speaking') {
++			const loud = speech && db > detector.floorDb + BARGE_DB;
++
++			bargeRun = loud ? bargeRun + 1 : 0;
++
++			if (bargeRun >= BARGE) {
++				interrupt();
++				startTurn(bargeRun);
++			}
++		}
++	}
++
++	function startTurn(run: number) {
++		phase = 'hearing';
++		utter = [...ring];
++		ring = [];
++		silenceRun = 0;
++		speechChunks = run;
++		speechRun = 0;
++		bargeRun = 0;
++	}
++
++	async function endTurn() {
++		const chunks = utter;
++		const enough = speechChunks >= MIN_SPEECH;
++
++		utter = [];
++
++		if (!enough) {
++			phase = 'listening';
++
++			return;
++		}
++
++		phase = 'transcribing';
++
++		const pcm = new Int16Array(chunks.reduce((n, c) => n + c.length, 0));
++
++		let at = 0;
++
++		for (const c of chunks) {
++			pcm.set(c, at);
++			at += c.length;
++		}
++
++		try {
++			const text = (
++				await transcribeClip(VoiceService.serverContext().context, encodeWav(pcm, RATE))
++			).trim();
++
++			if (closed || phase !== 'transcribing') return;
++
++			if (!text) {
++				phase = 'listening';
++
++				return;
++			}
++
++			heard = text;
++			error = '';
++			void send(text);
++		} catch (e) {
++			error = e instanceof Error ? e.message : String(e);
++			phase = 'listening';
++		}
++	}
++
++	async function send(text: string) {
++		const my = ++turn;
++
++		phase = 'thinking';
++		saying = '';
++		splitter = new SentenceSplitter();
++		queue = [];
++		abort = new AbortController();
++		streaming = true;
++
++		try {
++			await chatStore.sendMessage(text);
++
++			const id = conversationsStore.activeConversation?.id ?? '';
++
++			while (!closed && my === turn && chatStore.isChatLoading(id))
++				await new Promise((r) => setTimeout(r, 100));
++		} catch (e) {
++			error = e instanceof Error ? e.message : String(e);
++		}
++
++		if (my !== turn) return;
++
++		const last = conversationsStore.activeMessages.at(-1);
++
++		if (last?.role === MessageRole.ASSISTANT) enqueue(splitter.push(last.content ?? '', true));
++
++		streaming = false;
++		settle();
++	}
++
++	// the reply as it streams, a sentence at a time
++	$effect(() => {
++		const id = conversationsStore.activeConversation?.id;
++		const response = id ? chatStore.chatStreamingStates.get(id)?.response : undefined;
++
++		if (response && streaming) untrack(() => enqueue(splitter.push(response)));
++	});
++
++	function enqueue(pieces: string[]) {
++		if (pieces.length === 0) return;
++
++		queue.push(...pieces);
++		void pump();
++	}
++
++	// one piece synthesized at a time (the server makes one at a time anyway); its audio
++	// streams in (16-bit PCM) and each part is scheduled right after the one before it
++	async function pump() {
++		if (fetching || !ctx) return;
++
++		fetching = true;
++
++		const my = turn;
++		const signal = abort.signal;
++		const { context } = VoiceService.serverContext();
++
++		while (queue.length > 0 && my === turn) {
++			const piece = queue.shift()!;
++
++			try {
++				const res = await fetch(context.resolveUrl('/v1/audio/speech'), {
++					body: JSON.stringify({
++						input: piece,
++						response_format: 'pcm',
++						speed,
++						style: knownStyle(),
++						voice: knownVoice()
++					}),
++					headers: { ...context.getHeaders?.(), 'Content-Type': 'application/json' },
++					method: 'POST',
++					signal
++				});
++
++				if (!res.ok) throw new Error(`fala: ${res.status} ${await res.text()}`);
++
++				const rate = Number(res.headers.get('X-Sample-Rate')) || 24000;
++				const reader = res.body!.getReader();
++
++				let odd: number | null = null;
++
++				for (;;) {
++					const { done, value } = await reader.read();
++
++					if (done || my !== turn || closed) break;
++
++					// a part may split a sample in two: its first byte waits for the next part
++					const bytes: Uint8Array = odd === null ? value : new Uint8Array([odd, ...value]);
++					const n = bytes.length >> 1;
++
++					odd = bytes.length & 1 ? bytes[bytes.length - 1] : null;
++
++					if (n === 0) continue;
++
++					const pcm = new DataView(bytes.buffer, bytes.byteOffset, n * 2);
++					const buffer = ctx.createBuffer(1, n, rate);
++					const data = buffer.getChannelData(0);
++
++					for (let i = 0; i < n; i++) data[i] = pcm.getInt16(i * 2, true) / 32768;
++
++					play(buffer, piece);
++				}
++
++				if (my !== turn || closed) break;
++			} catch (e) {
++				if (signal.aborted) break;
++
++				error = e instanceof Error ? e.message : String(e);
++			}
++		}
++
++		fetching = false;
++		settle();
++	}
++
++	/** The chosen voice, if this server has it (one saved for another TTS falls back to the default). */
++	function knownVoice(): string | undefined {
++		return kingVoice.props?.voices?.includes(voice) ? voice : undefined;
++	}
++
++	/** The chosen speaking style, if this server has it. */
++	function knownStyle(): string | undefined {
++		return kingVoice.props?.styles?.includes(style) ? style : undefined;
++	}
++
++	function play(buffer: AudioBuffer, piece: string) {
++		if (!ctx || !analyser) return;
++
++		if (ctx.state === 'suspended') void ctx.resume();
++
++		const src = ctx.createBufferSource();
++		const start = Math.max(ctx.currentTime + 0.03, playEnd);
++
++		src.buffer = buffer;
++		src.connect(analyser);
++		src.start(start);
++		playEnd = start + buffer.duration;
++		sources.push(src);
++		phase = 'speaking';
++		setTimeout(
++			() => {
++				if (sources.includes(src)) saying = piece;
++			},
++			(start - ctx.currentTime) * 1000
++		);
++		src.onended = () => {
++			sources = sources.filter((s) => s !== src);
++			settle();
++		};
++	}
++
++	/** Back to listening once the reply is said in full. */
++	function settle() {
++		if (streaming || fetching || queue.length > 0 || sources.length > 0) return;
++
++		if (phase === 'speaking' || phase === 'thinking') {
++			phase = 'listening';
++			saying = '';
++			speechRun = 0;
++		}
++	}
++
++	/** Stops the reply: its audio, the pieces still to synthesize and the generation. */
++	function interrupt() {
++		turn++;
++		abort.abort();
++		queue = [];
++
++		for (const s of sources) {
++			s.onended = null;
++			s.stop();
++		}
++
++		sources = [];
++		playEnd = 0;
++		saying = '';
++
++		if (streaming) {
++			streaming = false;
++			void chatStore.stopGeneration();
++		}
++	}
++
++	function toggleMute() {
++		muted = !muted;
++		detector = new SpeechDetector();
++
++		if (muted && phase === 'hearing') {
++			utter = [];
++			phase = 'listening';
++		}
++	}
++
++	function pickVoice(e: Event) {
++		voice = (e.target as HTMLSelectElement).value;
++		localStorage.setItem(VOICE_KEY, voice);
++	}
++
++	function pickStyle(e: Event) {
++		style = (e.target as HTMLSelectElement).value;
++		localStorage.setItem(STYLE_KEY, style);
++	}
++
++	function pickSpeed(e: Event) {
++		speed = Number((e.target as HTMLInputElement).value);
++		localStorage.setItem(SPEED_KEY, String(speed));
++	}
++
++	// the orb: an organic blob that breathes with the voice being heard or spoken
++	let level = 0;
++	const samples = new Uint8Array(512);
++
++	function draw(t: number) {
++		frame = requestAnimationFrame(draw);
++
++		if (!canvas || !analyser) return;
++
++		const g = canvas.getContext('2d');
++
++		if (!g) return;
++
++		const dpr = window.devicePixelRatio || 1;
++		const size = canvas.clientWidth;
++
++		if (canvas.width !== size * dpr) {
++			canvas.width = size * dpr;
++			canvas.height = size * dpr;
++		}
++
++		let target: number;
++
++		if (phase === 'speaking') {
++			analyser.getByteTimeDomainData(samples);
++
++			let sum = 0;
++
++			for (const v of samples) sum += (v - 128) * (v - 128);
++
++			target = Math.min(1, (Math.sqrt(sum / samples.length) / 128) * 4);
++		} else if (phase === 'hearing' || phase === 'listening') target = micLevel;
++		else target = 0.15 + 0.1 * Math.sin(t / 300);
++
++		level += (target - level) * 0.2;
++
++		const s = t / 1000;
++		const c = size / 2;
++		const r = size * 0.3 * (1 + level * 0.12);
++		const hue =
++			phase === 'speaking'
++				? 20
++				: phase === 'thinking' || phase === 'transcribing'
++					? 270
++					: muted
++						? 0
++						: 195;
++		const sat = muted ? 0 : 85;
++
++		g.setTransform(dpr, 0, 0, dpr, 0, 0);
++		g.clearRect(0, 0, size, size);
++
++		for (let layer = 2; layer >= 0; layer--) {
++			const k = 1 + layer * 0.08 * (0.6 + level);
++
++			g.beginPath();
++
++			for (let i = 0; i <= 120; i++) {
++				const a = (i / 120) * Math.PI * 2;
++				const w =
++					Math.sin(3 * a + s * (1.4 + layer * 0.3)) * (0.025 + level * 0.09) +
++					Math.sin(5 * a - s * 1.1 + layer) * (0.015 + level * 0.06) +
++					Math.sin(2 * a + s * 0.7) * 0.02;
++				const rr = r * k * (1 + w);
++				const x = c + Math.cos(a) * rr;
++				const y = c + Math.sin(a) * rr;
++
++				if (i === 0) g.moveTo(x, y);
++				else g.lineTo(x, y);
++			}
++
++			const grad = g.createRadialGradient(c - r * 0.3, c - r * 0.35, r * 0.1, c, c, r * k * 1.1);
++
++			grad.addColorStop(0, `hsla(${hue + 30}, ${sat}%, 80%, ${layer === 0 ? 1 : 0.25})`);
++			grad.addColorStop(0.6, `hsla(${hue}, ${sat}%, 55%, ${layer === 0 ? 0.95 : 0.18})`);
++			grad.addColorStop(1, `hsla(${hue - 25}, ${sat}%, 35%, ${layer === 0 ? 0.9 : 0.1})`);
++			g.fillStyle = grad;
++			g.shadowColor = `hsla(${hue}, ${sat}%, 60%, 0.6)`;
++			g.shadowBlur = layer === 0 ? 30 + level * 50 : 0;
++			g.fill();
++		}
++	}
++</script>
++
++<svelte:window onkeydown={(e) => e.key === 'Escape' && (kingVoice.open = false)} />
++
++<div
++	aria-label="Conversa por voz"
++	aria-modal="true"
++	class="fixed inset-0 z-50 flex flex-col items-center justify-between bg-background/95 p-6 backdrop-blur-md"
++	role="dialog"
++>
++	<div class="flex w-full max-w-3xl items-center justify-between text-sm text-muted-foreground">
++		<span>King Engine · voz</span>
++
++		<div class="flex flex-wrap items-center justify-end gap-2">
++			{#if kingVoice.props?.voices?.length}
++				<select
++					aria-label="Voz"
++					class="rounded-md border border-border bg-background px-2 py-1 text-sm"
++					onchange={pickVoice}
++					value={knownVoice() ?? ''}
++				>
++					<option value="">Voz padrão</option>
++
++					{#each kingVoice.props.voices as v (v)}
++						<option value={v}>{v}</option>
++					{/each}
++				</select>
++			{/if}
++
++			{#if kingVoice.props?.styles?.length}
++				<select
++					aria-label="Entonação"
++					class="rounded-md border border-border bg-background px-2 py-1 text-sm"
++					onchange={pickStyle}
++					value={knownStyle() ?? ''}
++				>
++					<option value="">Entonação natural</option>
++
++					{#each kingVoice.props.styles as s (s)}
++						<option value={s}>{STYLE_LABEL[s] ?? s}</option>
++					{/each}
++				</select>
++			{/if}
++
++			<label class="flex items-center gap-2">
++				<span class="sr-only">Velocidade</span>
++
++				<input
++					aria-label="Velocidade da fala"
++					class="w-24 accent-primary"
++					max="1.6"
++					min="0.8"
++					oninput={pickSpeed}
++					step="0.05"
++					type="range"
++					value={speed}
++				/>
++
++				<span class="w-10 tabular-nums">{speed.toFixed(2).replace('.', ',')}×</span>
++			</label>
++		</div>
++	</div>
++
++	<div class="flex flex-col items-center gap-6">
++		<canvas bind:this={canvas} class="size-72 max-w-[80vw]"></canvas>
++
++		<p class="text-lg font-medium" role="status">{muted ? 'Microfone mudo' : LABEL[phase]}</p>
++
++		<div class="min-h-24 max-w-2xl space-y-2 text-center">
++			{#if heard}
++				<p class="text-sm text-muted-foreground">“{heard}”</p>
++			{/if}
++
++			{#if saying}
++				<p class="text-base">{saying}</p>
++			{/if}
++
++			{#if error}
++				<p class="text-sm text-destructive">{error}</p>
++			{/if}
++		</div>
++	</div>
++
++	<div class="flex flex-col items-center gap-3">
++		<div class="flex items-center gap-4">
++			<button
++				aria-label={muted ? 'Ligar o microfone' : 'Silenciar o microfone'}
++				class="flex size-14 items-center justify-center rounded-full bg-secondary hover:bg-secondary/80"
++				onclick={toggleMute}
++				type="button"
++			>
++				{#if muted}<MicOff class="size-6" />{:else}<Mic class="size-6" />{/if}
++			</button>
++
++			<button
++				aria-label="Encerrar a conversa por voz"
++				class="flex size-14 items-center justify-center rounded-full bg-destructive/15 text-destructive hover:bg-destructive/25"
++				onclick={() => (kingVoice.open = false)}
++				type="button"
++			>
++				<X class="size-6" />
++			</button>
++		</div>
++
++		<p class="text-xs text-muted-foreground">Fale por cima da resposta para interromper</p>
++	</div>
++</div>
+diff --git a/ui/apps/chat/src/lib/stores/conversations/preferences.svelte.ts b/ui/apps/chat/src/lib/stores/conversations/preferences.svelte.ts
+index 6839e87..3f0db10 100644
+--- a/ui/apps/chat/src/lib/stores/conversations/preferences.svelte.ts
++++ b/ui/apps/chat/src/lib/stores/conversations/preferences.svelte.ts
+@@ -247,11 +247,6 @@ export class ConversationPreferences {
+ 
+ 	// Reasoning Effort
+ 
+-	/**
+-	 * Sets the reasoning effort for the active conversation.
+-	 * If no conversation exists, stores the global default.
+-	 * @param effort - The effort level ('default' | 'off' | 'low' | 'medium' | 'high' | 'max')
+-	 */
+ 	async setReasoningEffort(effort: ReasoningEffort): Promise<void> {
+ 		if (!this.host.activeConversation) {
+ 			this.pendingReasoningEffort = effort;
+@@ -269,6 +264,17 @@ export class ConversationPreferences {
+ 		});
+ 	}
+ 
++	/**
++	 * Sets the reasoning effort for the active conversation.
++	 * If no conversation exists, stores the global default.
++	 * @param effort - The effort level ('default' | 'off' | 'low' | 'medium' | 'high' | 'max')
++	 */
++	/** Sets the global default alone, whatever conversation is active (King Engine voice mode). */
++	setReasoningEffortDefault(effort: ReasoningEffort): void {
++		this.pendingReasoningEffort = effort;
++		saveReasoningEffortDefault(effort);
++	}
++
+ 	async toggleCategory(source: ToolSource): Promise<void> {
+ 		const conv: DatabaseConversation | null = this.host.activeConversation;
+ 
+diff --git a/ui/apps/chat/src/lib/stores/king-voice.svelte.ts b/ui/apps/chat/src/lib/stores/king-voice.svelte.ts
+new file mode 100644
+index 0000000..c294446
+--- /dev/null
++++ b/ui/apps/chat/src/lib/stores/king-voice.svelte.ts
+@@ -0,0 +1,28 @@
++/**
++ * kingVoice - the King Engine voice conversation: whether the server can hold one
++ * (`/props.king_voice`: transcription and speech) and whether it is open.
++ */
++
++import { serverStore } from './llama-server.svelte';
++
++export interface KingVoiceProps {
++	transcription?: boolean;
++	speech?: boolean;
++	voices?: string[];
++	/** speaking styles (intonation) the TTS takes as `style` */
++	styles?: string[];
++}
++
++class KingVoiceStore {
++	open = $state(false);
++
++	get available(): boolean {
++		return !!this.props?.transcription && !!this.props?.speech;
++	}
++
++	get props(): KingVoiceProps | null {
++		return (serverStore.props as { king_voice?: KingVoiceProps } | null)?.king_voice ?? null;
++	}
++}
++
++export const kingVoice = new KingVoiceStore();
+diff --git a/ui/apps/chat/src/lib/utils/king-voice.ts b/ui/apps/chat/src/lib/utils/king-voice.ts
+new file mode 100644
+index 0000000..84aa678
+--- /dev/null
++++ b/ui/apps/chat/src/lib/utils/king-voice.ts
+@@ -0,0 +1,97 @@
++/**
++ * King Engine voice conversation: the text of a streaming reply turned into pieces to speak.
++ * Pure helpers, so they are tested without a microphone or a server.
++ */
++
++/** A first piece this long or longer may end at a comma: the voice starts sooner. */
++export const KING_VOICE_FIRST_MIN = 24;
++/** A piece with no punctuation is cut at a space past this length. */
++export const KING_VOICE_PIECE_MAX = 220;
++
++/**
++ * Markdown as it is heard: code blocks (also one still streaming) and inline code
++ * dropped, links reduced to their text, bare URLs, emphasis, headings, quotes, list
++ * marks, table pipes and emoji gone.
++ */
++export function speakable(markdown: string): string {
++	return markdown
++		.replace(/```[\s\S]*?(```|$)/g, ' ')
++		.replace(/`[^`\n]*`/g, ' ')
++		.replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
++		.replace(/https?:\/\/\S+/g, ' ')
++		.replace(/^\s{0,3}(#{1,6}|>|[-*+]|\d+[.)])\s+/gm, '')
++		.replace(/\|/g, ' ')
++		.replace(/[*_~#`[\]]/g, '')
++		.replace(/\p{Extended_Pictographic}|\p{Emoji_Modifier}|\u200d|\ufe0f|\u20e3/gu, '')
++		.replace(/[ \t]+/g, ' ');
++}
++
++/**
++ * Cuts a reply into pieces to speak as it streams. `push` takes the whole text so far
++ * and returns the pieces that are complete; `final` flushes the rest.
++ */
++export class SentenceSplitter {
++	private count = 0;
++	private done = 0;
++
++	push(text: string, final = false): string[] {
++		const out: string[] = [];
++		const all = speakable(text);
++
++		for (;;) {
++			const rest = all.slice(this.done);
++			const cut = this.cut(rest, final);
++
++			if (cut <= 0) break;
++
++			// a half of a UTF-16 pair would make the request invalid JSON
++			const piece = rest
++				.slice(0, cut)
++				.replace(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g, '')
++				.replace(/\s+/g, ' ')
++				.trim();
++
++			this.done += cut;
++
++			if (/[\p{L}\p{N}]/u.test(piece)) {
++				out.push(piece);
++				this.count++;
++			}
++		}
++
++		return out;
++	}
++
++	/** Length of the next complete piece of `rest`, 0 when there is none yet. */
++	private cut(rest: string, final: boolean): number {
++		// a sentence end followed by a space or a line break, or a line break alone
++		const end = /[.!?…;:](?=\s)|\n/.exec(rest);
++
++		if (end) return end.index + end[0].length;
++
++		if (this.count === 0) {
++			const comma = rest.indexOf(', ', KING_VOICE_FIRST_MIN);
++
++			if (comma >= 0) return comma + 1;
++		}
++
++		if (rest.length > KING_VOICE_PIECE_MAX) {
++			const space = rest.lastIndexOf(' ', KING_VOICE_PIECE_MAX);
++
++			return space > 0 ? space + 1 : KING_VOICE_PIECE_MAX;
++		}
++
++		return final ? rest.length : 0;
++	}
++}
++
++/** Loudness of a PCM16 chunk in dBFS (-100 for silence). */
++export function pcmDb(pcm: Int16Array): number {
++	let sum = 0;
++
++	for (let i = 0; i < pcm.length; i++) sum += pcm[i] * pcm[i];
++
++	const rms = Math.sqrt(sum / Math.max(1, pcm.length)) / 32768;
++
++	return rms > 0 ? Math.max(-100, 20 * Math.log10(rms)) : -100;
++}
+diff --git a/ui/apps/chat/src/routes/+layout.svelte b/ui/apps/chat/src/routes/+layout.svelte
+index 7ed35e0..ca2db35 100644
+--- a/ui/apps/chat/src/routes/+layout.svelte
++++ b/ui/apps/chat/src/routes/+layout.svelte
+@@ -12,6 +12,7 @@
+ 		MenuIcon,
+ 		SidebarNavigation
+ 	} from '#lib/components/app/index.ts';
++	import KingVoiceMode from '#lib/components/app/voice/KingVoiceMode.svelte';
+ 	import { PwaMetaTags, PwaRefreshAlert } from '#lib/components/pwa/index.ts';
+ 	import {
+ 		BOX_BORDER,
+@@ -43,6 +44,7 @@
+ 		versionStore
+ 	} from '#lib/stores/index.ts';
+ 	import { initStores } from '#lib/stores/init.ts';
++	import { kingVoice } from '#lib/stores/king-voice.svelte.ts';
+ 	import { hapticTap } from '#lib/utils/index.ts';
+ 	import { goto, syncLinkHistoryMode } from '#lib/utils/navigation.ts';
+ 	import { serverUrl } from '#lib/utils/server-config.ts';
+@@ -480,6 +482,10 @@
+ 
+ 	<Toaster closeButton richColors theme={mode.current} />
+ 
++	{#if kingVoice.open}
++		<KingVoiceMode />
++	{/if}
++
+ 	{#if dropImport.isDragOver}
+ 		<DropImportOverlay />
+ 	{/if}
+diff --git a/ui/apps/chat/tests/unit/king-voice.test.ts b/ui/apps/chat/tests/unit/king-voice.test.ts
+new file mode 100644
+index 0000000..fa397b9
+--- /dev/null
++++ b/ui/apps/chat/tests/unit/king-voice.test.ts
+@@ -0,0 +1,72 @@
++import { pcmDb, SentenceSplitter, speakable } from '../../src/lib/utils/king-voice';
++import { describe, expect, it } from 'vitest';
++
++describe('speakable', () => {
++	it('drops code, links and markup', () => {
++		expect(speakable('**Oi**, veja [o site](http://x.y) e `cmd`.').replace(/\s+/g, ' ')).toBe(
++			'Oi, veja o site e .'
++		);
++		expect(speakable('Antes\n```rust\nfn main() {}\n```\nDepois')).toBe('Antes\n \nDepois');
++		expect(speakable('Antes\n```rust\nfn ma')).toBe('Antes\n ');
++		expect(speakable('## Titulo\n- item um\n1. item dois')).toBe('Titulo\nitem um\nitem dois');
++	});
++});
++
++describe('SentenceSplitter', () => {
++	it('gives sentences as the reply streams, the rest at the end', () => {
++		const s = new SentenceSplitter();
++
++		expect(s.push('Olá')).toEqual([]);
++		expect(s.push('Olá! Tudo')).toEqual(['Olá!']);
++		expect(s.push('Olá! Tudo bem? Eu')).toEqual(['Tudo bem?']);
++		expect(s.push('Olá! Tudo bem? Eu sou o King', true)).toEqual(['Eu sou o King']);
++	});
++
++	it('cuts the first piece at a comma when it is long enough', () => {
++		const s = new SentenceSplitter();
++
++		expect(s.push('Claro, ')).toEqual([]);
++		expect(s.push('Claro, a capital da França é Paris, uma cidade ')).toEqual([
++			'Claro, a capital da França é Paris,'
++		]);
++		// only the first piece ends at a comma
++		expect(s.push('Claro, a capital da França é Paris, uma cidade linda, cheia de ')).toEqual([]);
++	});
++
++	it('cuts a long piece with no punctuation at a space, and skips pieces with no words', () => {
++		const s = new SentenceSplitter();
++		const long = 'palavra '.repeat(40);
++		const pieces = s.push(long);
++
++		expect(pieces.length).toBe(1);
++		expect(pieces[0].length).toBeLessThanOrEqual(220);
++		const rest = s.push(long + '```\ncodigo\n```\n- . \nFim.', true);
++
++		expect(rest.length).toBe(2);
++		expect(rest[1]).toBe('Fim.');
++	});
++
++	it('does not cut decimals', () => {
++		const s = new SentenceSplitter();
++
++		expect(s.push('Custa 3.5 reais. ', false)).toEqual(['Custa 3.5 reais.']);
++	});
++
++	it('drops emoji and never sends half of one', () => {
++		const s = new SentenceSplitter();
++
++		expect(s.push('Pronto! \u{1f60a} Mais uma 1\ufe0f\u20e3 coisa. ', false)).toEqual([
++			'Pronto!',
++			'Mais uma 1 coisa.'
++		]);
++		expect(new SentenceSplitter().push('\udc4d Oi \ud83d', true)).toEqual(['Oi']);
++	});
++});
++
++describe('pcmDb', () => {
++	it('measures loudness', () => {
++		expect(pcmDb(new Int16Array(160))).toBe(-100);
++		expect(pcmDb(new Int16Array(160).fill(32767))).toBeCloseTo(0, 1);
++		expect(pcmDb(new Int16Array(160).fill(3277))).toBeCloseTo(-20, 0);
++	});
++});

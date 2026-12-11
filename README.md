@@ -361,10 +361,10 @@ curl localhost:8090/v1/chat/completions -d '{"messages":[{"role":"user","content
 ```
 
 `/v1/chat/completions` (OpenAI) and `/v1/messages` (Anthropic), stream and non-stream, plus `/health`, `/props` and `/v1/models`.
-At `http://127.0.0.1:8090/` sits llama.cpp's web UI (Llama Chat, build b12994), embedded in the binary (2.7 MB
+At `http://127.0.0.1:8090/` sits llama.cpp's web UI (build b12994, named King Engine and with a voice conversation mode by `tools/ui-king.patch`), embedded in the binary (2.7 MB
 gzipped): chat, reasoning with the effort menu (Off, Low, High, XHigh; `/props` advertises the levels in
 `chat_template_caps` and the UI sends `reasoning_effort`), live speed, prompt progress and the button to skip
-reasoning (`/v1/chat/completions/control`). With `--mmproj` the UI accepts attaching images (see [Images](#images)); left out: audio, video, server tools, resumable streams, `/slots` and the "continue" of a response. To swap the UI for a new build:
+reasoning (`/v1/chat/completions/control`). With `--mmproj` the UI accepts attaching images (see [Images](#images)), with `--stt`/`--tts` it hears and speaks (see [Voice](#voice)); left out: video, server tools, resumable streams, `/slots` and the "continue" of a response. To swap the UI for a new build:
 `tools/ui-refresh.sh` (see THIRD_PARTY.md).
 MCP servers in the UI: with `--ui-mcp-proxy` (or `KING_MCP_PROXY=1`) `/props` advertises `cors_proxy_enabled` and the UI lets
 you add them; the calls go through `/cors-proxy?url=...` (HTTP and SSE; WebSocket does not go through the proxy), as in
@@ -373,9 +373,9 @@ One model, batch 1, requests queued; decode goes through the King Engine, as in 
 Flags: `--model`, `--ctx` (32768; up to ~345k, see [Long context](#long-context)), `--kv q4_0|f16` (q4_0; f16 at ctx 32768 leaves only ~1.4 GiB of VRAM free), `--host` (127.0.0.1), `--port` (8090), `--alias` (`king`, the name
 in `/v1/models`), `--reasoning off|low|high|xhigh` (reasoning effort when the request names none; default
 `high`), `--temp T` (temperature when the request names none; 0 = greedy; default 0.8), `--think-budget N` (ceiling of reasoning tokens when the request does not bring a smaller one; without it: only the automatic one
-below), `--ui-mcp-proxy` (off), `--mmproj GGUF` (without: text only).
+below), `--ui-mcp-proxy` (off), `--mmproj GGUF` (without: text only), `--stt DIR` and `--tts DIR` (voice, see [Voice](#voice)).
 All of this can also come from a `.env` in the folder the server runs from (or `--env FILE`): `KING_MODEL`, `KING_CTX`,
-`KING_KV`, `KING_HOST`, `KING_PORT`, `KING_ALIAS`, `KING_REASONING`, `KING_TEMP`, `KING_THINK_BUDGET`, `KING_MCP_PROXY`, `KING_MMPROJ`, `KING_CACHE_*` and any `QR_*`. Template in `.env.example`;
+`KING_KV`, `KING_HOST`, `KING_PORT`, `KING_ALIAS`, `KING_REASONING`, `KING_TEMP`, `KING_THINK_BUDGET`, `KING_MCP_PROXY`, `KING_MMPROJ`, `KING_STT`, `KING_TTS`, `KING_TTS_VOICE`, `KING_TTS_LANG`, `KING_VOICE_THREADS`, `KING_CACHE_*` and any `QR_*`. Template in `.env.example`;
 priority: flag > environment variable > file.
 
 - Reasoning comes out in `reasoning_content` (OpenAI) or in a `thinking` block (Anthropic). Effort via `reasoning_effort`
@@ -402,6 +402,36 @@ priority: flag > environment variable > file.
   image at the same position (checked by the pixels) does not run the encoder again. KV q4_0 weighs more on images than on
   text (the next-token distributions drift further from llama.cpp's); `--kv f16` gives more faithful answers
   when the context allows.
+- <a id="voice"></a>Voice, on the CPU through [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx), in a build with
+  `cargo build --release -p king-server --features voz` (it downloads the sherpa-onnx 1.13.8 libraries and copies the
+  DLLs next to the binary). `--stt DIR`: [Parakeet TDT 0.6B v3 int8](https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models)
+  (`sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8`, 25 European languages, detected by itself), behind
+  `/v1/audio/transcriptions` (multipart WAV, as OpenAI) and `input_audio` parts (WAV) in the chat, which become text;
+  the same file is transcribed once. `--tts DIR`, behind `/v1/audio/speech` (`{input, voice, speed, response_format: wav|pcm}`,
+  24 kHz, one speech at a time; `pcm` streams the audio as it is made, `X-Sample-Rate` in the header), one of two:
+  [Libra-TTS](https://github.com/ekambrar100/Libra-TTS) (a folder with `onnx/talker.onnx`; the default and the better
+  voice) or [Kokoro multi-lang v1.0](https://github.com/k2-fsa/sherpa-onnx/releases/tag/tts-models) (`kokoro-multi-lang-v1_0`,
+  the fp32 model is preferred, the int8 one is 4x slower on this CPU). Libra: the ONNX conversion of the Freegma voice
+  worker, with the talker's weights in 8-bit blocks (`python tools/libra-n8.py SRC DST`, ~790 MB); voices `nina`
+  (default), `sofia`, `aliya`, `maya`, `omar`, `jon`, `bob`, `sam`; intonation with `style` (`calm`, `cheerful`,
+  `warm`, `serious`, `whispering`... 12 of them) or the free-text `instructions` ("calm and steady, quickly"), which
+  become the instruction turn the model was trained with; its own `pace` (`slow`, `fast`) changes little (~10-15 %), so
+  `speed` (0.25-4) is a pitch-keeping time stretch (WSOLA, streamed) of its output; silence at the edges is cut to
+  60 ms before and 0.15 s after the voice, since the UI asks for one sentence at a time. In Portuguese the text is
+  spelled out first (`src/extenso.rs`): numbers with the gender of the next word, decimals and thousands, money, %,
+  times, dates, phones, units and the common abbreviations, which the model reads badly as written. Its three models (talker, predictor and
+  decoder) run on the ONNX Runtime that sherpa-onnx brings, the decoder in a thread beside the generation, so audio
+  comes out in ~640 ms pieces. Kokoro: voices `pf_dora` (default), `pm_alex`, `pm_santa`. `KING_TTS_VOICE` picks the
+  default voice, `KING_TTS_LANG` the language (`pt-br`). `KING_VOICE_THREADS` (4) CPU threads each.
+  `/props.king_voice` says what is on, with the voices and styles. On a Ryzen 7 5700X3D: 3.8 s of speech transcribed in ~200 ms;
+  Libra makes 10 s of speech in ~5.8 s, the first piece in ~0.6 s (Kokoro: 5 s in ~1.1 s, all at once); ~1.4 GB of
+  models in RAM with Libra (~1 GB with Kokoro), and decode does not change while they run (~190-200 t/s either way).
+  With both, the UI shows a voice conversation button on an empty message: hands-free, the turn ends after 0.8 s
+  of silence, reasoning is off while it is open, the reply is spoken sentence by sentence as it streams, and speaking
+  over it stops it (and the speech the server is still making); at the top, the voice, the intonation and the speed
+  (0.8-1.6x), kept in the browser. ~2.5 s from the end of a question to the first word of
+  a short answer. The microphone needs
+  `localhost` or HTTPS: from another machine on plain HTTP the browser refuses it.
 - Sampling: `temperature` (0 = GPU argmax, identical to `king --prompt`), `top_k`, `top_p`, `min_p`, `seed`,
   `repeat_penalty`, `stop`/`stop_sequences`, `max_tokens`. llama-server defaults (0.8 / 40 / 0.95 / 0.05).
   The draw runs on the GPU in place of the argmax, in the same step (~0.05 ms/token; the host receives only the id), with the same token

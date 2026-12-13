@@ -38,8 +38,24 @@ pub fn seg_smem(ty: GgmlType, k: usize, nt: usize) -> usize {
     let (_, uel, _, nch, tl) = desc(ty);
     let u = k / uel;
     let nsb = (uel / 32).max(1);
-    let colb = if direct(ty) { 0 } else { (u * (uel + 16) + 4 * u * (2 * nsb + 1)).div_ceil(16) * 16 };
+    let colb = if direct(ty) { k * 4 + 16 } else { (u * (uel + 16) + 4 * u * (2 * nsb + 1)).div_ceil(16) * 16 };
     nt * colb + VW * ring_p(ty) * 32 * (nch * 16 + tl)
+}
+
+/// Este segmento roda em IMMA (m >= VB_MMA_MIN, Q8_0 ou Q5_K, unidades por fatia pares)?
+fn mma_ok(ty: GgmlType, k: usize, ks: usize, m: usize) -> bool {
+    let min: usize = std::env::var("VB_MMA_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
+    let (_, uel, ..) = desc(ty);
+    m >= min && matches!(ty, GgmlType::Q8_0 | GgmlType::Q5K) && (k / uel / ks) % 2 == 0
+}
+/// smem do caminho IMMA: 8 colunas de x (colb impar em 16 B) + anel de fatias (P por warp).
+pub fn seg_smem_mma(ty: GgmlType, k: usize) -> usize {
+    let (_, uel, _, nch, tl) = desc(ty);
+    let u = k / uel;
+    let nsb = uel / 32;
+    let mut colb = (u * (uel + 16) + 4 * u * (2 * nsb + 1)).div_ceil(16) * 16;
+    if (colb >> 4) & 1 == 0 { colb += 16; }
+    8 * colb + VW * if ty == GgmlType::Q8_0 { 2 } else { 1 } * 32 * (nch * 16 + tl)
 }
 
 pub fn tiles_of(ty: GgmlType, rows: usize, k: usize) -> usize { let (_, uel, ..) = desc(ty); (rows * (k / uel)).div_ceil(32) }
@@ -47,7 +63,7 @@ pub fn tiles_of(ty: GgmlType, rows: usize, k: usize) -> usize { let (_, uel, ..)
 /// Um lancamento planejado: tabela de segmentos e de blocos na GPU, ja dividida em passadas de colunas se a smem pedir.
 pub struct Plan { passes: Vec<Pass>, pub nblk: usize, pub smem: usize, /// fatias de K por segmento (y recebe `ks` planos de somas parciais, plano j em `y + j*8*ys` floats)
     pub ks: Vec<usize> }
-struct Pass { f: Function, segs: DevBuf, bt: DevBuf, nblk: usize, smem: usize, m: i32, col0: usize }
+struct Pass { f: Function, segs: DevBuf, bt: DevBuf, nblk: usize, smem: usize, m: i32, col0: usize, rs: usize, xmax: usize, ntk: usize, vs_h: Vec<VSeg>, bt_h: Vec<[i32; 4]> }
 
 pub struct Vdense { m: Module }
 
@@ -69,36 +85,44 @@ impl Vdense {
         assert!((1..=8).contains(&m));
         // largura de passada: a maior que cabe na smem
         let mut nt = if m > 4 { 8 } else if m > 2 { 4 } else { m };
-        let ksn = |s: &Seg, nt: usize| pick_ks(s.ty, s.k, nt);
-        while nt > 1 && segs.iter().any(|s| seg_smem(s.ty, s.k / ksn(s, nt), nt) > SMEM_MAX) { nt /= 2; }
+        let seg_ks = |s: &Seg, nt: usize| -> (usize, bool) {
+            let k8 = pick_ks(s.ty, s.k, 8);
+            if mma_ok(s.ty, s.k, k8, m) { (k8, true) } else { (pick_ks(s.ty, s.k, nt), false) }
+        };
+        let ssm = |s: &Seg, nt: usize| { let (ks, mm) = seg_ks(s, nt); if mm { seg_smem_mma(s.ty, s.k / ks) } else { seg_smem(s.ty, s.k / ks, nt) } };
+        while nt > 1 && segs.iter().any(|s| !seg_ks(s, nt).1 && ssm(s, nt) > SMEM_MAX) { nt /= 2; }
         let mut passes = Vec::new();
         let mut col0 = 0;
         let mut smem_max = 0;
         while col0 < m {
             let mp = (m - col0).min(nt);
             let ntk = if mp > 4 { 8 } else if mp > 2 { 4 } else { mp };
-            let kss: Vec<usize> = segs.iter().map(|s| ksn(s, ntk)).collect();
-            let smem = segs.iter().zip(&kss).map(|(s, &ks)| seg_smem(s.ty, s.k / ks, ntk)).max().unwrap();
+            let kk: Vec<(usize, bool)> = segs.iter().map(|s| seg_ks(s, ntk)).collect();
+            let kss: Vec<usize> = kk.iter().map(|x| x.0).collect();
+            let parts: Vec<(usize, usize)> = segs.iter().zip(&kk).map(|(s, &(_, mm))| { let (_, _, _, nch, tl) = desc(s.ty);
+                let p = if mm { if s.ty == GgmlType::Q8_0 { 2 } else { 1 } } else { ring_p(s.ty) }; let rpw = p * 32 * (nch * 16 + tl); (rpw, ssm(s, ntk) - VW * rpw) }).collect();
+            let rs = parts.iter().map(|x| x.0).max().unwrap(); let xmax = parts.iter().map(|x| x.1).max().unwrap();
+            let smem = VW * rs + xmax;
             assert!(smem <= SMEM_MAX, "vdense: smem {smem}");
             let nblk = if nblk == 0 { 82 * (100 * 1024 / (smem + 1024)).clamp(1, 4) } else { nblk };
             let f = self.m.function(&format!("vd_run_n{ntk}"))?;
-            if smem > 48 * 1024 { f.set_max_dynamic_smem(smem as u32)?; }
+            if smem > 48 * 1024 { f.set_max_dynamic_smem(SMEM_MAX as u32)?; }   // sempre o maximo: o atributo e da funcao, nao do plano
             // segmentos desta passada (x, y deslocados para a primeira coluna)
             let mut vs = Vec::new();
-            for (s, &ks) in segs.iter().zip(&kss) {
+            for ((s, &ks), &(_, mm)) in segs.iter().zip(&kss).zip(&kk) {
                 let (id, uel, ..) = desc(s.ty);
                 let u = s.k / uel;
                 assert!(s.k % uel == 0 && (u >= 32 && u % 32 == 0 || u < 32 && 32 % u == 0), "vdense: k {} tipo {:?}", s.k, s.ty);
                 let xb = if direct(s.ty) { 4 } else { 1 };
                 vs.push(VSeg { w: s.w, x: s.x + (col0 * s.xs * xb) as u64, xds: if s.xds == 0 { 0 } else { s.xds + (col0 * s.xs / 32 * 8) as u64 },
-                               y: s.y + (col0 * s.ys * 4) as u64, ty: id, rows: s.rows as i32, u: u as i32, ys: s.ys as i32, xs: s.xs as i32, ks: ks as i32, pad: [dbg_flag(), 0] });
+                               y: s.y + (col0 * s.ys * 4) as u64, ty: id, rows: s.rows as i32, u: u as i32, ys: s.ys as i32, xs: s.xs as i32, ks: ks as i32, pad: [dbg_flag() | if mm { 16 } else { 0 }, 0] });
             }
             // blocos por segmento, na razao dos tiles (>= 1, <= jobs)
-            let jobs_of = |s: &Seg| { let (_, uel, ..) = desc(s.ty); let u = s.k / uel; s.rows.div_ceil(if u >= 32 { 1 } else { 32 / u }) };
+            let jobs_of = |s: &Seg, mm: bool| { if mm { return s.rows.div_ceil(16); } let (_, uel, ..) = desc(s.ty); let u = s.k / uel; s.rows.div_ceil(if u >= 32 { 1 } else { 32 / u }) };
             // segmentos virtuais (segmento, fatia de K)
             let vi: Vec<(usize, usize)> = segs.iter().enumerate().flat_map(|(i, _)| (0..kss[i]).map(move |j| (i, j))).collect();
             let tiles: Vec<usize> = vi.iter().map(|&(i, _)| tiles_of(segs[i].ty, segs[i].rows, segs[i].k) / kss[i]).collect();
-            let jobs: Vec<usize> = vi.iter().map(|&(i, _)| jobs_of(&segs[i])).collect();
+            let jobs: Vec<usize> = vi.iter().map(|&(i, _)| jobs_of(&segs[i], kk[i].1)).collect();
             let total: usize = tiles.iter().sum();
             let mut nb: Vec<usize> = tiles.iter().zip(&jobs).map(|(&t, &j)| ((t * nblk + total / 2) / total).clamp(1, j)).collect();
             let dens = |nb: &Vec<usize>, i: usize| nb[i] as f64 / tiles[i] as f64;
@@ -123,20 +147,20 @@ impl Vdense {
             let dbt = crate::upload(&st, &bt)?;
             st.sync()?;
             smem_max = smem_max.max(smem);
-            passes.push(Pass { f, segs: dsegs, bt: dbt, nblk: nb_tot, smem, m: mp as i32, col0 });
+            passes.push(Pass { f, segs: dsegs, bt: dbt, nblk: nb_tot, smem, m: mp as i32, col0, rs, xmax, ntk, vs_h: vs, bt_h: bt });
             col0 += mp;
         }
         let nb = passes[0].nblk;
-        let ks = segs.iter().map(|s| ksn(s, if m > 4 { 8 } else if m > 2 { 4 } else { m })).collect();
+        let ks = segs.iter().map(|s| seg_ks(s, if m > 4 { 8 } else if m > 2 { 4 } else { m }).0).collect();
         Ok(Plan { passes, nblk: nb, smem: smem_max, ks })
     }
 
     pub fn run(&self, s: &Stream, p: &Plan) -> king_cuda::Result<()> {
         for ps in &p.passes {
             let cfg = Launch { grid: (ps.nblk as u32, 1, 1), block: (32 * VW as u32, 1, 1), smem: ps.smem as u32 };
-            let (mut sg, mut bt, mut m) = (ps.segs.ptr, ps.bt.ptr, ps.m);
+            let (mut sg, mut bt, mut m, mut rs) = (ps.segs.ptr, ps.bt.ptr, ps.m, ps.rs as i32);
             // SAFETY: assinatura de vd_run_n*: (const VSeg*, const int4*, int m).
-            unsafe { s.launch(ps.f, cfg, &mut [arg!(sg), arg!(bt), arg!(m)])? }
+            unsafe { s.launch(ps.f, cfg, &mut [arg!(sg), arg!(bt), arg!(m), arg!(rs)])? }
         }
         Ok(())
     }
@@ -156,8 +180,50 @@ fn x_smem(ty: GgmlType, k: usize, nt: usize) -> usize { seg_smem(ty, k, nt) - se
 /// fatias de K: a menor potencia de 2 que deixa o x do bloco em <= XCAP (cada fatia com >= 32 unidades)
 fn pick_ks(ty: GgmlType, k: usize, nt: usize) -> usize {
     let (_, uel, ..) = desc(ty);
+    if direct(ty) { return if (k / uel) % 128 == 0 { 4 } else { 1 }; }   // F32/BF16 leem x do global: fatias so para dar mais jobs aos warps
     let mut ks = 1;
     while !direct(ty) && x_smem(ty, k / ks, nt) > XCAP && (k / uel / ks) % 64 == 0 { ks *= 2; }
     ks
 }
 const XCAP: usize = 24 * 1024;
+
+
+/// Camada inteira (varios grupos em sequencia) num lancamento so: uma grade de 1 bloco por SM, barreira de grade entre os grupos,
+/// e os primeiros tiles de peso de cada grupo ja pedidos antes da barreira anterior.
+pub struct LayerPlan { f: Function, segs: DevBuf, bt: DevBuf, gd: DevBuf, bar: DevBuf, ng: usize, nblk: usize, smem: usize, m: i32, rs: usize }
+
+impl Vdense {
+    /// `plans`: um `plan(.., m, nblk = NSM)` por grupo (cada um em uma passada so, mesma largura de coluna).
+    pub fn layer(&self, plans: &[&Plan]) -> king_cuda::Result<LayerPlan> {
+        let p0 = &plans[0].passes[0];
+        let (ntk, m) = (p0.ntk, p0.m);
+        let nblk = plans.iter().map(|p| p.passes[0].bt_h.len()).max().unwrap();
+        let mut vs: Vec<VSeg> = vec![]; let mut bt: Vec<[i32; 4]> = vec![]; let mut gd: Vec<[i32; 2]> = vec![];
+        let (mut rs, mut xmax) = (0, 0);
+        for p in plans {
+            assert!(p.passes.len() == 1 && p.passes[0].ntk == ntk && p.passes[0].m == m, "vdense: grupos da camada precisam de 1 passada e do mesmo m");
+            let ps = &p.passes[0];
+            gd.push([vs.len() as i32, bt.len() as i32]);
+            vs.extend_from_slice(&ps.vs_h);
+            bt.extend_from_slice(&ps.bt_h);
+            for _ in ps.bt_h.len()..nblk { bt.push([0, 0, 0, 0]); }   // blocos sem trabalho (njobs = 0) para a grade ter nblk entradas por grupo
+            rs = rs.max(ps.rs); xmax = xmax.max(ps.xmax);
+        }
+        let smem = VW * rs + xmax;
+        assert!(smem <= SMEM_MAX, "vdense: smem da camada {smem}");
+        let f = self.m.function(&format!("vd_layer_n{ntk}"))?;
+        f.set_max_dynamic_smem(SMEM_MAX as u32)?;
+        let st = Stream::new()?;
+        let (dsegs, dbt, dgd) = (crate::upload(&st, &vs)?, crate::upload(&st, &bt)?, crate::upload(&st, &gd)?);
+        let bar = DevBuf::new(64)?;
+        st.memset(&bar, 0)?;
+        st.sync()?;
+        Ok(LayerPlan { f, segs: dsegs, bt: dbt, gd: dgd, bar, ng: plans.len(), nblk, smem, m, rs })
+    }
+    pub fn run_layer(&self, s: &Stream, l: &LayerPlan) -> king_cuda::Result<()> {
+        let cfg = Launch { grid: (l.nblk as u32, 1, 1), block: (32 * VW as u32, 1, 1), smem: l.smem as u32 };
+        let (mut sg, mut bt, mut gd, mut ng, mut m, mut rs, mut bar) = (l.segs.ptr, l.bt.ptr, l.gd.ptr, l.ng as i32, l.m, l.rs as i32, l.bar.ptr);
+        // SAFETY: assinatura de vd_layer_n*: (segs, bt, gd, ng, m, rs, bar).
+        unsafe { s.launch(l.f, cfg, &mut [arg!(sg), arg!(bt), arg!(gd), arg!(ng), arg!(m), arg!(rs), arg!(bar)]) }
+    }
+}

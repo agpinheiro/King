@@ -210,6 +210,7 @@ fn timeit(gg: &Gguf, s: &Stream, v: &Vdense, with_quant: bool) {
     println!("== time: vdense (fusao horizontal{}) {}; grafo de 8 camadas GDN / 4 de atencao, pesos distintos", if split { " DESLIGADA: uma matriz por lancamento" } else { "" },
         if with_quant { "COM vd_quant como lancamento proprio por grupo" } else { "SEM a quantizacao de x (x ja quantizado: o que fica se a quantizacao fundir no produtor)" });
     let mut launches = [0usize; 2];
+    let mut lay: Vec<(usize, bool, [f64; 2])> = vec![];
     run_layers(gg, s, |ls, ws, groups, m| {
         let mut out = vec![];
         let isg = groups[2].name.starts_with("qkv");
@@ -221,14 +222,54 @@ fn timeit(gg: &Gguf, s: &Stream, v: &Vdense, with_quant: bool) {
             let xb = &ws.x[&g.k];
             let gr = capture(s, || { for ps in &plans {
                 if with_quant { v.quant(s, xb.f.ptr, g.k, xb.q.ptr, g.k, xb.d.ptr, g.k, m).unwrap(); }
-                for p in ps { v.run(s, p).unwrap(); } } });
             out.push(time_graph(s, &gr) / ls.len() as f64);
             nl += plans[0].iter().map(Vdense::launches).sum::<usize>() + usize::from(with_quant && g.mats.iter().any(|n| !direct(ls[0].w[n].ty)));
         }
         launches[usize::from(!isg)] = nl;
+        if !split {
+            let lp: Vec<Vec<Plan>> = ls.iter().map(|l| groups.iter().map(|g| v.plan(&segs_of(l, ws, g, None), m, nblk()).unwrap()).collect()).collect();
+            let mut t = [0f64; 2];
+            {
+                let gr = capture(s, || { for ps in lp.iter() { for (gi, p) in ps.iter().enumerate() {
+                    let xb = &ws.x[&groups[gi].k];
+                    if with_quant { v.quant(s, xb.f.ptr, groups[gi].k, xb.q.ptr, groups[gi].k, xb.d.ptr, groups[gi].k, m).unwrap(); }
+                    v.run(s, p).unwrap(); } } });
+                t[0] = time_graph(s, &gr) / ls.len() as f64;
+            }
+            if !with_quant {
+                let lq: Vec<_> = ls.iter().map(|l| { let ps: Vec<Plan> = groups.iter().map(|g| v.plan(&segs_of(l, ws, g, None), m, 82).unwrap()).collect();
+                    v.layer(&ps.iter().collect::<Vec<_>>()).unwrap() }).collect();
+                {   // conferencia: a camada 0 pelo kernel persistente == os mesmos grupos em lancamentos separados
+                    let names: Vec<&str> = groups.iter().flat_map(|g| g.mats.iter().copied()).collect();
+                    s.sync().unwrap();
+                    for n in &names { s.memset(&ws.y[n], 0).unwrap(); }
+                    for (gi, g) in groups.iter().enumerate() { let xb = &ws.x[&g.k]; v.quant(s, xb.f.ptr, g.k, xb.q.ptr, g.k, xb.d.ptr, g.k, m).unwrap(); v.run(s, &lp[0][gi]).unwrap(); }
+                    s.sync().unwrap();
+                    let refy: Vec<Vec<f32>> = names.iter().map(|n| download(s, &ws.y[n], 4 * 8 * ls[0].w[n].rows).unwrap()).collect();
+                    for n in &names { s.memset(&ws.y[n], 0).unwrap(); }
+                    v.run_layer(s, &lq[0]).unwrap();
+                    s.sync().unwrap();
+                    let mut dmax = 0f32; let mut nz = 0usize;
+                    for (i, n) in names.iter().enumerate() { let got: Vec<f32> = download(s, &ws.y[n], 4 * 8 * ls[0].w[n].rows).unwrap();
+                        for (a, b) in got.iter().zip(&refy[i]) { dmax = dmax.max((a - b).abs()); if *b != 0.0 { nz += 1; } } }
+                    println!("conferencia m={m} {}: camada persistente vs grupos separados: diff max {dmax:.3e} em {nz} valores nao nulos", if isg { "GDN" } else { "ATN" });
+                }
+                let gr = capture(s, || { for l in lq.iter() { v.run_layer(s, l).unwrap(); } });
+                t[1] = time_graph(s, &gr) / ls.len() as f64;
+            }
+            lay.push((m, isg, t));
+        }
         out
     }, false);
     println!("lancamentos por camada (m=8): GDN {} / atencao {}", launches[0], launches[1]);
+    if !lay.is_empty() {
+        println!("\n-- camada inteira num grafo so (8 grupos em sequencia; um lancamento por grupo | kernel persistente por camada (barreira de grade, prefetch dos tiles do grupo seguinte; so sem quant)), us por camada e 40 camadas em ms");
+        for m in MS {
+            let g = |isg: bool, i: usize| lay.iter().find(|x| x.0 == m && x.1 == isg).unwrap().2[i];
+            println!("m={m}: GDN {:.1} | {:.1} us ; ATN {:.1} | {:.1} us ; 40 camadas {:.3} | {:.3} ms", g(true, 0), g(true, 1), g(false, 0), g(false, 1),
+                (30.0 * g(true, 0) + 10.0 * g(false, 0)) / 1000.0, (30.0 * g(true, 1) + 10.0 * g(false, 1)) / 1000.0);
+        }
+    }
 }
 
 // ----------------------------------------------------------------------------------------------------------- head
@@ -267,7 +308,7 @@ fn main() {
     match mode.as_str() {
         "num" => numerics(&gg, &s, &v),
         "base" => base(&gg, &s),
-        "time" => { timeit(&gg, &s, &v, true); timeit(&gg, &s, &v, false); }
+        "time" => { if std::env::var("VB_NOQ").is_err() { timeit(&gg, &s, &v, true); } timeit(&gg, &s, &v, false); }
         "head" => head(&gg, &s, &v),
         "lat" => lat(&s, &v),
         _ => eprintln!("modo: num|base|time|head"),

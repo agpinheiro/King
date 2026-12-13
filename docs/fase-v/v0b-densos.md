@@ -115,3 +115,80 @@ export KING_MODEL=E:/models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf
 KING_GPU_LOCK=E:/DEV/King/logs/gpu.lock sh tools/gpulock.sh target/release/examples/v0b_bench.exe {num|base|time|head|lat}
 # VB_DBG=1|2 (so loads), VB_NBLK=n, VB_OUT=1 (outliers em x); v0b_inv.exe imprime o inventario
 ```
+
+## Rodada 2: IMMA, custo fixo dos grupos pequenos, VB_SPLIT
+
+Mesmo banco, mesmas regras (40 camadas = 30 GDN + 10 ATN, so densos, sem cabeca, x ja quantizado, piso 1,859 ms a 884 GB/s).
+Referencia da rodada 1 (v2): m=1/2/3/4/8 = 3,661 / 3,889 / 4,791 / 4,843 / 7,510 ms.
+
+### O que entrou
+
+- **IMMA int8** (`mma.sync m16n8k32`, k=32 = um bloco K/IQ, uma mma por bloco, escala aplicada no acumulador s32 -> f32 por bloco)
+  para Q8_0 e Q5_K (`u8 x s8` com o termo de min por `xds.y`). A = 16 linhas x 2 unidades vizinhas ("slab", cp.async de 16 B
+  por thread, slot com swizzle `vl ^ ((vl>>3)&1)` para as leituras de 4 B sem conflito); B = x (8 colunas, as >= m zeradas),
+  com `colb` = multiplo impar de 16 B para ler sem conflito. Job = 16 linhas; `VB_MMA_MIN` (padrao 3) escolhe a largura minima.
+  Numerica igual ao dp4a (~1e-6, so ordem de soma); erro contra f64 inalterado.
+- **Q6_K multi-coluna** (`q6_multi<NT>`): decodifica o peso de 6 bits uma vez e reusa nas NT colunas. hc_up (Q6_K, K=256) foi de
+  24,5 para ~6,6 us em m=8; a cabeca de 0,93/1,83 ms (m=3/8) para 0,585/0,702.
+- **F32/BF16 (router, indexer)**: x f32 em smem (cp.async) e K-split ks=4 quando `(K/uel)%128==0`.
+- **Kernel persistente por camada** (`vd_layer_n{1,2,4,8}`, `Vdense::layer(&[&Plan])` + `run_layer`): um bloco por SM, barreira
+  global por software entre os 8 grupos, o anel do proximo grupo ja emitido antes da barreira. Bit-exato contra lancamentos
+  separados (diff 0) em GDN e ATN, m = 1, 2, 3, 4, 8.
+- **VB_SPLIT corrigido**: `set_max_dynamic_smem` e atributo da funcao, nao do plano; um plano menor derrubava o limite dos
+  anteriores ("invalid argument"). Agora e sempre `SMEM_MAX`.
+- Resultado negativo: `prefetch.global.L2` dos pesos do proximo grupo (no inicio ou no fim do bloco) piorou a camada em 0,1 a 0,5 ms.
+  Removido.
+
+### Medidas (40 camadas, so densos, x quantizado, ms)
+
+| m | piso | grafo por grupo, soma isolada | camada inteira, lancamentos separados | kernel persistente | dp4a so | IMMA em todo m |
+|---|---|---|---|---|---|---|
+| 1 | 1,859 | 3,462 | 3,489 | **3,155** | 3,486 | 3,949 |
+| 2 | 1,859 | 3,714 | 3,849 | **3,730** | 3,848 | 4,097 |
+| 3 | 1,859 | 4,025 | 4,184 | 4,340 | 4,967 | 4,196 |
+| 4 | 1,859 | 4,052 | 4,220 | 4,327 | 5,067 | 4,208 |
+| 8 | 1,859 | 4,366 | 4,933 | 5,038 | 7,662 | 4,943 |
+
+- dp4a ganha em m=1 e 2; IMMA em m>=3 e seu custo e quase plano em m. O padrao (IMMA a partir de 3) pega o melhor de cada largura.
+- A soma isolada subestima: grupos diferentes em sequencia custam 0,1 a 0,6 ms a mais (transicao de kernel, L2 frio). O numero
+  honesto e a camada inteira num grafo so.
+- O persistente ganha em m=1 e 2 (3,155 / 3,730) e perde em m>=3: um bloco por SM com 8 warps esconde pouca latencia, e VW=16
+  nao cabe nos 99 KB do Q5_K.
+- Por grupo, camada GDN (us, piso total 45,0): m=1 84,2; m=2 90,2; m=4 96,7; m=8 102,0 (hc_down ~9, hc_up ~6, qkv+beta_alpha
+  25-30, ssm_out 14-18, router+shexp gate/up 10-13, shexp_down 6-7,6). Camada ATN (piso 50,9): 93,5 / 100,9 / 115,0 / 130,6;
+  o q+k+v+indexer a m=8 e 57,5 us contra 25,7 de piso (suspeito: indexer BF16 com 8 colunas diretas).
+- Cabeca (Q6_K 100k linhas extrapolada a 248320; piso 0,472 ms): 0,521 / 0,529 / 0,585 / 0,556 / 0,702 ms (m=1/2/3/4/8).
+- Quantizacao: o `vd_quant` separado custa ~0,57 a 0,74 ms nas 40 camadas (1,4 a 1,9 us por grupo; 4,012 vs 3,445 em m=1,
+  5,429 vs 4,693 em m=8). Dentro do produtor (epilogo da camada anterior) estimo 0,10 a 0,15 ms; nao medido.
+- VB_SPLIT=1 (uma matriz por lancamento, soma isolada): 4,515 / 4,894 / 5,673 / 5,740 / 6,150 ms. A fusao horizontal poupa
+  1,0 a 1,8 ms.
+
+### Metas da rodada 2: NAO atingidas
+
+| m | meta | camada inteira (melhor) | soma isolada |
+|---|---|---|---|
+| 2 | <= 3,4 | 3,73 | 3,71 |
+| 4 | <= 3,6 | 4,22 | 4,05 |
+| 8 | <= 4,0 | 4,93 | 4,37 |
+
+O gate de 80% do piso (<= 2,32 ms) tambem segue falhando (melhor ~54 a 59%). Ganho sobre a rodada 1: m=8 7,51 -> 4,93 (4,37
+isolado), m=4 4,84 -> 4,22, m=2 3,89 -> 3,73, m=1 3,66 -> 3,16.
+
+### Gargalos restantes e ideias
+
+- Custo fixo dos grupos pequenos (hc_down ~9 us, hc_up ~6, shexp_down ~6-7, router ~12 contra pisos de 1,3 a 4,9 us) e a
+  transicao entre kernels: ~0,3 a 0,9 ms. Caminho: persistente com mais ocupacao, ou fundir hc_up/router/shexp num so grupo.
+- Os grupos IMMA rodam a ~500-600 GB/s; falta ocupacao (smem do anel) e o indexer BF16 com `mma.m16n8k16` bf16 (~0,1 a 0,2 ms).
+- IMMA para Q6_K (cabeca e hc_up); quantizacao fundida no epilogo do produtor (~0,6 ms de ida).
+- Nao li `src/kernels/dense/` do seppia (so ideias, BUSL).
+
+### Para a V2 (integracao), atualizado
+
+- API: `Vdense::{new, quant, plan, run, layer, run_layer, nop, launches, col0}`; `Seg { w, ty, rows, k, x, xds, xs, y, ys }`.
+  `layer(&[&Plan])` junta os 8 grupos de uma camada (mesmo m e mesmo ntk, uma passada cada, smem <= 99 KB) e exige um bloco por SM
+  co-residente (barreira por software); `run_layer(s, &LayerPlan)`.
+- O kernel recebe `rs` (bytes do anel por warp = max dos segmentos de P*TILE); smem = `VW*rs + xmax`.
+- Layout de x entre estagios: int8 `[m][K]` passo `xs`, `xds` float2 `[m][K/32]` = (d, d*soma q). Segmentos IMMA preparam x com NT=8
+  e `colb` = multiplo impar de 16 B; as colunas >= m sao zeradas no kernel. F32/BF16: x f32 direto.
+- Saida: planos parciais de K-split em `y + j*8*ys` (incluindo F32/BF16 com ks=4); o consumidor soma.
+- Reproduzir: `VB_MMA_MIN=n`, `VB_NOQ=1` (sem a passada com quant), `VB_SPLIT=1`, `VB_DBG`; logs `logs/v0b_r2_*.txt`.

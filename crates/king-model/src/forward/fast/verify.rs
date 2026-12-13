@@ -28,15 +28,24 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 /// Seleciona o caminho novo? `QR_VPATH=1` (padrao desligado ate a V2).
-fn vpath_env() -> bool {
-    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *F.get_or_init(|| std::env::var("QR_VPATH").is_ok_and(|v| v == "1"))
+fn vpath_env() -> u8 {
+    static F: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *F.get_or_init(|| match std::env::var("QR_VPATH").as_deref() { Ok("1") => 1, Ok("2") => 2, _ => 0 })
+}
+
+/// Politica de `QR_VPATH=1`: o caminho novo tem custo fixo alto, so ganha do S6 em larguras grandes (medido q4_0, ms:
+/// curto T=6 13.2 contra 13.3, T=8 13.9 contra 15.7; a 29k T>=4 ganha, T=2 perde). T=5 e 7 o S6 nao tem.
+/// `QR_VPATH=2` forca o caminho novo em toda largura.
+fn vpath_policy(n: usize, ctx: usize) -> bool {
+    match vpath_env() { 0 => false, 2 => true, _ => n >= 5 || (n == 4 && ctx >= 8192) }
 }
 
 /// smem dinamica do attn_part: 4 grupos x 3 estagios x (K e V de 16 celulas, 144 B por linha) + a lista de pools da fatia
 const ATTN_SMEM_V: usize = 4 * 3 * 2 * 16 * 144 + 4 * 80 * 4;
 
 pub(super) struct VerK {
+    /// cabeca triada da V0e (greedy), criada no primeiro uso
+    vhead: RefCell<Option<crate::v0e::VHead>>,
     _m: Module, v0e: crate::v0e::V0e, /// scratch do roteador: lg [8][260], sgate [8], contador `done`
     /// V0b: projecao do indexer (BF16 [640][2048]) das camadas de atencao, um plano por (largura, camada)
     pub(super) ix_part: DevBuf, pub(super) vd: crate::vdense::Vdense, pub(super) ixp: RefCell<HashMap<(usize, usize), crate::vdense::Plan>>,
@@ -64,6 +73,17 @@ pub(super) struct VerK {
 pub(super) struct DPlan { p: crate::vdense::Plan, k: usize, post: Vec<(u64, usize, usize, u64)>, /** onde ficam os planos da 1a matriz e quantos */ res: (u64, usize) }
 
 impl VerK {
+    /// A cabeca triada greedy da V0e para as `n` colunas (a saida do HC final em `ws.c`): ids em `out` (int [n]), no lugar de
+    /// `s6_hscr_v` + argmax. `m4`/`m1` = planos do S6, `q6` = output.weight repacked. `QR_V_HEAD=0` volta ao S6.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn vhead_run(&self, s: &king_cuda::Stream, nt: usize, nsm: usize, m4: u64, m1: u64, q6: u64, n: usize, out: u64) -> Res<()> {
+        if self.vhead.borrow().is_none() { *self.vhead.borrow_mut() = Some(self.v0e.head(nt, nsm).map_err(e)?); }
+        let h = self.vhead.borrow();
+        let h = h.as_ref().unwrap();
+        h.run(s, n, m4, m1, q6, self.ws.head_in(), N_EMBD, 4).map_err(e)?;
+        s.copy_dtod_raw(out, h.id_dev().ptr, n * 4).map_err(e)
+    }
+
     fn new(s: &Stream, qsa_ctx: Option<usize>) -> Res<Self> {
         let m = Module::load(king_cuda::cubin::VERIFY).map_err(e)?;
         let f = |n: &str| m.function(n).map_err(e);
@@ -78,7 +98,7 @@ impl VerK {
         let mo_sy = DevBuf::new(crate::vmoe::SYNC_BYTES.next_multiple_of(16)).map_err(e)?;
         s.memset(&mo_sy, 0).map_err(e)?;
         let nsm = king_cuda::Device::new().map_err(e)?.attr(king_cuda::ATTR_SM_COUNT).map_err(e)? as u32;
-        Ok(Self { ix_part: DevBuf::new(4 * 8 * 640 * 4).map_err(e)?, vd: crate::vdense::Vdense::new().map_err(e)?, ixp: Default::default(), ple_stage: DevBuf::new(NCMAX * N_EMBD * 4).map_err(e)?, moe: crate::vmoe::Vmoe::new(2 * nsm).map_err(e)?, mo_h: DevBuf::new(crate::vmoe::H_BYTES).map_err(e)?, mo_shh: DevBuf::new(8 * 512 * 4).map_err(e)?,
+        Ok(Self { vhead: RefCell::new(None), ix_part: DevBuf::new(4 * 8 * 640 * 4).map_err(e)?, vd: crate::vdense::Vdense::new().map_err(e)?, ixp: Default::default(), ple_stage: DevBuf::new(NCMAX * N_EMBD * 4).map_err(e)?, moe: crate::vmoe::Vmoe::new(2 * nsm).map_err(e)?, mo_h: DevBuf::new(crate::vmoe::H_BYTES).map_err(e)?, mo_shh: DevBuf::new(8 * 512 * 4).map_err(e)?,
                   mo_y: DevBuf::new(8 * 2048 * 4).map_err(e)?, mo_ysh: DevBuf::new(8 * 2048 * 4).map_err(e)?, mo_sy, comb: m.function("v2_moe_comb").map_err(e)?,
                   v0e: crate::v0e::V0e::new().map_err(e)?, rt_lg: DevBuf::new(8 * 260 * 4).map_err(e)?, rt_sg: DevBuf::new(64).map_err(e)?, rt_done,
                   gdn_pend: f("v1_gdn_pend")?, ple_pend: f("v1_ple_pend")?, stash: f("v1_stash_a")?, head_in: f("v1_head_in")?, _m: m,
@@ -207,7 +227,7 @@ impl VerK {
 
 impl Model<'_> {
     /// `QR_VPATH=1` e a verificacao de `n` colunas cabe no caminho novo (nao e a bit a bit, sem imagens no estado).
-    pub(super) fn vpath(&self, exact: bool, n: usize) -> bool { vpath_env() && !exact && self.imgs.is_empty() && (2..=NCMAX).contains(&n) }
+    pub(super) fn vpath(&self, exact: bool, n: usize) -> bool { !exact && self.imgs.is_empty() && (2..=NCMAX).contains(&n) && vpath_policy(n, self.tokens.len()) }
 
     /// `QR_VPATH=1` esta ligado e a configuracao deixa (o que o `spec_fits` precisa saber antes de qualquer `verify`).
     pub(super) fn vpath_fits(&self, t: usize) -> bool {

@@ -71,6 +71,8 @@ pub(super) fn build(s: &Stream, m: &Module, q6: u64, nht: usize, ly: Layout, b: 
 }
 
 impl HeadScr {
+    /// Os planos de 4 e 5 bits da triagem (a mesma disposicao do `hs_build` da V0e).
+    pub(in crate::forward::fast) fn planes(&self) -> (u64, u64) { (self._m4.ptr, self._m1.ptr) }
     /// k' deste passo (0 = cabeca cheia): 1 no argmax; top_k + 1 no sampling com top-k e sem penalidade.
     pub(super) fn kprime(gs: Option<&GpuSample>) -> usize {
         match gs {

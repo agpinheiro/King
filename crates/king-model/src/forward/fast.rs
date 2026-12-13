@@ -170,7 +170,7 @@ impl<'g> Model<'g> {
     fn fhc(&self, il: usize, side: &str) -> Res<FHc> {
         let (norm, down) = (self.f32t(&format!("blk.{il}.hc_{side}_norm.weight"), R_LEN)?, self.fmat(&[&format!("blk.{il}.hc_{side}_down_inject.weight")])?);
         let (up, fused) = self.fhc_up(&format!("blk.{il}.hc_{side}_up.weight"))?;
-        let upv = if fused && std::env::var("QR_VPATH").is_ok_and(|v| v == "1") { Some(self.fmat(&[&format!("blk.{il}.hc_{side}_up.weight")])?) } else { None };
+        let upv = if fused && std::env::var("QR_VPATH").is_ok_and(|v| v == "1" || v == "2") { Some(self.fmat(&[&format!("blk.{il}.hc_{side}_up.weight")])?) } else { None };
         Ok(FHc { norm, down, up, fused, upv })
     }
 

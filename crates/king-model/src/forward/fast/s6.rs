@@ -624,11 +624,17 @@ impl<'g> Model<'g> {
         }
         let (acc0, lg0) = (c.acc, c.logits);
         // a cabeca das n colunas num lancamento (o plano de 4 bits lido uma vez); sem ele, uma por coluna
-        let hv = kp > 0 && h.launch_v(s, k.ly, n, v.vocab, kp, &c)?;
+        // V0e: a cabeca triada greedy das n colunas (so no caminho novo e no greedy); id -1 = sem candidata: a cabeca cheia refaz
+        let v0h = vp && samp.is_none() && fw.vk.get().is_some() && !std::env::var("QR_V_HEAD").is_ok_and(|x| x == "0");
+        if v0h {
+            let (m4, m1) = h.planes();
+            fw.vk.get().unwrap().vhead_run(s, k.nht as usize, k.ly.nsm, m4, m1, fw.head_out.buf.ptr, n, v.out.ptr)?;
+        }
+        let hv = if v0h { true } else { kp > 0 && h.launch_v(s, k.ly, n, v.vocab, kp, &c)? };
         for j in 0..n {
             // cabeca e indexer QSA da coluna j: a mesma Cfg com os acumuladores (e os logits) da coluna, na posicao pos + j
             (c.acc, c.logits, c.pos) = (acc0 + (j * CW * 4) as u64, lg0 + (j * v.vocab * 4) as u64, (pos + j) as u32);
-            if kp == 0 { h.launch_full(s, k.ly, &c)?; } else if !hv { h.launch(s, k.ly, kp, &mut c)?; }
+            if v0h {} else if kp == 0 { h.launch_full(s, k.ly, &c)?; } else if !hv { h.launch(s, k.ly, kp, &mut c)?; }
             if k.qsa && !long && !vp {   // como no passo T = 1: no caminho longo o indexer roda dentro do s6_run_long (qsa_layer)
                 // SAFETY: s6_idx(Cfg) / s6_idx_pool(Cfg), a mesma struct por valor.
                 unsafe { s.launch(k.fi, Launch { grid: (160, 1, 1), block: (256, 1, 1), smem: 0 }, &mut [arg!(c)]).map_err(e)?; }
@@ -641,7 +647,7 @@ impl<'g> Model<'g> {
             if fw.samp.get().is_none() { let q = crate::sampler::GpuSampler::new(s)?; let _ = fw.samp.set(q); }
             let q = fw.samp.get().unwrap();
             for (j, g) in gs.iter().enumerate() { q.enqueue_ptr(s, lg0 + (j * v.vocab * 4) as u64, v.vocab, v.out.ptr + 4 * j as u64, 0, g)?; }
-        } else {
+        } else if !v0h {
             let (mut x, mut nv, mut pv, mut pi, mut cnt, mut o) = (v.lg.ptr, v.vocab as i32, v.pv.ptr, v.pi.ptr, v.cnt.ptr, v.out.ptr);
             // SAFETY: argmax_mb_t(const float*, int, float*, int*, unsigned*, int*), coluna = gridDim.y.
             unsafe { s.launch(self.argmax_mb_t, Launch { grid: (ARGMAX_G, n as u32, 1), block: (1024, 1, 1), smem: 0 }, &mut [arg!(x), arg!(nv), arg!(pv), arg!(pi), arg!(cnt), arg!(o)]).map_err(e)?; }
@@ -665,6 +671,23 @@ impl<'g> Model<'g> {
             k.epoch.set(0);
             if er[0] < 0 { return Err(format!("S6: grade de {} blocos recusada pelo kernel (layout)", k.ly.nsm)); }
             return Err(format!("S6: kernel de {n} colunas abortou (espera sem resposta na camada {}) na posicao {pos}", er[0] - 1));
+        }
+        if v0h && ids.iter().any(|&x| x < 0) {
+            // raro: a triagem da V0e nao achou candidata; a cabeca cheia de cada coluna e o argmax e a aceitacao de novo
+            for j in 0..n {
+                (c.acc, c.logits, c.pos) = (acc0 + (j * CW * 4) as u64, lg0 + (j * v.vocab * 4) as u64, (pos + j) as u32);
+                h.launch_full(s, k.ly, &c)?;
+            }
+            let (mut x, mut nv, mut pv, mut pi, mut cnt, mut o) = (v.lg.ptr, v.vocab as i32, v.pv.ptr, v.pi.ptr, v.cnt.ptr, v.out.ptr);
+            // SAFETY: argmax_mb_t(const float*, int, float*, int*, unsigned*, int*), coluna = gridDim.y.
+            unsafe { s.launch(self.argmax_mb_t, Launch { grid: (ARGMAX_G, n as u32, 1), block: (1024, 1, 1), smem: 0 }, &mut [arg!(x), arg!(nv), arg!(pv), arg!(pi), arg!(cnt), arg!(o)]).map_err(e)?; }
+            let (mut o, mut d, mut nn, mut na2) = (v.out.ptr, v.dtk.ptr, n as i32, v.na.ptr);
+            // SAFETY: s6_accept(const int*, const int*, int, int*): um thread.
+            unsafe { s.launch(k.facc, Launch { grid: (1, 1, 1), block: (32, 1, 1), smem: 0 }, &mut [arg!(o), arg!(d), arg!(nn), arg!(na2)]).map_err(e)?; }
+            s.copy_dtoh(&mut ids, &v.out).map_err(e)?;
+            s.copy_dtoh(&mut na, &v.na).map_err(e)?;
+            s.sync().map_err(e)?;
+            eprintln!("cabeca V0e sem candidata na posicao {pos}: cabeca cheia");
         }
         h.note(er[1], er[2]);
         self.head_stale.set(true);

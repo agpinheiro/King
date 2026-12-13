@@ -35,6 +35,8 @@ fn vpath_env() -> bool {
 
 pub(super) struct VerK {
     _m: Module, v0e: crate::v0e::V0e, /// scratch do roteador: lg [8][260], sgate [8], contador `done`
+    /// V0b: projecao do indexer (BF16 [640][2048]) das camadas de atencao, um plano por (largura, camada)
+    pub(super) ix_part: DevBuf, pub(super) vd: crate::vdense::Vdense, pub(super) ixp: RefCell<HashMap<(usize, usize), crate::vdense::Plan>>,
     /// entrada da PLE das colunas (do host), copiada para o `bb` do workspace so na camada da PLE (as outras o usam)
     ple_stage: DevBuf, rt_lg: DevBuf, rt_sg: DevBuf, rt_done: DevBuf, gdn_pend: Function,
     /// MoE fundido da V0a (`QR_V_MOE=0` volta ao MMQ do prefill): scratch h, shh, y, ysh e os contadores
@@ -58,7 +60,7 @@ impl VerK {
         let mo_sy = DevBuf::new(crate::vmoe::SYNC_BYTES.next_multiple_of(16)).map_err(e)?;
         s.memset(&mo_sy, 0).map_err(e)?;
         let nsm = king_cuda::Device::new().map_err(e)?.attr(king_cuda::ATTR_SM_COUNT).map_err(e)? as u32;
-        Ok(Self { ple_stage: DevBuf::new(NCMAX * N_EMBD * 4).map_err(e)?, moe: crate::vmoe::Vmoe::new(2 * nsm).map_err(e)?, mo_h: DevBuf::new(crate::vmoe::H_BYTES).map_err(e)?, mo_shh: DevBuf::new(8 * 512 * 4).map_err(e)?,
+        Ok(Self { ix_part: DevBuf::new(4 * 8 * 640 * 4).map_err(e)?, vd: crate::vdense::Vdense::new().map_err(e)?, ixp: Default::default(), ple_stage: DevBuf::new(NCMAX * N_EMBD * 4).map_err(e)?, moe: crate::vmoe::Vmoe::new(2 * nsm).map_err(e)?, mo_h: DevBuf::new(crate::vmoe::H_BYTES).map_err(e)?, mo_shh: DevBuf::new(8 * 512 * 4).map_err(e)?,
                   mo_y: DevBuf::new(8 * 2048 * 4).map_err(e)?, mo_ysh: DevBuf::new(8 * 2048 * 4).map_err(e)?, mo_sy, comb: m.function("v2_moe_comb").map_err(e)?,
                   v0e: crate::v0e::V0e::new().map_err(e)?, rt_lg: DevBuf::new(8 * 260 * 4).map_err(e)?, rt_sg: DevBuf::new(64).map_err(e)?, rt_done,
                   gdn_pend: f("v1_gdn_pend")?, ple_pend: f("v1_ple_pend")?, stash: f("v1_stash_a")?, head_in: f("v1_head_in")?, _m: m,
@@ -156,6 +158,7 @@ impl Model<'_> {
             s.copy_htod(w.pos(), &(pos..pos + n).map(|p| p as u32).collect::<Vec<_>>()).map_err(e)?;
             s.copy_htod(&vk.ple_stage, emb).map_err(e)?;
             w.prof_start();
+            if qsa { self.pf_prep_ix(fw, w, n)?; }
             let body = || -> Res<()> {
                 for il in 0..N_LAYER {
                     if il == self.ple_il {

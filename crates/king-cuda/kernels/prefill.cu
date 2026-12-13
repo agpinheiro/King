@@ -57,16 +57,18 @@ extern "C" __global__ void __launch_bounds__(512) pf_ix_proj(const u8* W, const 
 
 // q normado/rodado das 4 cabecas (qi [T][512]) e k_raw arredondado a f16 (kr [T][128]). grid T, 160 threads.
 // rp: posicoes do rope [T][4] (com imagens) ou nulo (posp).
-extern "C" __global__ void pf_ix_qk(const float* IX, const float* nw, const unsigned* posp, float* qi, float* kr, const unsigned* rp) {
+// np planos de somas parciais (GEMV da V0b com K dividido: plano j em IX + j * ps; np = 1 no prefill) somados em ordem.
+extern "C" __global__ void pf_ix_qk(const float* IX, const float* nw, const unsigned* posp, float* qi, float* kr, const unsigned* rp, int np, int ps) {
     const int t = blockIdx.x, wid = threadIdx.x >> 5, lane = threadIdx.x & 31, pos = (int)posp[t];
     const float* ix = IX + (size_t)t * IXR;
+    auto ld = [&](int i) { float a = ix[i]; for (int j = 1; j < np; j++) a += ix[(size_t)j * ps + i]; return a; };
     if (wid < 4) { float v[4];
 #pragma unroll
-        for (int i = 0; i < 4; i++) v[i] = ix[wid * 128 + lane + 32 * i];
+        for (int i = 0; i < 4; i++) v[i] = ld(wid * 128 + lane + 32 * i);
         ix_norm_rope(v, nw, pos, lane, rp ? rp + 4 * t : nullptr);
 #pragma unroll
         for (int i = 0; i < 4; i++) qi[(size_t)t * 512 + wid * 128 + lane + 32 * i] = v[i]; }
-    else for (int i = 0; i < 4; i++) kr[(size_t)t * 128 + lane + 32 * i] = h2f(ix[512 + lane + 32 * i]);
+    else for (int i = 0; i < 4; i++) kr[(size_t)t * 128 + lane + 32 * i] = h2f(ld(512 + lane + 32 * i));
 }
 
 // Pools que fecham no lote (posicoes pos0..pos0+T-1 com pos & 3 == 3): um warp por pool; membros anteriores a pos0 vem

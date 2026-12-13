@@ -41,6 +41,8 @@ fn fa1_on() -> bool { std::env::var("QR_PF_FA1").map_or(true, |v| v != "0") }
 /// (no minimo 64: o rascunho mora no xn).
 fn gdn_chunk_min() -> usize { std::env::var("QR_PF_GDN").ok().and_then(|v| v.parse().ok()).map_or(64, |n: usize| if n == 0 { usize::MAX } else { n.max(64) }) }
 /// hc_pre fundido no fim do matmul do hc_up (MMQ Q6_K)? `QR_PF_HCE=0` volta ao gate na memoria + `hc_pre_t`.
+/// A projecao do indexer na verificacao fora do S6 pelo GEMV de m colunas da V0b (BF16 direto); `QR_V_IX=0` volta ao sgemm.
+fn vdense_ix() -> bool { std::env::var("QR_V_IX").map_or(true, |v| v != "0") }
 fn hce_on() -> bool { std::env::var("QR_PF_HCE").map_or(true, |v| v != "0") }
 /// `a` quantizado uma vez por token e copiado para as colunas dos pares (o shared reaproveita a quantizacao)? `QR_PF_GQ=0`
 /// volta ao `mmq_quant_d4` com gather, que relia o `a` f32 8 vezes (um por par).
@@ -736,13 +738,23 @@ impl<'g> Model<'g> {
         let graph = fw.vk.get().is_some_and(|v| v.on());   // verificacao fora do S6: so kernels com a posicao no dispositivo (CUDA graph)
         // SAFETY: assinaturas em prefill.cu (pf_ix_*); ponteiros de dispositivo vivos ate o fim do prefill.
         unsafe {
-            if gemm_on() { self.sgemm(true, wp, N_EMBD, IXR, w.a.ptr, N_EMBD, t, N_EMBD, ix.ptr, IXR)?; }
+            if graph && vdense_ix() {
+                let vk = fw.vk.get().unwrap();
+                vk.vd.run(s, vk.ixp.borrow().get(&(t, il)).ok_or("indexer: plano da V0b nao preparado (pf_prep_ix)")?).map_err(e)?;
+            }
+            else if gemm_on() { self.sgemm(true, wp, N_EMBD, IXR, w.a.ptr, N_EMBD, t, N_EMBD, ix.ptr, IXR)?; }
             else {
                 let (mut a0, mut a1, mut a2) = (wp, w.a.ptr, ix.ptr);
                 s.launch(k.proj, Launch { grid: ((IXR / 16) as u32, t as u32, 1), block: (512, 1, 1), smem: 0 }, &mut [arg!(a0), arg!(a1), arg!(a2)]).map_err(e)?;
             }
-            let (mut b0, mut b1, mut b2, mut b3, mut b4, mut b5) = (ix.ptr, nw, w.pos.ptr, qi.ptr, kr.ptr, rp);
-            s.launch(k.qk, Launch { grid: (t as u32, 1, 1), block: (160, 1, 1), smem: 0 }, &mut [arg!(b0), arg!(b1), arg!(b2), arg!(b3), arg!(b4), arg!(b5)]).map_err(e)?;
+            let (mut np, mut ps) = (1i32, 0i32);
+            let mut b0 = ix.ptr;
+            if graph && vdense_ix() {   // a V0b deixa `ks` planos de somas parciais em `ix_part`
+                let vk = fw.vk.get().unwrap();
+                (b0, np, ps) = (vk.ix_part.ptr, vk.ixp.borrow()[&(t, il)].ks[0] as i32, (8 * IXR) as i32);
+            }
+            let (mut b1, mut b2, mut b3, mut b4, mut b5) = (nw, w.pos.ptr, qi.ptr, kr.ptr, rp);
+            s.launch(k.qk, Launch { grid: (t as u32, 1, 1), block: (160, 1, 1), smem: 0 }, &mut [arg!(b0), arg!(b1), arg!(b2), arg!(b3), arg!(b4), arg!(b5), arg!(np), arg!(ps)]).map_err(e)?;
             if graph {
                 let (mut c0, mut c1, mut c2, mut c3, mut c4, mut c5) = (kr.ptr, nw, st, w.pos.ptr, t as i32, rp);
                 s.launch(k.pool_d, Launch { grid: (t.div_ceil(4) as u32, 1, 1), block: (32, 1, 1), smem: 0 }, &mut [arg!(c0), arg!(c1), arg!(c2), arg!(c3), arg!(c4), arg!(c5)]).map_err(e)?;
@@ -782,6 +794,21 @@ impl<'g> Model<'g> {
             g0 += tg;
         }
         Ok((cl.ptr, ncl.ptr))
+    }
+}
+
+impl Model<'_> {
+    /// Planos da V0b (projecao do indexer) das camadas de atencao para `t` colunas; criados fora da captura do graph (alocam e sincronizam).
+    pub(super) fn pf_prep_ix(&self, fw: &FastW, w: &Ws, t: usize) -> Res<()> {
+        let (Some(vk), Some(_), Some(k6)) = (fw.vk.get(), w.ix.as_ref(), fw.s6.get()) else { return Ok(()) };
+        for il in (3..N_LAYER).step_by(4) {
+            if vk.ixp.borrow().contains_key(&(t, il)) { continue; }
+            let [wp, ..] = k6.ix[il].ok_or("QSA sem indexer nesta camada")?;
+            let seg = crate::vdense::Seg { w: wp, ty: GgmlType::BF16, rows: IXR, k: N_EMBD, x: w.a.ptr, xds: 0, xs: N_EMBD, y: vk.ix_part.ptr, ys: IXR };
+            let p = vk.vd.plan(&[seg], t, 0).map_err(e)?;
+            vk.ixp.borrow_mut().insert((t, il), p);
+        }
+        Ok(())
     }
 }
 

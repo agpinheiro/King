@@ -650,6 +650,14 @@ impl<'g> Model<'g> {
         let vmoe = vk.is_some() && std::env::var("QR_V_MOE").map_or(true, |x| x != "0") && matches!(g.ty, GgmlType::IQ4XS | GgmlType::Q5K) && matches!(d.ty, GgmlType::Q4K | GgmlType::Q5K)
             && lw.sh_gu.ty == GgmlType::Q8_0 && lw.sh_down.ty == GgmlType::Q8_0;
         let ed = w.big.ptr;
+        // QR_V_MOECMP=1 (depuracao, sem grafo): roda o MoE fundido e o MMQ do prefill nas mesmas entradas e imprime a diferenca do ffn
+        let cmp = vmoe && std::env::var("QR_V_MOECMP").is_ok_and(|v| v == "1");
+        let mut fused = Vec::new();
+        if cmp {
+            vk.unwrap().moe(s, g, d, &lw.sh_gu, &lw.sh_down, w.ids.ptr, w.wts.ptr, w.a.ptr, t, w.sh.ptr)?;
+            fused = crate::download(s, &w.sh, t * N_EMBD).map_err(e)?;
+        }
+        let vmoe = vmoe && !cmp;
         if vmoe {
             // V0a: roteados + compartilhado num kernel persistente (peso lido uma vez para as colunas); `w.sh` recebe a saida somada
             vk.unwrap().moe(s, g, d, &lw.sh_gu, &lw.sh_down, w.ids.ptr, w.wts.ptr, w.a.ptr, t, w.sh.ptr)?;
@@ -709,6 +717,18 @@ impl<'g> Model<'g> {
             _ => fw.fast.gemv_t_sw(s, m.ty, m.buf.ptr, w.sgu.ptr, 2 * N_FF, w.sh.ptr, m.rows, m.cols, t, true).map_err(e)?,
         }
         self.tick(w, 7)?;
+        }
+        if cmp {
+            let sg = vk.unwrap().sgate();
+            self.hcm.moe_out_t(s, ed, w.wts.ptr, w.sh.ptr, sg, 1, w.moe.ptr, w.ffn.ptr, t).map_err(e)?;
+            let refv = crate::download(s, &w.ffn, t * N_EMBD).map_err(e)?;
+            let ids = crate::download(s, &w.ids, t * N_USED).map_err(e)?;
+            for c in 0..t {
+                let (f, r) = (&fused[c * N_EMBD..(c + 1) * N_EMBD], &refv[c * N_EMBD..(c + 1) * N_EMBD]);
+                let (mut dd, mut rr, mut mx) = (0f64, 0f64, 0f32);
+                for i in 0..N_EMBD { let x = f[i] - r[i]; dd += (x * x) as f64; rr += (r[i] * r[i]) as f64; mx = mx.max(x.abs()); }
+                eprintln!("MOECMP il {il} col {c}: rel L2 {:.4} max {:.4} |ref| {:.3} ids {:?}", (dd / rr.max(1e-30)).sqrt(), mx, rr.sqrt(), &ids[c * N_USED..(c + 1) * N_USED].iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+            }
         }
         let next = if il + 1 < N_LAYER { &fw.layers[il + 1].hc[0] } else { &fw.head_hc };
         let (sgate, ssg) = if let Some(vk) = vk { (vk.sgate(), 1) } else { (w.logits_r.ptr + (N_EXPERT * 4) as u64, N_ROUTER) };

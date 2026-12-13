@@ -428,3 +428,310 @@ extern "C" __global__ void vd_quant(const float* x, long long xs, signed char* x
 
 // calibracao do custo fixo de um lancamento (grade cheia que nao faz nada util)
 extern "C" __global__ void vd_nop(float* y) { if (threadIdx.x == 0 && blockIdx.x == 100000) y[0] = 1.f; }
+
+// ---- V2opt (docs/fase-v/v2opt.md): colas do HC entre os GEMVs, m colunas. R = [m][4][2048] (fluxo-major), ys = passo das colunas de y. ----
+__device__ __forceinline__ float vsig(float v) { return 1.f / (1.f + __expf(-v)); }
+// HC_COMBINE da subcamada anterior + norma RMS por fluxo: rout = rin + (soma dos ny planos de y + sig(sg) * y2) * 2 sig(inj);
+// xn = rout * rsqrt(media(rout^2) + 1e-6) * g. y = nullptr: so a norma. Um bloco por (coluna, fluxo): grade 4 m, 256 threads.
+extern "C" __global__ void vg_norm(const float* rin, float* rout, const float* y, int ny, int ys, const float* y2, const float* sg,
+                                   const float* inj, const float* g, float* xn) {
+    __shared__ float red[8];
+    const int c = blockIdx.x >> 2, st = blockIdx.x & 3, tid = threadIdx.x;
+    const float w = y ? 2.f * vsig(inj[c * 4 + st]) : 0.f, s2 = y2 ? vsig(sg[c]) : 0.f;
+    float r[8], ss = 0.f;
+#pragma unroll
+    for (int i = 0; i < 8; i++) {
+        const int e = i * 256 + tid;
+        r[i] = rin[(c * 4 + st) * 2048 + e];
+        if (y) {
+            float v = 0.f;
+            for (int p = 0; p < ny; p++) v += y[(long long)p * 8 * ys + (long long)c * ys + e];
+            if (y2) v += s2 * y2[c * 2048 + e];
+            r[i] += v * w;
+        }
+        ss += r[i] * r[i];
+    }
+#pragma unroll
+    for (int o = 16; o; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+    if (!(tid & 31)) red[tid >> 5] = ss;
+    __syncthreads();
+    ss = ((red[0] + red[1]) + (red[2] + red[3])) + ((red[4] + red[5]) + (red[6] + red[7]));
+    const float sc = rsqrtf(ss * (1.f / 2048.f) + 1e-6f);
+#pragma unroll
+    for (int i = 0; i < 8; i++) {
+        const int e = i * 256 + tid, o = (c * 4 + st) * 2048 + e;
+        if (rout != rin || y) rout[o] = r[i];
+        xn[o] = r[i] * sc * g[st * 2048 + e];
+    }
+}
+// li = 1/4 da soma dos np planos do down_inject [m][ys]: lo = silu(li[0..256)), inj = li[256..260). grade m, 288 threads.
+extern "C" __global__ void vg_silu(const float* li, int np, int ys, float* lo, float* inj) {
+    const int c = blockIdx.x, i = threadIdx.x;
+    if (i >= 260) return;
+    float v = 0.f;
+    for (int p = 0; p < np; p++) v += li[(long long)p * 8 * ys + (long long)c * ys + i];
+    v *= 0.25f;
+    if (i < 256) lo[c * 256 + i] = v * vsig(v); else if (inj) inj[c * 4 + i - 256] = v;
+}
+// a[c][e] = 1/4 soma_s xn[c][s][e] * sig(gate[c][s][e]). grade 8 m, 256 threads.
+extern "C" __global__ void vg_mix(const float* xn, const float* gate, float* a) {
+    const int c = blockIdx.x >> 3, e = (blockIdx.x & 7) * 256 + threadIdx.x;
+    float v = 0.f;
+#pragma unroll
+    for (int st = 0; st < 4; st++) v += xn[(c * 4 + st) * 2048 + e] * vsig(gate[(c * 4 + st) * 2048 + e]);
+    a[c * 2048 + e] = 0.25f * v;
+}
+
+// ---- HC_MIX inteiro num lancamento (V2opt): [combine anterior + norma + quantizacao] | down_inject Q8_0 (IMMA) | silu + up Q6_K +
+// mistura + quantizacao de a. Duas barreiras de grade (todos os blocos co-residentes). Nada passa por lancamento proprio: o x do down
+// e lido direto do global (acabou de ser escrito, esta na L2), o lo quantizado fica so na smem, e `a` sai em f32 e em int8 + escalas
+// (o layout de vd_quant), pronto para o GEMV seguinte. As somas do down entram em `li` por atomicAdd, entao qualquer warp pega
+// qualquer fatia (16 linhas x 2 unidades): 1088 fatias para toda a grade.
+struct VHc {
+    const float* rin; float* rout; const float* y; const float* y2; const float* sg; const float* injp; const float* g;
+    float* xn; signed char* xq; float2* xds; float* li; const u8* dw; const u8* uw;
+    float* a; signed char* aq; float2* ads; float* inj; int ny, ys;
+};
+// barreira de grade com contador proprio por fase (bar[fase] conta os blocos que chegaram); espera com limite (~0,3 s): um bug
+// de dependencia da resultado errado, nao TDR.
+__device__ __forceinline__ void vh_bar(unsigned* ctr, unsigned nb) {
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        atomicAdd(ctr, 1u);
+        for (int i = 0; i < (1 << 22) && *(volatile unsigned*)ctr < nb; i++) { }
+    }
+    __syncthreads();
+}
+// quantiza os 32 valores do warp (um por lane): devolve q, e (d, d * soma q)
+__device__ __forceinline__ int vq32(float v, float2& ds) {
+    float am = fabsf(v);
+#pragma unroll
+    for (int o = 16; o; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+    const float d = am / 127.f;
+    const int q = (int)roundf(v * (d ? 1.f / d : 0.f));
+    int qs = q;
+#pragma unroll
+    for (int o = 16; o; o >>= 1) qs += __shfl_xor_sync(0xffffffffu, qs, o);
+    ds = make_float2(d, d * (float)qs);
+    return q;
+}
+// o mesmo para N grupos de 32 de uma vez, passo a passo: as N cadeias (shuffles, divisao, roundf) sao independentes e o warp as
+// emite intercaladas; em serie cada uma espera a anterior (a latencia das instrucoes dependentes e o custo, nao a contagem)
+template <int N>
+__device__ __forceinline__ void vqn(const float* v, int* q, float2* ds) {
+    float am[N], d[N]; int qs[N];
+#pragma unroll
+    for (int i = 0; i < N; i++) am[i] = fabsf(v[i]);
+#pragma unroll
+    for (int o = 16; o; o >>= 1) {
+        float t[N];
+#pragma unroll
+        for (int i = 0; i < N; i++) t[i] = __shfl_xor_sync(0xffffffffu, am[i], o);
+#pragma unroll
+        for (int i = 0; i < N; i++) am[i] = fmaxf(am[i], t[i]);
+    }
+#pragma unroll
+    for (int i = 0; i < N; i++) d[i] = am[i] / 127.f;
+#pragma unroll
+    for (int i = 0; i < N; i++) { q[i] = (int)roundf(v[i] * (d[i] ? 1.f / d[i] : 0.f)); qs[i] = q[i]; }
+#pragma unroll
+    for (int o = 16; o; o >>= 1) {
+        int t[N];
+#pragma unroll
+        for (int i = 0; i < N; i++) t[i] = __shfl_xor_sync(0xffffffffu, qs[i], o);
+#pragma unroll
+        for (int i = 0; i < N; i++) qs[i] += t[i];
+    }
+#pragma unroll
+    for (int i = 0; i < N; i++) ds[i] = make_float2(d[i], d[i] * (float)qs[i]);
+}
+template <int NT>
+__device__ __forceinline__ void hc_run(const VHc& h, int m, unsigned* bar) {
+    constexpr int T8 = 2176, T6 = 6720, COLB = 352, XA = 4 * T6, PA = XA + 8 * COLB, RG = XA, RED = XA + 8 * T8, NS = 17 * 64;
+    extern __shared__ __align__(16) unsigned char sm[];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, b = blockIdx.x, nb = gridDim.x;
+    const int g = lane >> 2, tq = lane & 3;
+    const int gw = b * 8 + warp, s0 = (int)((long long)gw * NS / (nb * 8)), s1 = (int)((long long)(gw + 1) * NS / (nb * 8));
+    u8* ring = sm + RG + warp * T8;
+    const int slot_i = lane ^ ((lane >> 3) & 1);
+    auto issue = [&](int t) {   // fatia t do down: 16 linhas x 2 unidades, uma (linha, unidade) por lane
+        if (t < s1) {
+            const int n = min((t >> 6) * 16 + (lane >> 1), 259) * 128 + 2 * (t & 63) + (lane & 1);
+            const u8* tb = h.dw + (long long)(n >> 5) * T8; const int l = n & 31;
+#pragma unroll
+            for (int k = 0; k < 4; k++) cp16(ring + k * 512 + slot_i * 16, tb + k * 512 + l * 16);
+            cp4(ring + 2048 + slot_i * 4, tb + 2048 + l * 4);
+        }
+        cp_commit();
+    };
+    // o tile do up (bloco b: as 32 linhas e = 32 b .. 32 b + 31; warp = fluxo) e a primeira fatia do down entram ja, por baixo da fase 0
+    if (b < 64 && warp < 4) {
+        const u8* tb = h.uw + (long long)(warp * 64 + b) * T6; u8* sl = sm + warp * T6;
+#pragma unroll
+        for (int k = 0; k < 13; k++) cp16(sl + k * 512 + lane * 16, tb + k * 512 + lane * 16);
+        if (!(lane & 1)) cp4(sl + 13 * 512 + lane * 2, tb + 13 * 512 + lane * 2);
+    }
+    issue(s0);
+    // ---- fase 0: combine + norma + quantizacao, um bloco por (coluna, fluxo); o warp w cuida dos sub-blocos de 32 (8 i + w)
+    if (b < 4 * m) {
+        const int c = b >> 2, st = b & 3, base = (c * 4 + st) * 2048;
+        const float w = h.y ? 2.f * vsig(h.injp[c * 4 + st]) : 0.f, s2 = h.y2 ? vsig(h.sg[c]) : 0.f;
+        // as cargas de cada passo saem juntas (8 sub-blocos independentes); a soma dos planos so encadeia entre planos
+        float r[8], gg[8], ss = 0.f;
+#pragma unroll
+        for (int i = 0; i < 8; i++) { const int e = (i * 8 + warp) * 32 + lane; r[i] = h.rin[base + e]; gg[i] = h.g[st * 2048 + e]; }
+        if (h.y) {
+            float v[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+            for (int p = 0; p < h.ny; p++) {
+                const float* yp = h.y + (long long)p * 8 * h.ys + (long long)c * h.ys + warp * 32 + lane;
+                float t[8];
+#pragma unroll
+                for (int i = 0; i < 8; i++) t[i] = yp[i * 256];
+#pragma unroll
+                for (int i = 0; i < 8; i++) v[i] += t[i];
+            }
+            if (h.y2) {
+                float t[8];
+#pragma unroll
+                for (int i = 0; i < 8; i++) t[i] = h.y2[c * 2048 + (i * 8 + warp) * 32 + lane];
+#pragma unroll
+                for (int i = 0; i < 8; i++) v[i] += s2 * t[i];
+            }
+#pragma unroll
+            for (int i = 0; i < 8; i++) r[i] += v[i] * w;
+        }
+#pragma unroll
+        for (int i = 0; i < 8; i++) ss += r[i] * r[i];
+#pragma unroll
+        for (int o = 16; o; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+        float* red = (float*)(sm + RED);   // o anel do down mora sobre xa/pa (so usados na fase 2)
+        if (!lane) red[warp] = ss;
+        __syncthreads();
+        ss = ((red[0] + red[1]) + (red[2] + red[3])) + ((red[4] + red[5]) + (red[6] + red[7]));
+        const float sc = rsqrtf(ss * (1.f / 2048.f) + 1e-6f);
+        float xv[8]; int q[8]; float2 ds[8];
+#pragma unroll
+        for (int i = 0; i < 8; i++) xv[i] = r[i] * sc * gg[i];
+        vqn<8>(xv, q, ds);
+#pragma unroll
+        for (int i = 0; i < 8; i++) {
+            const int e = (i * 8 + warp) * 32 + lane;
+            if (h.rout != h.rin || h.y) h.rout[base + e] = r[i];
+            h.xn[base + e] = xv[i]; h.xq[base + e] = (signed char)q[i];
+            if (!lane) h.xds[c * 256 + st * 64 + i * 8 + warp] = ds[i];
+        }
+    }
+    if (b == 0) for (int i = tid; i < m * 260; i += 256) h.li[i] = 0.f;
+    vh_bar(bar, nb);
+    // ---- fase 1: down_inject, mma s8 x s8 por fatia
+    {
+        float acc[4] = {0.f, 0.f, 0.f, 0.f};
+        for (int t = s0; t < s1; t++) {
+            const int jj = t >> 6, sp = t & 63;
+            u32 xb[2][2][2]; float xd[2][2][2];
+#pragma unroll
+            for (int ukl = 0; ukl < 2; ukl++)
+#pragma unroll
+                for (int bb = 0; bb < 2; bb++) {
+                    const int sb = (2 * sp + ukl) * 2 + bb;
+                    const signed char* xp = h.xq + g * 8192 + sb * 32 + 4 * tq;
+                    xb[ukl][bb][0] = g < m ? *(const u32*)xp : 0u; xb[ukl][bb][1] = g < m ? *(const u32*)(xp + 16) : 0u;
+                    xd[ukl][bb][0] = 2 * tq < m ? h.xds[2 * tq * 256 + sb].x : 0.f; xd[ukl][bb][1] = 2 * tq + 1 < m ? h.xds[(2 * tq + 1) * 256 + sb].x : 0.f;
+                }
+            cp_wait<0>();
+            __syncwarp();
+            u32 A[2][4][2], T[2][2];
+#pragma unroll
+            for (int ukl = 0; ukl < 2; ukl++)
+#pragma unroll
+                for (int rh = 0; rh < 2; rh++) {
+                    const int v = 2 * (g + 8 * rh) + ukl, slot = v ^ ((v >> 3) & 1);
+#pragma unroll
+                    for (int pl = 0; pl < 4; pl++) A[ukl][pl][rh] = *(const u32*)(ring + pl * 512 + slot * 16 + tq * 4);
+                    T[ukl][rh] = *(const u32*)(ring + 2048 + slot * 4);
+                }
+            __syncwarp();
+            issue(t + 1);
+#pragma unroll
+            for (int ukl = 0; ukl < 2; ukl++)
+#pragma unroll
+                for (int bb = 0; bb < 2; bb++) {
+                    int c[4] = {0, 0, 0, 0};
+                    mma_ss(c, A[ukl][2 * bb][0], A[ukl][2 * bb][1], A[ukl][2 * bb + 1][0], A[ukl][2 * bb + 1][1], xb[ukl][bb][0], xb[ukl][bb][1]);
+                    const float w0 = bb ? hhi(T[ukl][0]) : hlo(T[ukl][0]), w1 = bb ? hhi(T[ukl][1]) : hlo(T[ukl][1]);
+                    acc[0] += w0 * xd[ukl][bb][0] * (float)c[0]; acc[1] += w0 * xd[ukl][bb][1] * (float)c[1];
+                    acc[2] += w1 * xd[ukl][bb][0] * (float)c[2]; acc[3] += w1 * xd[ukl][bb][1] * (float)c[3];
+                }
+            if (sp == 63 || t == s1 - 1) {
+#pragma unroll
+                for (int i = 0; i < 4; i++) {
+                    const int row = jj * 16 + g + 8 * (i >> 1), col = 2 * tq + (i & 1);
+                    if (row < 260 && col < m) atomicAdd(&h.li[col * 260 + row], acc[i]);
+                    acc[i] = 0.f;
+                }
+            }
+        }
+    }
+    // xn da mistura (escrito na fase 0) ja vem a caminho enquanto a barreira espera
+    float xm[NT];
+    const bool up = b < 64 && warp < 4;
+#pragma unroll
+    for (int tc = 0; tc < NT; tc++) xm[tc] = up && tc < m ? h.xn[(tc * 4 + warp) * 2048 + b * 32 + lane] : 0.f;
+    vh_bar(bar + 1, nb);
+    // ---- fase 2: lo = silu(li / 4) quantizado na smem (warp = coluna), up Q6_K (o peso decodificado uma vez para as colunas), mistura
+    if (b < 64) {
+        unsigned char* xa = sm + XA; float* pa = (float*)(sm + PA);
+        if (warp < NT) {
+            float v[8];
+#pragma unroll
+            for (int sb = 0; sb < 8; sb++) v[sb] = warp < m ? h.li[warp * 260 + sb * 32 + lane] : 0.f;
+            int q[8]; float2 ds[8];
+#pragma unroll
+            for (int sb = 0; sb < 8; sb++) v[sb] *= 0.25f;
+#pragma unroll
+            for (int sb = 0; sb < 8; sb++) v[sb] *= vsig(v[sb]);
+            vqn<8>(v, q, ds);
+#pragma unroll
+            for (int sb = 0; sb < 8; sb++) {
+                xa[warp * COLB + sb * 32 + lane] = (unsigned char)(signed char)q[sb];
+                if (!lane) ((float*)(xa + warp * COLB + 272))[2 * sb] = ds[sb].x;
+            }
+        }
+        if (b == 0 && tid < 4 * m && h.inj) h.inj[tid] = 0.25f * h.li[(tid >> 2) * 260 + 256 + (tid & 3)];
+        __syncthreads();
+        if (warp < 4) {
+            cp_wait<0>();
+            __syncwarp();
+            const u8* sl = sm + warp * T6;
+            u32 c[52];
+#pragma unroll
+            for (int k = 0; k < 13; k++) {
+                uint4 v = *((const uint4*)sl + k * 32 + lane);
+                c[4 * k] = v.x; c[4 * k + 1] = v.y; c[4 * k + 2] = v.z; c[4 * k + 3] = v.w;
+            }
+            const u32 t0 = ((const unsigned short*)(sl + 13 * 512))[lane];
+            float acc[NT];
+#pragma unroll
+            for (int tc = 0; tc < NT; tc++) acc[tc] = 0.f;
+            q6_multi<NT>(c, t0, xa, COLB, 272, 0, acc);
+#pragma unroll
+            for (int tc = 0; tc < NT; tc++) pa[(warp * 8 + tc) * 32 + lane] = xm[tc] * vsig(acc[tc]);
+        }
+        __syncthreads();
+        if (warp < m) {
+            float v = 0.f;
+#pragma unroll
+            for (int st = 0; st < 4; st++) v += pa[(st * 8 + warp) * 32 + lane];
+            v *= 0.25f;
+            float2 ds;
+            const int q = vq32(v, ds);
+            const int o = warp * 2048 + b * 32 + lane;
+            h.a[o] = v; h.aq[o] = (signed char)q;
+            if (!lane) h.ads[warp * 64 + b] = ds;
+        }
+    }
+    if (tid == 0 && atomicAdd(bar + 2, 1u) == (unsigned)nb - 1) { bar[0] = 0u; bar[1] = 0u; bar[2] = 0u; }   // o ultimo bloco rearma
+}
+#define VHK(N) extern "C" __global__ void __launch_bounds__(256, 2) vd_hc_n##N(VHc h, int m, unsigned* bar) { hc_run<N>(h, m, bar); }
+VHK(2) VHK(4) VHK(8)

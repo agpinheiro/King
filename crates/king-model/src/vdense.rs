@@ -7,6 +7,18 @@ use king_quant::GgmlType;
 pub const VW: usize = 8;
 const SMEM_MAX: usize = 99 * 1024;
 
+/// Argumentos do HC_MIX fundido (espelha `VHc` em vdense.cu). `rin`/`rout`: R f32 [m][4][2048]; combine com `y` (`ny` planos `[8][ys]`,
+/// 0 = sem combine), `y2` [m][2048] vezes sigmoide(`sg` [m]) (0 = sem) e `inj_prev` [m][4]; `g`: norma F32 [8192]; `dw`/`uw`: down_inject Q8_0
+/// e up Q6_K em repack. Scratch: `xn` f32 [m][8192], `xq` i8 [m][8192], `xds` float2 [m][256], `li` f32 [m][260]. Saidas: `a` f32 [m][2048],
+/// `aq` i8 [m][2048] e `ads` float2 [m][64] (o layout de `quant`), `inj` f32 [m][4].
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Hc { pub rin: u64, pub rout: u64, pub y: u64, pub y2: u64, pub sg: u64, pub inj_prev: u64, pub g: u64, pub xn: u64, pub xq: u64, pub xds: u64, pub li: u64,
+    pub dw: u64, pub uw: u64, pub a: u64, pub aq: u64, pub ads: u64, pub inj: u64, pub ny: i32, pub ys: i32 }
+/// Grade do HC fundido: 2 blocos por SM da 3090, todos co-residentes (barreira de grade); smem por bloco.
+pub const HC_BLOCKS: u32 = 164;
+const HC_SMEM: u32 = 4 * 6720 + 8 * 2176 + 32;
+
 /// Mesma ordem de campos que `VSeg` em vdense.cu.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -172,6 +184,38 @@ impl Vdense {
         unsafe { s.launch(self.m.function("vd_nop")?, cfg, &mut [arg!(y)]) }
     }
     pub fn launches(p: &Plan) -> usize { p.passes.len() }
+
+    /// HC_MIX inteiro num lancamento (`vd_hc_n*`): combine da subcamada anterior + norma + quantizacao, down_inject Q8_0 [260][8192],
+    /// silu, up Q6_K [8192][256], mistura e quantizacao de `a`. `bar`: 3 u32 zerados uma vez (o kernel rearma). 2 <= m <= 8.
+    pub fn hc(&self, s: &Stream, m: usize, h: &Hc, bar: u64) -> king_cuda::Result<()> {
+        assert!((2..=8).contains(&m));
+        let f = self.m.function(&format!("vd_hc_n{}", if m > 4 { 8 } else if m > 2 { 4 } else { 2 }))?;
+        let (mut h, mut m, mut bar) = (*h, m as i32, bar);
+        // SAFETY: vd_hc_n*(VHc, int, unsigned*); `Hc` espelha `VHc`.
+        unsafe { s.launch(f, Launch { grid: (HC_BLOCKS, 1, 1), block: (256, 1, 1), smem: HC_SMEM }, &mut [arg!(h), arg!(m), arg!(bar)]) }
+    }
+
+    // ---- colas do HC (V2opt): `r` f32 [m][4][2048]; `y` f32 em `ny` planos `[8][ys]` (0 = sem combine); saidas no layout de `quant`/`Seg` ----
+    /// HC_COMBINE da subcamada anterior (`y` e, se nao 0, `sg`-sigmoide vezes `y2`, com `inj` [m][4]) e a norma por fluxo: `rout`, `xn` [m][8192].
+    #[allow(clippy::too_many_arguments)]
+    pub fn glue_norm(&self, s: &Stream, m: usize, rin: u64, rout: u64, y: u64, ny: usize, ys: usize, y2: u64, sg: u64, inj: u64, g: u64, xn: u64) -> king_cuda::Result<()> {
+        let (mut rin, mut rout, mut y, mut ny, mut ys, mut y2, mut sg, mut inj, mut g, mut xn) = (rin, rout, y, ny as i32, ys as i32, y2, sg, inj, g, xn);
+        // SAFETY: assinatura de vg_norm em vdense.cu.
+        unsafe { s.launch(self.m.function("vg_norm")?, Launch { grid: (4 * m as u32, 1, 1), block: (256, 1, 1), smem: 0 },
+            &mut [arg!(rin), arg!(rout), arg!(y), arg!(ny), arg!(ys), arg!(y2), arg!(sg), arg!(inj), arg!(g), arg!(xn)]) }
+    }
+    /// `lo` [m][256] = silu(li / 4), `inj` [m][4] = li[256..] / 4 (0: sem inject); `li` = `np` planos `[8][ys]` do down_inject.
+    pub fn glue_silu(&self, s: &Stream, m: usize, li: u64, np: usize, ys: usize, lo: u64, inj: u64) -> king_cuda::Result<()> {
+        let (mut li, mut np, mut ys, mut lo, mut inj) = (li, np as i32, ys as i32, lo, inj);
+        // SAFETY: assinatura de vg_silu.
+        unsafe { s.launch(self.m.function("vg_silu")?, Launch { grid: (m as u32, 1, 1), block: (288, 1, 1), smem: 0 }, &mut [arg!(li), arg!(np), arg!(ys), arg!(lo), arg!(inj)]) }
+    }
+    /// `a` [m][2048] = 1/4 soma dos fluxos de xn * sigmoide(gate) (`gate` [m][8192], um plano).
+    pub fn glue_mix(&self, s: &Stream, m: usize, xn: u64, gate: u64, a: u64) -> king_cuda::Result<()> {
+        let (mut xn, mut gate, mut a) = (xn, gate, a);
+        // SAFETY: assinatura de vg_mix.
+        unsafe { s.launch(self.m.function("vg_mix")?, Launch { grid: (8 * m as u32, 1, 1), block: (256, 1, 1), smem: 0 }, &mut [arg!(xn), arg!(gate), arg!(a)]) }
+    }
     pub fn col0(p: &Plan) -> usize { p.passes[0].col0 }
 }
 

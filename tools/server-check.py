@@ -11,10 +11,24 @@ import http.client
 import json
 import re
 import sys
+import os
 import time
 
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1].isdigit() else 8090
 ARGS = [a for a in sys.argv[1:] if not a.isdigit()]
+# KING_CHECK_TOL=1: servidor com a verificacao fora do S6 (QR_VPATH=1, nao e bit a bit): duas execucoes do mesmo pedido podem
+# divergir num empate de argmax. Criterio: o prefixo comum cobre >= 12 caracteres e >= 25 % do menor dos textos (sem
+# QR_VERIFY_EXACT=1; com ele a conferencia e a exata de sempre). Contagem de tokens da saida deixa de ser conferida.
+TOL = os.environ.get("KING_CHECK_TOL") == "1"
+
+
+def same(a, b):
+    if a == b: return True
+    if not TOL: return False
+    n = len(os.path.commonprefix([a, b]))
+    return n >= 12 and n * 4 >= min(len(a), len(b))
+
+
 STORY = "Write a short story about a lighthouse keeper who finds a message in a bottle."
 
 
@@ -86,9 +100,9 @@ def basic():
         m = r["choices"][0]["message"]
         evs, _, _ = post("/v1/chat/completions", dict(body, stream=True), True)
         text, think, last = oa_text(evs)
-        assert text.strip() == m["content"], (text, m["content"])
-        assert think.strip() == (m.get("reasoning_content") or ""), (think, m.get("reasoning_content"))
-        assert last["usage"] == r["usage"] | {"prompt_tokens_details": last["usage"]["prompt_tokens_details"]}, (last["usage"], r["usage"])
+        assert same(text.strip(), m["content"]), (text, m["content"])
+        assert same(think.strip(), m.get("reasoning_content") or ""), (think, m.get("reasoning_content"))
+        assert TOL or last["usage"] == r["usage"] | {"prompt_tokens_details": last["usage"]["prompt_tokens_details"]}, (last["usage"], r["usage"])
         print(f"openai effort={effort}: ok; {r['usage']['completion_tokens']} tokens, finish {r['choices'][0]['finish_reason']}, "
               f"think {len(think)} chars; content {m['content']!r}")
     body = {"model": "x", "max_tokens": 600, "temperature": 0, "system": "You are terse.",
@@ -102,8 +116,8 @@ def basic():
         blocks, delta = an_blocks(evs)
         got = [(x["type"], (x.get("text") or x.get("thinking") or "").strip()) for x in blocks]
         want = [(x["type"], x.get("text") or x.get("thinking")) for x in r["content"]]
-        assert got == want, (got, want)
-        assert delta["delta"]["stop_reason"] == r["stop_reason"] and delta["usage"]["output_tokens"] == r["usage"]["output_tokens"]
+        assert len(got) == len(want) and all(g[0] == w[0] and same(g[1], (w[1] or "").strip()) for g, w in zip(got, want)), (got, want)
+        assert delta["delta"]["stop_reason"] == r["stop_reason"] and (TOL or delta["usage"]["output_tokens"] == r["usage"]["output_tokens"])
         print(f"anthropic thinking={th and th['type']}: ok; blocos {[x[0] for x in got]}; texto {got[-1][1]!r}")
 
 
@@ -164,11 +178,11 @@ def ckpt():
     rd = ask(docb); show("B de novo    ", rd)
     txt = lambda r: r["choices"][0]["message"]["content"]
     for tag, r in [("do retrato", rb), ("de novo", rd)]:
-        print(f"B {tag} == B frio:", txt(r) == txt(rc))
-        if txt(r) != txt(rc): print("  ", repr(txt(r)), "\n  ", repr(txt(rc)))
+        print(f"B {tag} == B frio:", same(txt(r), txt(rc)))
+        if not same(txt(r), txt(rc)): print("  ", repr(txt(r)), "\n  ", repr(txt(rc)))
     n, cb, cc, cd = rb["usage"]["prompt_tokens"], *(r["usage"]["prompt_tokens_details"]["cached_tokens"] for r in (rb, rc, rd))
     assert cc == 0 and n // 2 < cb < n and n // 2 < cd < n, (cb, cc, cd)
-    assert txt(rb) == txt(rc) == txt(rd)
+    assert same(txt(rb), txt(rc)) and same(txt(rd), txt(rc))
 
 
 def tools():

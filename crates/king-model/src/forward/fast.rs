@@ -18,7 +18,8 @@ pub(super) mod verify;
 /// Matriz repacked: `rows x cols` (ou `n` experts de `rows x cols` consecutivos).
 struct FMat { buf: DevBuf, ty: GgmlType, rows: usize, cols: usize }
 /// `fused`: `up` e o hc_up Q6_K permutado do kernel `hc_up` (fundido com hc_split e hc_pre).
-struct FHc { norm: DevBuf, down: FMat, up: FMat, fused: bool }
+/// `upv`: o mesmo hc_up sem a permutacao (V0b `Vdense::hc`, so com QR_VPATH=1 e `fused`).
+struct FHc { norm: DevBuf, down: FMat, up: FMat, fused: bool, upv: Option<FMat> }
 enum FMixer {
     Gdn { qkvz: FMat, ba: FMat, out: FMat, w: GdnWeights },
     /// `qkv` = attn_q ; attn_k ; attn_v empilhados (mesmo tipo e x): saida `[q|gate 8192][k 512][v 512]`.
@@ -169,7 +170,8 @@ impl<'g> Model<'g> {
     fn fhc(&self, il: usize, side: &str) -> Res<FHc> {
         let (norm, down) = (self.f32t(&format!("blk.{il}.hc_{side}_norm.weight"), R_LEN)?, self.fmat(&[&format!("blk.{il}.hc_{side}_down_inject.weight")])?);
         let (up, fused) = self.fhc_up(&format!("blk.{il}.hc_{side}_up.weight"))?;
-        Ok(FHc { norm, down, up, fused })
+        let upv = if fused && std::env::var("QR_VPATH").is_ok_and(|v| v == "1") { Some(self.fmat(&[&format!("blk.{il}.hc_{side}_up.weight")])?) } else { None };
+        Ok(FHc { norm, down, up, fused, upv })
     }
 
     /// hc_up: Q6_K 8192x256 -> permuta as linhas (e*4+s <- s*2048+e) para o kernel fundido; senao, `fmat` normal.
@@ -206,7 +208,7 @@ impl<'g> Model<'g> {
     pub(super) fn load_fast(&self) -> Res<FastW> {
         let layers = (0..N_LAYER).map(|il| self.load_flayer(il)).collect::<Res<Vec<_>>>()?;
         let (head_up, head_fused) = self.fhc_up("output_hc_up.weight")?;
-        let head_hc = FHc { norm: self.f32t("output_hc_norm.weight", R_LEN)?, down: self.fmat(&["output_hc_down.weight"])?, up: head_up, fused: head_fused };
+        let head_hc = FHc { norm: self.f32t("output_hc_norm.weight", R_LEN)?, down: self.fmat(&["output_hc_down.weight"])?, up: head_up, fused: head_fused, upv: None };
         let (raw, vocab) = self.te.raw().ok_or("token_embd nao e Q5_K")?;
         let (cnt, zero) = (DevBuf::new(4).map_err(e)?, DevBuf::new(4).map_err(e)?);
         self.s.memset(&cnt, 0).map_err(e)?;

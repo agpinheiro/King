@@ -577,13 +577,22 @@ impl<'g> Model<'g> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn pf_layer(&self, fw: &FastW, w: &Ws, il: usize, t: usize, pos0: usize, qsa: bool, rp: u64) -> Res<()> {
         let (s, lw, tt) = (&self.s, &fw.layers[il], w.t);
-        self.pmix(fw, w, &lw.hc[0], t, il != 0 && il != self.ple_il, w.a.ptr, self.hcq(fw, w, &lw.hc[0].down) != 0)?;
+        // HC_MIX fundido da V0b (verificacao fora do S6): o combine do MoE da camada anterior (y, y2, sgate ainda nos scratch do Vmoe) entra aqui;
+        // a camada 0 e a da PLE (R mexido entre o combine e a norma) seguem o pmix de sempre, e o combine delas fica por conta do pmix/hc_post_t.
+        let vhc = fw.vk.get().filter(|v| v.on() && v.hc_on());
+        let fuse0 = vhc.is_some() && il != 0 && il != self.ple_il;
+        if let (Some(vk), true) = (vhc, fuse0) {
+            let (my, msh) = vk.mo_parts();
+            vk.hc(s, t, w.r.ptr, Some((my, 1, msh, vk.sgate(), vk.inj_f.ptr)), &lw.hc[0], w.a.ptr, vk.inj_a.ptr)?;
+        } else { self.pmix(fw, w, &lw.hc[0], t, il != 0 && il != self.ple_il, w.a.ptr, self.hcq(fw, w, &lw.hc[0].down) != 0)?; }
+        let inj0 = if fuse0 { vhc.unwrap().inj_a.ptr } else { w.inj.ptr };   // inject da HC do misturador
+        let injf = vhc.map_or(w.inj.ptr, |v| v.inj_f.ptr);                  // inject da HC da FFN
         if let (Some(h), true) = (self.hook.as_ref(), il >= 20 && il <= 36 && il % 4 == 0) { if fw.vk.get().is_some_and(|v| v.on()) { h.rows_d(s, w.a.ptr, t, w.pos.ptr, (il - 20) / 4)?; } else { h.rows(s, w.a.ptr, t, pos0, (il - 20) / 4)?; } }   // gancho do DFlash2
         if il % 4 == 3 && let Some(vk) = fw.vk.get().filter(|v| v.on()) { vk.stash_a(s, il, w.a.ptr, t)?; }   // verificacao fora do S6 (verify.rs)
         let (bo, by) = (w.bb.ptr, Ws::at(&w.bb, tt * 4096));
         match &lw.mixer {
             FMixer::Gdn { qkvz, ba, out, w: gw } => {
-                if !self.vdense(fw, 0, il, t, w.a.ptr, N_EMBD)? {
+                if !self.vdense(fw, 0, il, t, w.a.ptr, N_EMBD, fuse0, false)? {
                     self.pmm(fw, w, qkvz, w.a.ptr, N_EMBD, w.big.ptr, t, 0)?;
                     self.pmm(fw, w, ba, w.a.ptr, N_EMBD, w.ba.ptr, t, 0)?;
                 }
@@ -598,12 +607,12 @@ impl<'g> Model<'g> {
                     gdn_chunk_t(&self.gdn_k, s, gw, st, Ws::at(&w.big, tt * 12288), bo, w.big.ptr, w.ba.ptr, by, t, w.xn.ptr, w.logits_r.ptr).map_err(e)?;
                 } else { gdn_decode_t(&self.gdn_k, s, gw, st, Ws::at(&w.big, tt * 12288), bo, w.big.ptr, w.ba.ptr, by, t).map_err(e)?; }
                 self.tick(w, 2)?;
-                if !self.vdense(fw, 1, il, t, by, 4096)? { self.pmm(fw, w, out, by, 4096, w.y.ptr, t, 0)?; }
+                if !self.vdense(fw, 1, il, t, by, 4096, false, vhc.is_some())? { self.pmm(fw, w, out, by, 4096, w.y.ptr, t, 0)?; }
                 self.tick(w, 1)?;
             }
             FMixer::Attn { qkv, o, qn, kn } => {
                 let kv = self.kv[il].as_ref().unwrap();
-                if !self.vdense(fw, 0, il, t, w.a.ptr, N_EMBD)? { self.pmm(fw, w, qkv, w.a.ptr, N_EMBD, w.big.ptr, t, 0)?; }
+                if !self.vdense(fw, 0, il, t, w.a.ptr, N_EMBD, fuse0, false)? { self.pmm(fw, w, qkv, w.a.ptr, N_EMBD, w.big.ptr, t, 0)?; }
                 self.tick(w, 1)?;
                 let (qnb, qrb) = (Ws::at(&w.big, tt * 12288), Ws::at(&w.big, tt * 16384));
                 self.attn.prep_t(s, w.big.ptr, qn, kn, w.pos.ptr, kv, qnb, qrb, w.kn.ptr, t, rp).map_err(e)?;
@@ -634,13 +643,18 @@ impl<'g> Model<'g> {
                     }
                 }
                 self.tick(w, 3)?;
-                if !self.vdense(fw, 1, il, t, by, 4096)? { self.pmm(fw, w, o, by, 4096, w.y.ptr, t, 0)?; }
+                if !self.vdense(fw, 1, il, t, by, 4096, false, vhc.is_some())? { self.pmm(fw, w, o, by, 4096, w.y.ptr, t, 0)?; }
                 self.tick(w, 1)?;
             }
         }
+        if let Some(vk) = vhc {
+            let (yp, ny) = vk.dres(1, il, t).ok_or("HC fundido: plano do misturador ausente")?;
+            vk.hc(s, t, w.r.ptr, Some((yp, ny, 0, 0, inj0)), &lw.hc[1], w.a.ptr, injf)?;
+        } else {
         let q1 = self.hcq(fw, w, &lw.hc[1].down);
         self.hcm.hc_post_norm_t(s, w.y.ptr, w.r.ptr, w.inj.ptr, lw.hc[1].norm.ptr, w.xn.ptr, q1, self.hck(fw, w, &lw.hc[1]), t).map_err(e)?;
         self.pmix(fw, w, &lw.hc[1], t, true, w.a.ptr, q1 != 0)?;
+        }
         let rt = &lw.router;
         let vk = fw.vk.get().filter(|v| v.on() && std::env::var("QR_V_ROUTE").map_or(true, |x| x != "0"));
         if let Some(vk) = vk { vk.route(s, t, rt.buf.ptr, w.a.ptr, w.ids.ptr, w.wts.ptr)?; }
@@ -658,13 +672,14 @@ impl<'g> Model<'g> {
         let cmp = vmoe && std::env::var("QR_V_MOECMP").is_ok_and(|v| v == "1");
         let mut fused = Vec::new();
         if cmp {
-            vk.unwrap().moe(s, g, d, &lw.sh_gu, &lw.sh_down, w.ids.ptr, w.wts.ptr, w.a.ptr, t, w.sh.ptr)?;
+            vk.unwrap().moe(s, g, d, &lw.sh_gu, &lw.sh_down, w.ids.ptr, w.wts.ptr, w.a.ptr, t, w.sh.ptr, true)?;
             fused = crate::download(s, &w.sh, t * N_EMBD).map_err(e)?;
         }
         let vmoe = vmoe && !cmp;
         if vmoe {
             // V0a: roteados + compartilhado num kernel persistente (peso lido uma vez para as colunas); `w.sh` recebe a saida somada
-            vk.unwrap().moe(s, g, d, &lw.sh_gu, &lw.sh_down, w.ids.ptr, w.wts.ptr, w.a.ptr, t, w.sh.ptr)?;
+            let defer = vhc.is_some() && il + 1 != self.ple_il && il + 1 < N_LAYER;   // o combine fica no HC fundido da proxima camada
+            vk.unwrap().moe(s, g, d, &lw.sh_gu, &lw.sh_down, w.ids.ptr, w.wts.ptr, w.a.ptr, t, w.sh.ptr, !defer)?;
             self.tick(w, 6)?;
         } else {
         let (gu, ed) = (w.bb.ptr, w.big.ptr);
@@ -738,10 +753,11 @@ impl<'g> Model<'g> {
         let (sgate, ssg) = if let Some(vk) = vk { (vk.sgate(), 1) } else { (w.logits_r.ptr + (N_EXPERT * 4) as u64, N_ROUTER) };
         if vmoe {
             // `w.sh` ja e o ffn das colunas: o mesmo que `moe_post_norm_t` / `moe_out_t` + `hc_post_t`, a partir da soma pronta
-            if il + 1 != self.ple_il {
+            if vhc.is_some() && il + 1 != self.ple_il && il + 1 < N_LAYER { /* combine no HC fundido da proxima camada */ }
+            else if il + 1 != self.ple_il {
                 let q = self.hcq(fw, w, &next.down);
-                self.hcm.hc_post_norm_t(s, w.sh.ptr, w.r.ptr, w.inj.ptr, next.norm.ptr, w.xn.ptr, q, self.hck(fw, w, next), t).map_err(e)?;
-            } else { self.hcm.hc_post_t(s, w.sh.ptr, w.r.ptr, w.inj.ptr, w.r.ptr, t).map_err(e)?; }
+                self.hcm.hc_post_norm_t(s, w.sh.ptr, w.r.ptr, injf, next.norm.ptr, w.xn.ptr, q, self.hck(fw, w, next), t).map_err(e)?;
+            } else { self.hcm.hc_post_t(s, w.sh.ptr, w.r.ptr, injf, w.r.ptr, t).map_err(e)?; }
         } else if il + 1 != self.ple_il {
             let q = self.hcq(fw, w, &next.down);
             self.hcm.moe_post_norm_t(s, ed, w.wts.ptr, w.sh.ptr, sgate, ssg, w.r.ptr, w.inj.ptr, next.norm.ptr, w.xn.ptr, q, self.hck(fw, w, next), t).map_err(e)?;
@@ -825,13 +841,17 @@ fn vdense_mix() -> bool { std::env::var("QR_V_DENSE").map_or(true, |x| x != "0")
 
 impl Model<'_> {
     /// Densos do misturador pela V0b (so na verificacao fora do S6): falso se desligado ou sem plano (volta ao MMQ).
-    fn vdense(&self, fw: &FastW, grp: usize, il: usize, t: usize, x: u64, xs: usize) -> Res<bool> {
-        match fw.vk.get().filter(|v| v.on() && vdense_mix()) { Some(vk) => vk.dense(&self.s, grp, il, t, x, xs), None => Ok(false) }
+    fn vdense(&self, fw: &FastW, grp: usize, il: usize, t: usize, x: u64, xs: usize, quantized: bool, planes: bool) -> Res<bool> {
+        match fw.vk.get().filter(|v| v.on() && vdense_mix()) { Some(vk) => vk.dense(&self.s, grp, il, t, x, xs, quantized, planes), None => Ok(false) }
     }
     /// Planos da V0b dos densos do misturador (grupo 0: qkvz + ba ou qkv sobre `a`; grupo 1: saida sobre o resultado do misturador) para `t` colunas.
     pub(super) fn pf_prep_dense(&self, fw: &FastW, w: &Ws, t: usize) -> Res<()> {
         let Some(vk) = fw.vk.get().filter(|_| vdense_mix()) else { return Ok(()) };
+        let mut hc_ok = std::env::var("QR_V_HC").map_or(true, |x| x != "0") && std::env::var("QR_V_MOE").map_or(true, |x| x != "0") && std::env::var("QR_V_ROUTE").map_or(true, |x| x != "0")
+            && !std::env::var("QR_V_MOECMP").is_ok_and(|v| v == "1");
         for (il, lw) in fw.layers.iter().enumerate() {
+            hc_ok &= lw.hc.iter().all(|h| h.down.ty == GgmlType::Q8_0 && h.down.rows == 260 && h.down.cols == 8192 && !(h.fused && h.upv.is_none()) && h.up.ty == GgmlType::Q6K && h.up.rows == 8192 && h.up.cols == 256)
+                && matches!(lw.exp_gu.ty, GgmlType::IQ4XS | GgmlType::Q5K) && matches!(lw.exp_down.ty, GgmlType::Q4K | GgmlType::Q5K) && lw.sh_gu.ty == GgmlType::Q8_0 && lw.sh_down.ty == GgmlType::Q8_0;
             match &lw.mixer {
                 FMixer::Gdn { qkvz, ba, out, .. } => {
                     vk.dprep(0, il, t, &[(qkvz, w.big.ptr), (ba, w.ba.ptr)], N_EMBD)?;
@@ -842,7 +862,9 @@ impl Model<'_> {
                     vk.dprep(1, il, t, &[(o, w.y.ptr)], 4096)?;
                 }
             }
+            hc_ok &= vk.dres(0, il, t).is_some() && vk.dres(1, il, t).is_some_and(|r| r.1 <= 4);
         }
+        vk.set_hc(hc_ok);
         Ok(())
     }
     /// Planos da V0b (projecao do indexer) das camadas de atencao para `t` colunas; criados fora da captura do graph (alocam e sincronizam).

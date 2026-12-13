@@ -55,17 +55,21 @@ pub(super) struct VerK {
     /// V0b nos densos do misturador (`QR_V_DENSE=0` volta ao MMQ): x quantizado (int8 + float2), parciais de K-split e a soma deles
     dq: DevBuf, dqds: DevBuf, dpart: DevBuf, ksum: Function, dnp: RefCell<HashMap<(usize, usize, usize), DPlan>>,
     /// V0c: atencao q4_0 das colunas (`QR_V_ATTN=0` volta ao pf_fa): q f16, lista de pools, parciais das fatias
+    /// HC_MIX fundido (`Vdense::hc`, `QR_V_HC=0` volta ao hc_post_norm + pmix): scratch, injects das duas HC da camada, barreira
+    hc_xn: DevBuf, hc_xq: DevBuf, hc_xds: DevBuf, hc_li: DevBuf, pub(super) inj_a: DevBuf, pub(super) inj_f: DevBuf, hc_bar: DevBuf, hc_ok: Cell<bool>,
     _va: Module, a_part: Function, a_comb: Function, a_q16: Function, a_sel: Function, a_q: DevBuf, a_sel_b: DevBuf, a_part_b: DevBuf,
 }
 
 /// Plano V0b de um grupo de matrizes com o mesmo x: quantizacao de `k` colunas e, por segmento com K-split, (y, linhas, fatias, parciais).
-pub(super) struct DPlan { p: crate::vdense::Plan, k: usize, post: Vec<(u64, usize, usize, u64)> }
+pub(super) struct DPlan { p: crate::vdense::Plan, k: usize, post: Vec<(u64, usize, usize, u64)>, /** onde ficam os planos da 1a matriz e quantos */ res: (u64, usize) }
 
 impl VerK {
     fn new(s: &Stream, qsa_ctx: Option<usize>) -> Res<Self> {
         let m = Module::load(king_cuda::cubin::VERIFY).map_err(e)?;
         let f = |n: &str| m.function(n).map_err(e);
         let ksum = f("v2_ksum")?;
+        let hc_bar = DevBuf::new(64).map_err(e)?;
+        s.memset(&hc_bar, 0).map_err(e)?;
         let va = Module::load(king_cuda::cubin::VATTN).map_err(e)?;
         let (a_part, a_comb, a_q16, a_sel) = (va.function("attn_part").map_err(e)?, va.function("attn_comb16").map_err(e)?, va.function("v2a_q16").map_err(e)?, va.function("v2a_sel").map_err(e)?);
         a_part.set_max_dynamic_smem(ATTN_SMEM_V as u32).map_err(e)?;
@@ -81,6 +85,8 @@ impl VerK {
                   ws: Ws::open(NCMAX, qsa_ctx)?, scr: GdnState::new(s).map_err(e)?,
                   on: Cell::new(false), last: Cell::new(false), acc: Cell::new(0), pend: Cell::new(0), graphs: Default::default(),
                   dq: DevBuf::new(8 * 4096).map_err(e)?, dqds: DevBuf::new(8 * 128 * 8).map_err(e)?, dpart: DevBuf::new(8 << 20).map_err(e)?, ksum, dnp: Default::default(),
+                  hc_xn: DevBuf::new(8 * 8192 * 4).map_err(e)?, hc_xq: DevBuf::new(8 * 8192).map_err(e)?, hc_xds: DevBuf::new(8 * 256 * 8).map_err(e)?, hc_li: DevBuf::new(8 * 8 * 260 * 4).map_err(e)?,
+                  inj_a: DevBuf::new(8 * 4 * 4).map_err(e)?, inj_f: DevBuf::new(8 * 4 * 4).map_err(e)?, hc_bar: hc_bar, hc_ok: Cell::new(false),
                   _va: va, a_part, a_comb, a_q16, a_sel, a_q: DevBuf::new(8 * 4096 * 2).map_err(e)?, a_sel_b: DevBuf::new(8 * 516 * 4).map_err(e)?, a_part_b: DevBuf::new(8 * 2 * 16 * 8 * 264 * 4).map_err(e)? })
     }
     pub(super) fn on(&self) -> bool { self.on.get() }
@@ -92,12 +98,13 @@ impl VerK {
     }
     /// MoE roteado + compartilhado das `t` colunas de `x` (f32 [t][2048]) da camada `lw`: `ffn` f32 [t][2048] = soma ponderada dos 8
     /// experts + sigmoide(sgate) * shared. Um kernel persistente da V0a e a cola `v2_moe_comb`.
-    pub(super) fn moe(&self, s: &Stream, g: &FMat, d: &FMat, sh_gu: &FMat, sh_down: &FMat, ids: u64, wts: u64, x: u64, t: usize, ffn: u64) -> Res<()> {
+    pub(super) fn moe(&self, s: &Stream, g: &FMat, d: &FMat, sh_gu: &FMat, sh_down: &FMat, ids: u64, wts: u64, x: u64, t: usize, ffn: u64, comb: bool) -> Res<()> {
         let (gq5, dq5) = (g.ty == GgmlType::Q5K, d.ty == GgmlType::Q5K);
         let (gst, dst) = (crate::vmoe::gu_bytes(gq5), crate::vmoe::dn_bytes(dq5));
         debug_assert!(gst == crate::gemv_fast::packed_len(g.ty, g.rows, g.cols) && dst == crate::gemv_fast::packed_len(d.ty, d.rows, d.cols));
         self.moe.moe(s, gq5, dq5, g.buf.ptr, gst as u64, d.buf.ptr, dst as u64, sh_gu.buf.ptr, sh_down.buf.ptr, ids, wts, x, t,
                      self.mo_h.ptr, self.mo_shh.ptr, self.mo_y.ptr, self.mo_ysh.ptr, self.mo_sy.ptr, 0, 0).map_err(e)?;
+        if !comb { return Ok(()); }
         let (mut y, mut ys, mut sg, mut f) = (self.mo_y.ptr, self.mo_ysh.ptr, self.rt_sg.ptr, ffn);
         // SAFETY: v2_moe_comb(const float*, const float*, const float*, float*): grade (8, t) x 256.
         unsafe { s.launch(self.comb, Launch { grid: (8, t as u32, 1), block: (256, 1, 1), smem: 0 }, &mut [arg!(y), arg!(ys), arg!(sg), arg!(f)]).map_err(e) }
@@ -142,23 +149,37 @@ impl VerK {
             }
         }
         let p = self.vd.plan(&segs, t, 0).map_err(e)?;
-        self.dnp.borrow_mut().insert((t, il, grp), DPlan { p, k, post });
+        let res = if ks[0] > 1 { (segs[0].y, ks[0]) } else { (ms[0].1, 1) };
+        self.dnp.borrow_mut().insert((t, il, grp), DPlan { p, k, post, res });
         Ok(true)
     }
 
     /// Roda o grupo preparado por `dprep` sobre `x` (f32 [t][xs]); falso se nao ha plano (cai no MMQ).
-    pub(super) fn dense(&self, s: &Stream, grp: usize, il: usize, t: usize, x: u64, xs: usize) -> Res<bool> {
+    pub(super) fn dense(&self, s: &Stream, grp: usize, il: usize, t: usize, x: u64, xs: usize, quantized: bool, planes: bool) -> Res<bool> {
         let dnp = self.dnp.borrow();
         let Some(d) = dnp.get(&(t, il, grp)) else { return Ok(false) };
-        self.vd.quant(s, x, xs, self.dq.ptr, d.k, self.dqds.ptr, d.k, t).map_err(e)?;
+        if !quantized { self.vd.quant(s, x, xs, self.dq.ptr, d.k, self.dqds.ptr, d.k, t).map_err(e)?; }
         self.vd.run(s, &d.p).map_err(e)?;
-        for &(y, rows, ks, part) in &d.post {
+        if !planes { for &(y, rows, ks, part) in &d.post {
             let (mut p, mut yy, mut r, mut k, mut m) = (part, y, rows as i32, ks as i32, t as i32);
             // SAFETY: v2_ksum(const float*, float*, int rows, int ks, int m): grade ceil(rows m / 256) x 256.
             unsafe { s.launch(self.ksum, Launch { grid: ((rows * t).div_ceil(256) as u32, 1, 1), block: (256, 1, 1), smem: 0 }, &mut [arg!(p), arg!(yy), arg!(r), arg!(k), arg!(m)]).map_err(e)?; }
-        }
+        } }
         Ok(true)
     }
+    /// Onde o grupo `grp` deixou a saida da 1a matriz: (ponteiro, planos `[8][rows]`; 1 = ja somada).
+    pub(super) fn dres(&self, grp: usize, il: usize, t: usize) -> Option<(u64, usize)> { self.dnp.borrow().get(&(t, il, grp)).map(|d| d.res) }
+
+    pub(super) fn hc_on(&self) -> bool { self.hc_ok.get() }
+    pub(super) fn set_hc(&self, on: bool) { self.hc_ok.set(on) }
+    /// HC_MIX inteiro (V0b fundido) das `t` colunas: combine da sub-camada anterior `comb` = (y, planos, y2, sgate, inject anterior) (ou nenhum),
+    /// norma, down/up, mistura. `r` fica no lugar; `a` f32 e o `a` quantizado (em dq/dqds, no layout do `dense`) saem; o inject novo em `inj`.
+    pub(super) fn hc(&self, s: &Stream, t: usize, r: u64, comb: Option<(u64, usize, u64, u64, u64)>, hc: &FHc, a: u64, inj: u64) -> Res<()> {
+        let (y, ny, y2, sg, ij) = comb.unwrap_or((0, 0, 0, 0, 0));
+        self.vd.hc(s, t, &crate::vdense::Hc { rin: r, rout: r, y, y2, sg, inj_prev: ij, g: hc.norm.ptr, xn: self.hc_xn.ptr, xq: self.hc_xq.ptr, xds: self.hc_xds.ptr, li: self.hc_li.ptr,
+            dw: hc.down.buf.ptr, uw: hc.upv.as_ref().unwrap_or(&hc.up).buf.ptr, a, aq: self.dq.ptr, ads: self.dqds.ptr, inj, ny: ny as i32, ys: 2048 }, self.hc_bar.ptr).map_err(e)
+    }
+    pub(super) fn mo_parts(&self) -> (u64, u64) { (self.mo_y.ptr, self.mo_ysh.ptr) }
 
     /// Camada de atencao `il`: a entrada do misturador de cada coluna (`a` f32 [t][2048]) para o acumulador da coluna.
     pub(super) fn stash_a(&self, s: &Stream, il: usize, a: u64, t: usize) -> Res<()> {

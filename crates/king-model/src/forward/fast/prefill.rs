@@ -620,7 +620,9 @@ impl<'g> Model<'g> {
                 } else {
                     let (mut q, mut x, mut kc, mut vc, mut mc, mut pp, mut clp, mut nclp) = (qrb, w.big.ptr, kv.k.ptr, kv.v.ptr, kv.max_ctx as u32, w.pos.ptr, cl, ncl);
                     let (mut sc, mut kvm, mut pg, mut gt) = (1.0f32 / 16.0, kv.kvm() | if fa1_on() { 0 } else { 4 }, bo, by);
-                    if fa_on() {
+                    if let (Some(vk), true) = (fw.vk.get().filter(|v| v.on() && std::env::var("QR_V_ATTN").map_or(true, |x| x != "0")), cl != 0 && (kv.kvm() & 3) == 3) {
+                        vk.attn(s, qrb, w.big.ptr, kv.k.ptr, kv.v.ptr, kv.max_ctx as u32, w.pos.ptr, cl, ncl, by, t)?;
+                    } else if fa_on() {
                         let mut tt = t as i32;
                         // SAFETY: pf_fa(as do pf_attn, int T); grid (N_KV, pares / FA_WARPS).
                         unsafe { s.launch(k.fa, Launch { grid: (N_KV as u32, t.div_ceil(2).div_ceil(FA_WARPS) as u32, 1), block: (32 * FA_WARPS as u32, 1, 1), smem: FA_SMEM as u32 },

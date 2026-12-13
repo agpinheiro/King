@@ -33,6 +33,9 @@ fn vpath_env() -> bool {
     *F.get_or_init(|| std::env::var("QR_VPATH").is_ok_and(|v| v == "1"))
 }
 
+/// smem dinamica do attn_part: 4 grupos x 3 estagios x (K e V de 16 celulas, 144 B por linha) + a lista de pools da fatia
+const ATTN_SMEM_V: usize = 4 * 3 * 2 * 16 * 144 + 4 * 80 * 4;
+
 pub(super) struct VerK {
     _m: Module, v0e: crate::v0e::V0e, /// scratch do roteador: lg [8][260], sgate [8], contador `done`
     /// V0b: projecao do indexer (BF16 [640][2048]) das camadas de atencao, um plano por (largura, camada)
@@ -51,6 +54,8 @@ pub(super) struct VerK {
     graphs: RefCell<HashMap<usize, king_cuda::Graph>>,
     /// V0b nos densos do misturador (`QR_V_DENSE=0` volta ao MMQ): x quantizado (int8 + float2), parciais de K-split e a soma deles
     dq: DevBuf, dqds: DevBuf, dpart: DevBuf, ksum: Function, dnp: RefCell<HashMap<(usize, usize, usize), DPlan>>,
+    /// V0c: atencao q4_0 das colunas (`QR_V_ATTN=0` volta ao pf_fa): q f16, lista de pools, parciais das fatias
+    _va: Module, a_part: Function, a_comb: Function, a_q16: Function, a_sel: Function, a_q: DevBuf, a_sel_b: DevBuf, a_part_b: DevBuf,
 }
 
 /// Plano V0b de um grupo de matrizes com o mesmo x: quantizacao de `k` colunas e, por segmento com K-split, (y, linhas, fatias, parciais).
@@ -61,6 +66,9 @@ impl VerK {
         let m = Module::load(king_cuda::cubin::VERIFY).map_err(e)?;
         let f = |n: &str| m.function(n).map_err(e);
         let ksum = f("v2_ksum")?;
+        let va = Module::load(king_cuda::cubin::VATTN).map_err(e)?;
+        let (a_part, a_comb, a_q16, a_sel) = (va.function("attn_part").map_err(e)?, va.function("attn_comb16").map_err(e)?, va.function("v2a_q16").map_err(e)?, va.function("v2a_sel").map_err(e)?);
+        a_part.set_max_dynamic_smem(ATTN_SMEM_V as u32).map_err(e)?;
         let rt_done = DevBuf::new(64).map_err(e)?;
         s.memset(&rt_done, 0).map_err(e)?;
         let mo_sy = DevBuf::new(crate::vmoe::SYNC_BYTES.next_multiple_of(16)).map_err(e)?;
@@ -72,7 +80,8 @@ impl VerK {
                   gdn_pend: f("v1_gdn_pend")?, ple_pend: f("v1_ple_pend")?, stash: f("v1_stash_a")?, head_in: f("v1_head_in")?, _m: m,
                   ws: Ws::open(NCMAX, qsa_ctx)?, scr: GdnState::new(s).map_err(e)?,
                   on: Cell::new(false), last: Cell::new(false), acc: Cell::new(0), pend: Cell::new(0), graphs: Default::default(),
-                  dq: DevBuf::new(8 * 4096).map_err(e)?, dqds: DevBuf::new(8 * 128 * 8).map_err(e)?, dpart: DevBuf::new(8 << 20).map_err(e)?, ksum, dnp: Default::default() })
+                  dq: DevBuf::new(8 * 4096).map_err(e)?, dqds: DevBuf::new(8 * 128 * 8).map_err(e)?, dpart: DevBuf::new(8 << 20).map_err(e)?, ksum, dnp: Default::default(),
+                  _va: va, a_part, a_comb, a_q16, a_sel, a_q: DevBuf::new(8 * 4096 * 2).map_err(e)?, a_sel_b: DevBuf::new(8 * 516 * 4).map_err(e)?, a_part_b: DevBuf::new(8 * 2 * 16 * 8 * 264 * 4).map_err(e)? })
     }
     pub(super) fn on(&self) -> bool { self.on.get() }
 
@@ -94,6 +103,24 @@ impl VerK {
         unsafe { s.launch(self.comb, Launch { grid: (8, t as u32, 1), block: (256, 1, 1), smem: 0 }, &mut [arg!(y), arg!(ys), arg!(sg), arg!(f)]).map_err(e) }
     }
     pub(super) fn sgate(&self) -> u64 { self.rt_sg.ptr }
+
+    /// Atencao das `t` colunas (V0c): `q` = q_rope f32 [t][4096] (ja rotacionada), `qkv` = [t][9216] (gate), KV q4_0 com rotacao, `cl`/`ncl` do
+    /// pf_ix_select; a saida (ja com o gate e a rotacao do V desfeita) em `out` f32 [t][4096].
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn attn(&self, s: &Stream, q: u64, qkv: u64, kc: u64, vc: u64, max_ctx: u32, posp: u64, cl: u64, ncl: u64, out: u64, t: usize) -> Res<()> {
+        let (mut q, mut q16, mut sel, mut cl, mut ncl, mut posp) = (q, self.a_q.ptr, self.a_sel_b.ptr, cl, ncl, posp);
+        // SAFETY: v2a_q16(const float*, half*) grade t x 256; v2a_sel(const int*, const int*, const unsigned*, int*) grade t x 256.
+        unsafe {
+            s.launch(self.a_q16, Launch { grid: (t as u32, 1, 1), block: (256, 1, 1), smem: 0 }, &mut [arg!(q), arg!(q16)]).map_err(e)?;
+            s.launch(self.a_sel, Launch { grid: (t as u32, 1, 1), block: (256, 1, 1), smem: 0 }, &mut [arg!(cl), arg!(ncl), arg!(posp), arg!(sel)]).map_err(e)?;
+        }
+        let (mut kc, mut vc, mut mc, mut sl, mut part) = (kc, vc, max_ctx, 16i32, self.a_part_b.ptr);
+        // SAFETY: attn_part(const half*, const uchar*, const uchar*, const int*, const unsigned*, unsigned, int S, float*): grade (16, 2, t) x 256, smem ATTN_SMEM_V.
+        unsafe { s.launch(self.a_part, Launch { grid: (16, 2, t as u32), block: (256, 1, 1), smem: ATTN_SMEM_V as u32 }, &mut [arg!(q16), arg!(kc), arg!(vc), arg!(sel), arg!(posp), arg!(mc), arg!(sl), arg!(part)]).map_err(e)?; }
+        let (mut qkv, mut out) = (qkv, out);
+        // SAFETY: attn_comb16(const float*, const float*, float*): grade (16, t) x 256.
+        unsafe { s.launch(self.a_comb, Launch { grid: (16, t as u32, 1), block: (256, 1, 1), smem: 0 }, &mut [arg!(part), arg!(qkv), arg!(out)]).map_err(e) }
+    }
 
     /// Prepara (fora da captura) o grupo `grp` da camada `il` para `t` colunas: matrizes `ms` (mesmo x, K = `k`) com saida em `ys` (f32 [t][rows]).
     /// Falso se algum tipo/K nao serve para a V0b.

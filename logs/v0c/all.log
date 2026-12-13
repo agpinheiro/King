@@ -1,0 +1,56 @@
+TABELA ctx=29000 m=1 sigma=0.30 S=16 | scores 5.0  select 19.5  part 13.7  comb 5.0  | soma 43.2  cadeia 38.7 us/camada | no vazio 1.21 us | passo (10 camadas) 0.387 ms
+TABELA ctx=29000 m=1 sigma=0.30 S=32 | scores 7.2  select 19.4  part 11.8  comb 4.0  | soma 42.3  cadeia 37.4 us/camada | no vazio 1.19 us | passo (10 camadas) 0.374 ms
+TABELA ctx=29000 m=2 sigma=0.30 S=16 | scores 7.5  select 21.4  part 16.6  comb 7.1  | soma 52.5  cadeia 41.7 us/camada | no vazio 1.77 us | passo (10 camadas) 0.417 ms
+TABELA ctx=29000 m=2 sigma=0.30 S=32 | scores 5.1  select 17.1  part 18.3  comb 4.9  | soma 45.5  cadeia 45.2 us/camada | no vazio 1.38 us | passo (10 camadas) 0.452 ms
+TABELA ctx=29000 m=4 sigma=0.30 S=16 | scores 6.1  select 17.1  part 20.8  comb 2.9  | soma 46.9  cadeia 47.7 us/camada | no vazio 0.93 us | passo (10 camadas) 0.477 ms
+TABELA ctx=29000 m=4 sigma=0.30 S=32 | scores 6.1  select 17.2  part 27.2  comb 3.6  | soma 54.2  cadeia 54.2 us/camada | no vazio 1.00 us | passo (10 camadas) 0.542 ms
+TABELA ctx=29000 m=8 sigma=0.30 S=16 | scores 8.6  select 17.1  part 37.6  comb 3.3  | soma 66.6  cadeia 67.2 us/camada | no vazio 0.75 us | passo (10 camadas) 0.672 ms
+TABELA ctx=29000 m=8 sigma=0.30 S=32 | scores 8.6  select 19.6  part 48.2  comb 7.0  | soma 83.4  cadeia 79.5 us/camada | no vazio 1.15 us | passo (10 camadas) 0.795 ms
+TABELA ctx=4100 m=1 sigma=0.30 S=16 | scores 2.7  select 7.8  part 11.5  comb 2.7  | soma 24.6  cadeia 26.7 us/camada | no vazio 1.16 us | passo (10 camadas) 0.267 ms
+TABELA ctx=4100 m=1 sigma=0.30 S=32 | scores 5.1  select 10.2  part 11.9  comb 5.7  | soma 33.0  cadeia 25.5 us/camada | no vazio 1.18 us | passo (10 camadas) 0.255 ms
+TABELA ctx=4100 m=2 sigma=0.30 S=16 | scores 2.9  select 7.9  part 11.9  comb 2.7  | soma 25.3  cadeia 25.1 us/camada | no vazio 0.73 us | passo (10 camadas) 0.251 ms
+TABELA ctx=4100 m=2 sigma=0.30 S=32 | scores 2.9  select 7.9  part 15.8  comb 3.5  | soma 30.0  cadeia 29.5 us/camada | no vazio 0.77 us | passo (10 camadas) 0.295 ms
+TABELA ctx=4100 m=4 sigma=0.30 S=16 | scores 3.8  select 7.9  part 20.9  comb 2.9  | soma 35.4  cadeia 35.0 us/camada | no vazio 0.73 us | passo (10 camadas) 0.350 ms
+TABELA ctx=4100 m=4 sigma=0.30 S=32 | scores 6.0  select 10.2  part 29.6  comb 3.9  | soma 49.8  cadeia 44.4 us/camada | no vazio 1.17 us | passo (10 camadas) 0.444 ms
+TABELA ctx=4100 m=8 sigma=0.30 S=16 | scores 5.5  select 7.9  part 37.7  comb 3.3  | soma 54.4  cadeia 54.3 us/camada | no vazio 0.74 us | passo (10 camadas) 0.543 ms
+TABELA ctx=4100 m=8 sigma=0.30 S=32 | scores 5.5  select 7.9  part 45.8  comb 4.7  | soma 63.9  cadeia 63.5 us/camada | no vazio 0.75 us | passo (10 camadas) 0.635 ms
+selecao: ctx 29000 m 8 sigma 0.00: uniao 513 pools (1.00x de uma coluna), invalidos/duplicados 0
+TABELA ctx=29000 m=8 sigma=0.00 S=16 | scores 8.6  select 17.2  part 37.7  comb 3.4  | soma 66.9  cadeia 67.0 us/camada | no vazio 0.78 us | passo (10 camadas) 0.670 ms
+selecao: ctx 29000 m 8 sigma 1.00: uniao 1983 pools (3.87x de uma coluna), invalidos/duplicados 0
+TABELA ctx=29000 m=8 sigma=1.00 S=16 | scores 8.6  select 17.2  part 37.7  comb 3.4  | soma 66.9  cadeia 68.0 us/camada | no vazio 0.77 us | passo (10 camadas) 0.680 ms
+selecao: ctx 29000 m 8 sigma 100.00: uniao 3137 pools (6.13x de uma coluna), invalidos/duplicados 0
+TABELA ctx=29000 m=8 sigma=100.00 S=16 | scores 11.0  select 19.5  part 40.0  comb 5.8  | soma 76.3  cadeia 71.9 us/camada | no vazio 1.17 us | passo (10 camadas) 0.719 ms
+check s6      : y2 erro max 0.000e+00 (|y| max 2.473), S depois de 2 rodadas erro max 0.000e+00 (|S| max 0.248)
+check lazy    : y2 erro max 0.000e+00 (|y| max 2.473), S depois de 2 rodadas erro max 0.000e+00 (|S| max 0.248)
+check apply   : y2 erro max 0.000e+00 (|y| max 2.473), S depois de 2 rodadas erro max 0.000e+00 (|S| max 0.248)
+check conv (apply): erro max do estado 0.000e+00
+TABELA gdn m=8 camadas=30 (ms no passo; us por camada = ms*1000/30)
+  T=1 (m=1, MODE 0)            : 0.3512 ms  11.81 us/camada
+  MODE 0 sem rollback m=8      : 0.6451 ms  21.54 us/camada
+  a=0  MODE 1 (s6: grava col 0 + commit em cadeia): 0.7240 ms | MODE 4 (posto 1 + gdn_apply): 0.7782 ms
+  a=1  MODE 1 (s6: grava col 0 + commit em cadeia): 0.7813 ms | MODE 4 (posto 1 + gdn_apply): 0.7834 ms
+  a=3  MODE 1 (s6: grava col 0 + commit em cadeia): 0.8233 ms | MODE 4 (posto 1 + gdn_apply): 0.8018 ms
+  a=7  MODE 1 (s6: grava col 0 + commit em cadeia): 0.8908 ms | MODE 4 (posto 1 + gdn_apply): 0.8387 ms
+  MODE 2 lazy (sem commit proprio, vale para qualquer a): 0.7455 ms  24.41 us/camada
+  MODE 3 grava os m checkpoints: 1.0977 ms  36.56 us/camada
+TABELA gdn m=1 camadas=30 (ms no passo; us por camada = ms*1000/30)
+  T=1 (m=1, MODE 0)            : 0.3224 ms  10.72 us/camada
+  MODE 0 sem rollback m=1      : 0.3226 ms  10.79 us/camada
+  a=0  MODE 1 (s6: grava col 0 + commit em cadeia): 0.3881 ms | MODE 4 (posto 1 + gdn_apply): 0.3870 ms
+  MODE 2 lazy (sem commit proprio, vale para qualquer a): 0.3420 ms  11.43 us/camada
+  MODE 3 grava os m checkpoints: 0.2560 ms  8.53 us/camada
+TABELA gdn m=2 camadas=30 (ms no passo; us por camada = ms*1000/30)
+  T=1 (m=1, MODE 0)            : 0.3215 ms  10.72 us/camada
+  MODE 0 sem rollback m=2      : 0.3441 ms  11.47 us/camada
+  a=0  MODE 1 (s6: grava col 0 + commit em cadeia): 0.4127 ms | MODE 4 (posto 1 + gdn_apply): 0.4209 ms
+  a=1  MODE 1 (s6: grava col 0 + commit em cadeia): 0.4639 ms | MODE 4 (posto 1 + gdn_apply): 0.4270 ms
+  MODE 2 lazy (sem commit proprio, vale para qualquer a): 0.3768 ms  12.46 us/camada
+  MODE 3 grava os m checkpoints: 0.3809 ms  12.73 us/camada
+TABELA gdn m=4 camadas=30 (ms no passo; us por camada = ms*1000/30)
+  T=1 (m=1, MODE 0)            : 0.3215 ms  10.75 us/camada
+  MODE 0 sem rollback m=4      : 0.4147 ms  13.82 us/camada
+  a=0  MODE 1 (s6: grava col 0 + commit em cadeia): 0.4823 ms | MODE 4 (posto 1 + gdn_apply): 0.5315 ms
+  a=1  MODE 1 (s6: grava col 0 + commit em cadeia): 0.5427 ms | MODE 4 (posto 1 + gdn_apply): 0.5386 ms
+  a=3  MODE 1 (s6: grava col 0 + commit em cadeia): 0.5888 ms | MODE 4 (posto 1 + gdn_apply): 0.5560 ms
+  MODE 2 lazy (sem commit proprio, vale para qualquer a): 0.4844 ms  16.15 us/camada
+  MODE 3 grava os m checkpoints: 0.6328 ms  21.06 us/camada

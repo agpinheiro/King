@@ -22,7 +22,8 @@ fn rng(seed: u64) -> impl FnMut() -> f32 {
 }
 fn xvec(n: usize, seed: u64) -> Vec<f32> { let mut r = rng(seed); (0..n).map(|_| (r() + r() + r()) * 0.6).collect() }
 
-struct W { ty: GgmlType, rows: usize, k: usize, buf: DevBuf }
+struct W { ty: GgmlType, rows: usize, k: usize, buf: DevBuf, /// hc_up na ordem de linhas do FHc (so serve ao HC fundido)
+    perm: bool }
 fn load(gg: &Gguf, s: &Stream, name: &str, max_rows: usize) -> W {
     let t = gg.tensor(name).unwrap_or_else(|| panic!("tensor {name}"));
     let ty = ty_from_gguf(t.info.ty).unwrap();
@@ -31,7 +32,15 @@ fn load(gg: &Gguf, s: &Stream, name: &str, max_rows: usize) -> W {
     let raw = &t.data[..rows * ty.row_bytes(k)];
     let packed = if ty == GgmlType::BF16 { let mut v = raw.to_vec(); v.resize((rows * (k / 8)).div_ceil(32) * 32 * 16, 0); v }
         else { ff::repack(ty, raw, rows, k).unwrap_or_else(|e| panic!("{name}: {e}")) };
-    W { ty, rows, k, buf: upload(s, &packed).unwrap() }
+    W { ty, rows, k, buf: upload(s, &packed).unwrap(), perm: false }
+}
+/// hc_up com as linhas na ordem do FHc do decode (`fast.rs::fhc_up`): a linha e * 4 + s guarda a original s * 2048 + e
+fn load_up_perm(gg: &Gguf, s: &Stream, name: &str) -> W {
+    let t = gg.tensor(name).unwrap_or_else(|| panic!("tensor {name}"));
+    let rb = GgmlType::Q6K.row_bytes(256);
+    let mut perm = vec![0u8; t.data.len()];
+    for st in 0..4 { for e in 0..2048 { perm[(e * 4 + st) * rb..][..rb].copy_from_slice(&t.data[(st * 2048 + e) * rb..][..rb]); } }
+    W { ty: GgmlType::Q6K, rows: 8192, k: 256, buf: upload(s, &ff::repack(GgmlType::Q6K, &perm, 8192, 256).unwrap()).unwrap(), perm: true }
 }
 fn raw(gg: &Gguf, s: &Stream, name: &str) -> DevBuf { upload(s, gg.tensor(name).unwrap_or_else(|| panic!("tensor {name}")).data).unwrap() }
 fn direct(ty: GgmlType) -> bool { matches!(ty, GgmlType::F32 | GgmlType::BF16) }
@@ -46,7 +55,9 @@ fn load_layer(gg: &Gguf, s: &Stream, routes: &[Route], il: usize, pos0: usize) -
     let atn = il % 4 == 3;
     let mut w = HashMap::new();
     let names: Vec<&'static str> = HC.iter().chain(if atn { DENSE_A.iter() } else { DENSE_G.iter() }).copied().collect();
-    for n in names { w.insert(n, load(gg, s, &format!("blk.{il}.{n}"), usize::MAX)); }
+    // VS_UPPERM=1 (so com VS_PATH=hc): os hc_up na ordem de linhas do FHc, como o decode os tem na VRAM
+    let up_perm = std::env::var("VS_UPPERM").is_ok_and(|v| v == "1");
+    for n in names { let name = format!("blk.{il}.{n}"); w.insert(n, if up_perm && n.ends_with("_up.weight") { load_up_perm(gg, s, &name) } else { load(gg, s, &name, usize::MAX) }); }
     let win: Vec<&Route> = (0..8).map(|j| routes.iter().find(|r| r.layer as usize == il && r.pos as usize == pos0 + j).unwrap_or_else(|| panic!("rota: camada {il} pos {}", pos0 + j))).collect();
     let mut ex: Vec<usize> = win.iter().flat_map(|r| r.ids.iter().map(|&i| i as usize)).collect();
     ex.sort(); ex.dedup();
@@ -122,7 +133,7 @@ fn hc_fused(c: &Ctx, m: usize, rin: u64, comb: Option<(u64, usize, u64, u64, u64
     let ws = c.ws;
     let (y, ny, y2, sg, ij) = comb.unwrap_or((0, 0, 0, 0, 0));
     c.v.hc(c.s, m, &Hc { rin, rout: ws.r.ptr, y, y2, sg, inj_prev: ij, g: g.ptr, xn: ws.xn.ptr, xq: ws.xq.ptr, xds: ws.xds.ptr, li: ws.li.ptr, dw: dw.buf.ptr, uw: uw.buf.ptr,
-        a, aq: ws.aq.ptr, ads: ws.ads.ptr, inj, ny: ny as i32, ys: 2048 }, ws.bar.ptr).unwrap();
+        a, aq: ws.aq.ptr, ads: ws.ads.ptr, inj, ny: ny as i32, ys: 2048, up_perm: uw.perm as u64 }, ws.bar.ptr).unwrap();
 }
 
 /// uma camada no grafo. `first`: R vem de r0 sem combine. `parts`: mascara P_*. O combine do MoE desta camada fica no HC da proxima.
@@ -289,6 +300,17 @@ fn numerics(gg: &Gguf, c: &Ctx, layers: &[Layer]) {
         let d = |x: &[f32], y: &[f32]| err(x, &y.iter().map(|&v| v as f64).collect::<Vec<_>>());
         println!("m={m} fundido:               a {:.2e} / {:.2e}  inj {:.2e} / {:.2e} | fundido vs separados: a {:.2e} / {:.2e}  inj {:.2e}  palavras de aq diferentes {} de {}",
             ea.0, ea.1, ei.0, ei.1, d(&a2, &a).0, d(&a2, &a).1, d(&inj2, &inj).0, aq2.iter().zip(&aqb).filter(|(x, y)| x.to_bits() != y.to_bits()).count(), aq2.len());
+        // hc_up na ordem de linhas do FHc (`up_perm`): a conta por linha e a mesma. O fundido nao repete bit a bit entre duas rodadas
+        // (a ordem dos atomicAdd do down muda o arredondamento de `li`), entao a medida e contra uma segunda rodada na ordem plana.
+        hc_fused(c, m, ws.r0.ptr, None, &layers[0].na, &layers[0].w[HC[0]], &layers[0].w[HC[1]], ws.a.ptr, ws.inj_a.ptr);
+        let (a4, inj4, aq4): (Vec<f32>, Vec<f32>, Vec<f32>) = (download(s, &ws.a, m * 2048).unwrap(), download(s, &ws.inj_a, m * 4).unwrap(), download(s, &ws.aq, m * 2048 / 4).unwrap());
+        let ads2: Vec<f32> = download(s, &ws.ads, m * 64 * 2).unwrap();
+        let upp = load_up_perm(gg, s, &format!("blk.{}.{}", layers[0].il, HC[1]));
+        hc_fused(c, m, ws.r0.ptr, None, &layers[0].na, &layers[0].w[HC[0]], &upp, ws.a.ptr, ws.inj_a.ptr);
+        let (a3, inj3, aq3, ads3): (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) = (download(s, &ws.a, m * 2048).unwrap(), download(s, &ws.inj_a, m * 4).unwrap(), download(s, &ws.aq, m * 2048 / 4).unwrap(), download(s, &ws.ads, m * 64 * 2).unwrap());
+        let nb = |x: &[f32], y: &[f32]| x.iter().zip(y).filter(|(p, q)| p.to_bits() != q.to_bits()).count();
+        println!("m={m} fundido, up_perm vs ordem plana: a {:.2e} inj {:.2e}, palavras diferentes a {} inj {} aq {} ads {} | plana vs plana de novo: a {:.2e} inj {:.2e}, palavras a {} inj {} aq {}",
+            d(&a3, &a2).0, d(&inj3, &inj2).0, nb(&a3, &a2), nb(&inj3, &inj2), nb(&aq3, &aq2), nb(&ads3, &ads2), d(&a4, &a2).0, d(&inj4, &inj2).0, nb(&a4, &a2), nb(&inj4, &inj2), nb(&aq4, &aq2));
     }
     // cadeia de 4 camadas (com combine, densos e MoE no meio): R final do caminho fundido contra o separado
     for m in [2usize, 8] {

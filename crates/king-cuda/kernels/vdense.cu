@@ -491,6 +491,7 @@ struct VHc {
     const float* rin; float* rout; const float* y; const float* y2; const float* sg; const float* injp; const float* g;
     float* xn; signed char* xq; float2* xds; float* li; const u8* dw; const u8* uw;
     float* a; signed char* aq; float2* ads; float* inj; int ny, ys;
+    unsigned long long up_perm;   // != 0: as linhas do up na ordem do FHc (linha e * 4 + s guarda a original s * 2048 + e), o layout do decode
 };
 // barreira de grade com contador proprio por fase (bar[fase] conta os blocos que chegaram); espera com limite (~0,3 s): um bug
 // de dependencia da resultado errado, nao TDR.
@@ -565,9 +566,11 @@ __device__ __forceinline__ void hc_run(const VHc& h, int m, unsigned* bar) {
         }
         cp_commit();
     };
-    // o tile do up (bloco b: as 32 linhas e = 32 b .. 32 b + 31; warp = fluxo) e a primeira fatia do down entram ja, por baixo da fase 0
+    // os 4 tiles do up do bloco b (as linhas e = 32 b .. 32 b + 31 dos 4 fluxos) e a primeira fatia do down entram ja, por baixo da
+    // fase 0. Ordem plana: warp = fluxo, lane = e. Ordem do FHc: o tile 4 b + warp tem e = 32 b + 8 warp + lane / 4, fluxo = lane & 3.
+    const int ust = h.up_perm ? lane & 3 : warp, uel = h.up_perm ? 8 * warp + (lane >> 2) : lane;
     if (b < 64 && warp < 4) {
-        const u8* tb = h.uw + (long long)(warp * 64 + b) * T6; u8* sl = sm + warp * T6;
+        const u8* tb = h.uw + (long long)(h.up_perm ? 4 * b + warp : warp * 64 + b) * T6; u8* sl = sm + warp * T6;
 #pragma unroll
         for (int k = 0; k < 13; k++) cp16(sl + k * 512 + lane * 16, tb + k * 512 + lane * 16);
         if (!(lane & 1)) cp4(sl + 13 * 512 + lane * 2, tb + 13 * 512 + lane * 2);
@@ -677,7 +680,7 @@ __device__ __forceinline__ void hc_run(const VHc& h, int m, unsigned* bar) {
     float xm[NT];
     const bool up = b < 64 && warp < 4;
 #pragma unroll
-    for (int tc = 0; tc < NT; tc++) xm[tc] = up && tc < m ? h.xn[(tc * 4 + warp) * 2048 + b * 32 + lane] : 0.f;
+    for (int tc = 0; tc < NT; tc++) xm[tc] = up && tc < m ? h.xn[(tc * 4 + ust) * 2048 + b * 32 + uel] : 0.f;
     vh_bar(bar + 1, nb);
     // ---- fase 2: lo = silu(li / 4) quantizado na smem (warp = coluna), up Q6_K (o peso decodificado uma vez para as colunas), mistura
     if (b < 64) {
@@ -716,7 +719,7 @@ __device__ __forceinline__ void hc_run(const VHc& h, int m, unsigned* bar) {
             for (int tc = 0; tc < NT; tc++) acc[tc] = 0.f;
             q6_multi<NT>(c, t0, xa, COLB, 272, 0, acc);
 #pragma unroll
-            for (int tc = 0; tc < NT; tc++) pa[(warp * 8 + tc) * 32 + lane] = xm[tc] * vsig(acc[tc]);
+            for (int tc = 0; tc < NT; tc++) pa[(ust * 8 + tc) * 32 + uel] = xm[tc] * vsig(acc[tc]);
         }
         __syncthreads();
         if (warp < m) {

@@ -34,10 +34,10 @@ fn vpath_env() -> u8 {
 }
 
 /// Politica de `QR_VPATH=1`: o caminho novo tem custo fixo alto, so ganha do S6 em larguras grandes (medido q4_0, ms:
-/// curto T=6 13.2 contra 13.3, T=8 13.9 contra 15.7; a 29k T>=4 ganha, T=2 perde). T=5 e 7 o S6 nao tem.
+/// curto T=6 13.2 contra 13.3, T=8 13.9 contra 15.7; a 29k T>=3 ganha, T=2 empata). T=5 e 7 o S6 nao tem.
 /// `QR_VPATH=2` forca o caminho novo em toda largura.
 fn vpath_policy(n: usize, ctx: usize) -> bool {
-    match vpath_env() { 0 => false, 2 => true, _ => n >= 5 || (n == 4 && ctx >= 8192) }
+    match vpath_env() { 0 => false, 2 => true, _ => n >= 5 || (n == 4 && ctx >= 8192) || (n == 3 && ctx >= 16384) }
 }
 
 /// smem dinamica do attn_part: 4 grupos x 3 estagios x (K e V de 16 celulas, 144 B por linha) + a lista de pools da fatia

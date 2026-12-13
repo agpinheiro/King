@@ -197,7 +197,7 @@ impl VerK {
     pub(super) fn hc(&self, s: &Stream, t: usize, r: u64, comb: Option<(u64, usize, u64, u64, u64)>, hc: &FHc, a: u64, inj: u64) -> Res<()> {
         let (y, ny, y2, sg, ij) = comb.unwrap_or((0, 0, 0, 0, 0));
         self.vd.hc(s, t, &crate::vdense::Hc { rin: r, rout: r, y, y2, sg, inj_prev: ij, g: hc.norm.ptr, xn: self.hc_xn.ptr, xq: self.hc_xq.ptr, xds: self.hc_xds.ptr, li: self.hc_li.ptr,
-            dw: hc.down.buf.ptr, uw: hc.upv.as_ref().unwrap_or(&hc.up).buf.ptr, a, aq: self.dq.ptr, ads: self.dqds.ptr, inj, ny: ny as i32, ys: 2048 }, self.hc_bar.ptr).map_err(e)
+            dw: hc.down.buf.ptr, uw: hc.up.buf.ptr, a, aq: self.dq.ptr, ads: self.dqds.ptr, inj, ny: ny as i32, ys: 2048, up_perm: hc.fused as u64 }, self.hc_bar.ptr).map_err(e)
     }
     pub(super) fn mo_parts(&self) -> (u64, u64) { (self.mo_y.ptr, self.mo_ysh.ptr) }
 

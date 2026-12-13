@@ -850,7 +850,7 @@ impl Model<'_> {
         let mut hc_ok = std::env::var("QR_V_HC").map_or(true, |x| x != "0") && std::env::var("QR_V_MOE").map_or(true, |x| x != "0") && std::env::var("QR_V_ROUTE").map_or(true, |x| x != "0")
             && !std::env::var("QR_V_MOECMP").is_ok_and(|v| v == "1");
         for (il, lw) in fw.layers.iter().enumerate() {
-            hc_ok &= lw.hc.iter().all(|h| h.down.ty == GgmlType::Q8_0 && h.down.rows == 260 && h.down.cols == 8192 && !(h.fused && h.upv.is_none()) && h.up.ty == GgmlType::Q6K && h.up.rows == 8192 && h.up.cols == 256)
+            hc_ok &= lw.hc.iter().all(|h| h.down.ty == GgmlType::Q8_0 && h.down.rows == 260 && h.down.cols == 8192 && h.up.ty == GgmlType::Q6K && h.up.rows == 8192 && h.up.cols == 256)
                 && matches!(lw.exp_gu.ty, GgmlType::IQ4XS | GgmlType::Q5K) && matches!(lw.exp_down.ty, GgmlType::Q4K | GgmlType::Q5K) && lw.sh_gu.ty == GgmlType::Q8_0 && lw.sh_down.ty == GgmlType::Q8_0;
             match &lw.mixer {
                 FMixer::Gdn { qkvz, ba, out, .. } => {

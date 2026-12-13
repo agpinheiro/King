@@ -43,6 +43,7 @@ impl Model<'_> {
     /// o proximo lancamento, entao vale chamar logo depois do `verify` (no mesmo stream).
     pub fn hook_cols(&self, pos: usize, n: usize) -> Res<()> {
         let Some(h) = self.hook.as_ref() else { return Ok(()) };
+        if self.vpath_last() { return Ok(()); }   // verify.rs: o `pf_layer` ja gravou o anel das colunas
         let k = self.fast.as_ref().and_then(|f| f.s6.get()).ok_or("gancho: sem King Engine")?;
         h.acc(&self.s, k.acc_ptr(), s6::CW, n, pos)
     }

@@ -28,9 +28,9 @@ const N_RT: usize = 257;
 const NLAY: usize = N_LAYER;
 const TC8: usize = 1088;
 const HCD: usize = 33 * TC8;
-const LW: usize = 21728;
+pub(super) const LW: usize = 21728;
 /// s6.cu: OA (o `a` da mistura em cada camada; na 40 e a entrada da cabeca, que sobrevive ate o proximo token)
-const OA: usize = 13120;
+pub(super) const OA: usize = 13120;
 const NST: usize = 24;
 const SMEM: usize = 95232;
 const NT: usize = 512;
@@ -561,11 +561,14 @@ impl<'g> Model<'g> {
         let k = fw.s6.get().unwrap();
         k.restore(&self.s)?;
         // caminho longo (pos >= S6_MAX_POS: attn_gqa + QSA por coluna) ou curto (pos + n <= S6_MAX_POS); nunca cruzando
+        // QR_VPATH=1: a verificacao fora do S6, uma sequencia de kernels de varias colunas (verify.rs); sem kernel `s6_run{n}`
+        let vp = self.vpath(k.flags & 128 != 0, n);
+        self.vpath_mark(vp);
         let long = pos >= S6_MAX_POS;
-        if !long && pos + n > S6_MAX_POS { return Err(format!("verificacao de {pos} a {}: cruza S6_MAX_POS {S6_MAX_POS} (passo T = 1 ate la)", pos + n)); }
+        if !vp && !long && pos + n > S6_MAX_POS { return Err(format!("verificacao de {pos} a {}: cruza S6_MAX_POS {S6_MAX_POS} (passo T = 1 ate la)", pos + n)); }
         if pos + n > k.max_ctx as usize { return Err(format!("verificacao ate a posicao {} passa do contexto {}", pos + n, k.max_ctx)); }
-        let f = if long { &k.fvl } else { &k.fv }.get(n).and_then(|f| f.as_ref())
-            .ok_or(format!("verificacao de {n} colunas: s6_run{}{n} indisponivel (NC em {NCS:?})", if long { "_long" } else { "" }))?;
+        let f = if vp { None } else { Some(if long { &k.fvl } else { &k.fv }.get(n).and_then(|f| f.as_ref())
+            .ok_or(format!("verificacao de {n} colunas: s6_run{}{n} indisponivel (NC em {NCS:?})", if long { "_long" } else { "" }))?) };
         let v = k.vb.as_ref().unwrap();
         if k.flags & 3 != 1 || k.ly.nsh() < NSH { return Err(format!("verificacao: precisa de QR_S6_X8R ligado, QR_S6_X8C desligado e {NSH} aux no shared expert")); }
         let h = k.hs.as_ref().ok_or("verificacao: precisa da cabeca com triagem (QR_HEAD=screen)")?;
@@ -600,7 +603,7 @@ impl<'g> Model<'g> {
         // SAFETY: embed_q5k_t(const uchar*, const int*, int, float*): coluna = gridDim.y, R_LEN por coluna.
         unsafe { s.launch(self.embed_t, Launch { grid: (8, n as u32, 1), block: (256, 1, 1), smem: 0 }, &mut [arg!(tb), arg!(tkp), arg!(voc), arg!(r)]).map_err(e)?; }
         let t1 = Instant::now();
-        k.epoch.set(k.epoch.get() + 1);
+        if !vp { k.epoch.set(k.epoch.get() + 1); }   // o contador ctr0 so anda com o s6_run (a verificacao fora do S6 nao o lanca)
         let (s, p) = (&self.s, &self.ple);
         let mut c = Cfg { lp: k.lp.ptr, acc: k.acc.ptr, ctr0: k.ctr0.ptr, err: k.err.ptr, r: v.rn.ptr, logits: v.lg.ptr, scr: k.scr.ptr, dbg: 0, tl: k.tl.as_ref().map_or(0, |p| p.ptr),
                           emb: v.embn.ptr, pk: p.key_w.ptr, pv: p.val_w.ptr, pnk: p.nk.ptr, pnq: p.nq.ptr, pnc: p.nc.ptr, pcw: p.conv_w.ptr, phist: p.hist.ptr,
@@ -612,8 +615,13 @@ impl<'g> Model<'g> {
             // SAFETY: s6_ring(Cfg, float*, int, int, int): 10 blocos (camadas de atencao) de 128.
             unsafe { s.launch(k.fring, Launch { grid: (NLAY as u32 / 4, 1, 1), block: (128, 1, 1), smem: 0 }, &mut [arg!(cc), arg!(sv), arg!(lo), arg!(hi), arg!(md)]).map_err(e)?; }
         }
+        if vp {
+            self.verify_seq(toks, pos, &emb, v.rn.ptr, k.acc.ptr, v.pend.ptr, k.qsa)?;
+        } else {
+        let f = f.unwrap();
         // SAFETY: s6_run{n}(Cfg) recebe a struct por valor; smem dinamica de ver_smem(n), ajustada no s6_build.
         unsafe { s.launch_cooperative(*f, Launch { grid: (k.ly.nsm as u32, 1, 1), block: (NT as u32, 1, 1), smem: ver_smem(n) }, &mut [arg!(c)]).map_err(e)?; }
+        }
         let (acc0, lg0) = (c.acc, c.logits);
         // a cabeca das n colunas num lancamento (o plano de 4 bits lido uma vez); sem ele, uma por coluna
         let hv = kp > 0 && h.launch_v(s, k.ly, n, v.vocab, kp, &c)?;
@@ -621,7 +629,7 @@ impl<'g> Model<'g> {
             // cabeca e indexer QSA da coluna j: a mesma Cfg com os acumuladores (e os logits) da coluna, na posicao pos + j
             (c.acc, c.logits, c.pos) = (acc0 + (j * CW * 4) as u64, lg0 + (j * v.vocab * 4) as u64, (pos + j) as u32);
             if kp == 0 { h.launch_full(s, k.ly, &c)?; } else if !hv { h.launch(s, k.ly, kp, &mut c)?; }
-            if k.qsa && !long {   // como no passo T = 1: no caminho longo o indexer roda dentro do s6_run_long (qsa_layer)
+            if k.qsa && !long && !vp {   // como no passo T = 1: no caminho longo o indexer roda dentro do s6_run_long (qsa_layer)
                 // SAFETY: s6_idx(Cfg) / s6_idx_pool(Cfg), a mesma struct por valor.
                 unsafe { s.launch(k.fi, Launch { grid: (160, 1, 1), block: (256, 1, 1), smem: 0 }, &mut [arg!(c)]).map_err(e)?; }
                 if (pos + j) & 3 == 3 { unsafe { s.launch(k.fpool, Launch { grid: (10, 1, 1), block: (32, 1, 1), smem: 0 }, &mut [arg!(c)]).map_err(e)?; } }
@@ -716,6 +724,7 @@ impl<'g> Model<'g> {
     /// longo: pos >= S6_MAX_POS; KV f16 ou q4_0) e dentro do contexto. Falso = o chamador faz o passo normal.
     pub fn spec_fits(&self, t: usize) -> bool {
         let Some(fw) = self.fast.as_ref() else { return false };
+        if self.vpath_fits(t) { return true; }   // QR_VPATH=1: qualquer largura 2..=8, atravessando S6_MAX_POS
         let pos = self.tokens.len();
         if fw.mk_level() != 2 || (pos < S6_MAX_POS && pos + t > S6_MAX_POS) { return false; }
         let Some(k) = fw.s6.get() else { return pos + t <= S6_MAX_POS };

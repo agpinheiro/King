@@ -316,10 +316,14 @@ impl PleGpu {
     }
 
     /// `inject_t` em paralelo sobre os tokens (mesmo resultado, bit a bit): `g` = scratch de 8 T floats.
-    pub fn inject_par(&self, s: &Stream, r: u64, key: u64, value: u64, g: u64, t: usize) -> Res<()> {
+    pub fn inject_par(&self, s: &Stream, r: u64, key: u64, value: u64, g: u64, t: usize) -> Res<()> { self.inject_par_h(s, r, key, value, g, t, t) }
+
+    /// `inject_par` com o historico avancado so `nh` <= `t` tokens (a verificacao fora do S6, `forward/fast/verify.rs`: o
+    /// estado fica depois da coluna 0 e o `s6_commit` desliza o resto). R, `g` e `value` ficam como em `inject_par`.
+    pub fn inject_par_h(&self, s: &Stream, r: u64, key: u64, value: u64, g: u64, t: usize, nh: usize) -> Res<()> {
         let ch = N_EMBD * HC;
         let (mut rp, mut kp, mut vp, mut nk, mut nq, mut gp, mut eps) = (r, key, value, self.nk.ptr, self.nq.ptr, g, self.eps);
-        let (mut nc, mut cw, mut h, mut go, mut gd, mut co, mut nt) = (self.nc.ptr, self.conv_w.ptr, self.hist.ptr, self.gate.ptr, self.gated.ptr, self.conv.ptr, t as i32);
+        let (mut nc, mut cw, mut h, mut go, mut gd, mut co, mut nt, mut nh) = (self.nc.ptr, self.conv_w.ptr, self.hist.ptr, self.gate.ptr, self.gated.ptr, self.conv.ptr, t as i32, nh as i32);
         // SAFETY: assinaturas em ple.cu (ple_gate_t, ple_conv_t, ple_hist_t); ponteiros de dispositivo vivos.
         unsafe {
             s.launch(self.gate_t, Launch { grid: (HC as u32, t as u32, 1), block: (512, 1, 1), smem: 0 },
@@ -327,7 +331,7 @@ impl PleGpu {
             s.launch(self.conv_t, Launch { grid: ((ch / 256) as u32, t as u32, 1), block: (256, 1, 1), smem: 0 },
                      &mut [arg!(rp), arg!(vp), arg!(gp), arg!(nc), arg!(cw), arg!(h), arg!(go), arg!(gd), arg!(co), arg!(nt)]).map_err(e)?;
             s.launch(self.hist_t, Launch { grid: ((ch / 256) as u32, 1, 1), block: (256, 1, 1), smem: 0 },
-                     &mut [arg!(vp), arg!(gp), arg!(nc), arg!(h), arg!(nt)]).map_err(e)?;
+                     &mut [arg!(vp), arg!(gp), arg!(nc), arg!(h), arg!(nh)]).map_err(e)?;
         }
         Ok(())
     }

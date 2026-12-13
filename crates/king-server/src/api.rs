@@ -249,6 +249,20 @@ fn body(text: &str) -> Result<Value, String> {
     Ok(b)
 }
 
+/// A conversa por voz da UI (`"king_voice": true`): a resposta vai ser falada.
+const VOICE_PROMPT: &str = "Esta é uma conversa falada: a sua resposta vai ser lida em voz alta. Escreva só o que \
+vai ser dito, sem pensar em voz alta nem comentar estas instruções. Seja o mais breve possível: no máximo duas frases \
+curtas, umas 30 palavras, só o essencial. Se houver mais a dizer, termine perguntando em poucas palavras se a pessoa \
+quer que você continue. Sem markdown, listas, \
+tabelas, blocos de código, links nem emoji. Responda no mesmo idioma em que o usuário escreveu a última mensagem.";
+
+/// Poe o `VOICE_PROMPT` logo antes da ultima mensagem do usuario: o que vem antes dela no prompt nao muda (o cache do
+/// prefixo vale entre voz e texto) e a instrucao fica perto da resposta.
+fn voice_turn(msgs: &mut Vec<Message>) {
+    let at = msgs.iter().rposition(|m| m.role == Role::User).unwrap_or(msgs.len());
+    msgs.insert(at, Message::new(Role::System, VOICE_PROMPT));
+}
+
 /// `/v1/chat/completions`.
 pub fn parse_openai(text: &str) -> Result<Parsed, String> {
     let b = body(text)?;
@@ -272,6 +286,8 @@ pub fn parse_openai(text: &str) -> Result<Parsed, String> {
             r => return Err(bad(format!("role `{r}` desconhecido"))),
         });
     }
+    let voice = b.get("king_voice") == Some(&Value::Bool(true));
+    if voice { voice_turn(&mut out); }
     let no_tools = b.get("tool_choice").and_then(Value::as_str) == Some("none");
     let tools: Vec<Value> = if no_tools { vec![] } else {
         b.get("tools").and_then(Value::as_array).into_iter().flatten().map(|t| {
@@ -281,6 +297,8 @@ pub fn parse_openai(text: &str) -> Result<Parsed, String> {
     let mut effort = match b.get("reasoning_effort").and_then(Value::as_str) { Some(s) => effort_of(s)?, None => *DEFAULT_EFFORT.get().unwrap_or(&Effort::High) };
     if b.pointer("/chat_template_kwargs/enable_thinking") == Some(&Value::Bool(false)) { effort = Effort::Off; }
     if let Some(s) = b.pointer("/chat_template_kwargs/reasoning_effort").and_then(Value::as_str) { effort = effort_of(s)?; }
+    // a voz fala a resposta: sem raciocinio, qualquer que seja o esforco da conversa
+    if voice { effort = Effort::Off; }
     let tj: Vec<String> = tools.iter().map(pyjson).collect();
     // o primeiro limite presente vale; -1 (a UI do llama.cpp manda) = sem limite; `n_predict: 0` so processa o prompt
     let lim = ["max_completion_tokens", "max_tokens", "n_predict"].into_iter().find(|k| b.get(*k).is_some_and(|v| !v.is_null()));
@@ -718,6 +736,20 @@ mod tests {
         let p = parse_openai(r#"{"messages": [{"role": "user", "content": "oi"}], "chat_template_kwargs": {"enable_thinking": false}}"#).unwrap();
         assert!(p.req.prompt.text.ends_with("<think></think>") && p.req.prompt.text.contains("effort is set to off"));
         assert!(parse_openai(r#"{"messages": [{"role": "user", "content": [{"type": "image_url"}]}]}"#).is_err());
+    }
+
+    #[test]
+    fn voice_prompt_goes_before_the_last_user_message() {
+        let m = r#""messages": [{"role": "user", "content": "a"}, {"role": "assistant", "content": "b"}, {"role": "user", "content": "c"}]"#;
+        let plain = parse_openai(&format!(r#"{{{m}, "reasoning_effort": "off"}}"#)).unwrap().req.prompt.text;
+        let voice = parse_openai(&format!(r#"{{{m}, "king_voice": true}}"#)).unwrap().req.prompt.text;
+        let cut = plain.find("<|im_start|>user\nc").unwrap();
+        assert_eq!(voice[..cut], plain[..cut]);
+        assert!(voice[cut..].starts_with(&format!("<|im_start|>system\n{VOICE_PROMPT}<|im_end|>\n<|im_start|>user\nc<|im_end|>")));
+        assert_eq!(parse_openai(&format!(r#"{{{m}, "king_voice": false, "reasoning_effort": "off"}}"#)).unwrap().req.prompt.text, plain);
+        let high = parse_openai(&format!(r#"{{{m}, "king_voice": true, "reasoning_effort": "high"}}"#)).unwrap().req.prompt.text;
+        assert_eq!(high, voice, "na voz o raciocinio fica desligado");
+        assert!(voice.ends_with("<think></think>"));
     }
 
     #[test]

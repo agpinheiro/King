@@ -66,17 +66,19 @@ index 7db0cdf..e888991 100644
  			class="group size-8 rounded-full p-0 max-md:size-9 hover:bg-destructive/10!"
 diff --git a/ui/apps/chat/src/lib/components/app/voice/KingVoiceMode.svelte b/ui/apps/chat/src/lib/components/app/voice/KingVoiceMode.svelte
 new file mode 100644
-index 0000000..5f6cf6e
+index 0000000..56b788d
 --- /dev/null
 +++ b/ui/apps/chat/src/lib/components/app/voice/KingVoiceMode.svelte
-@@ -0,0 +1,643 @@
+@@ -0,0 +1,699 @@
 +<script lang="ts">
 +	/**
 +	 * King Engine voice conversation: hands-free, over the whole screen. The microphone
 +	 * stays open; a turn ends after a pause, is transcribed by the server
 +	 * (`/v1/audio/transcriptions`) and sent as a chat message with reasoning off. The
-+	 * reply is spoken sentence by sentence as it streams (`/v1/audio/speech`), and
-+	 * speaking over it stops it (barge-in).
++	 * reply is spoken sentence by sentence as it streams (`/v1/audio/speech`). The
++	 * microphone hears the reply too, so while it plays (and a moment after) it is not
++	 * listened to: a tap on the orb stops the reply. With "Interromper falando" on,
++	 * speaking over it stops it instead (barge-in), for a headset or a quiet speaker.
 +	 */
 +	import {
 +		describeMicrophoneError,
@@ -108,10 +110,13 @@ index 0000000..5f6cf6e
 +	const MAX_CHUNKS = (30 * 1000) / CHUNK_MS;
 +	/** Over a reply, speech must be this far above the room (speech is 9 dB), and this long, to cut in. */
 +	const BARGE_DB = 17;
-+	const BARGE = 6;
++	const BARGE = 8;
++	/** After the reply, the room still echoes it this long: no turn starts. */
++	const TAIL_MS = 600;
 +	const VOICE_KEY = 'king-voice-voice';
 +	const STYLE_KEY = 'king-voice-style';
 +	const SPEED_KEY = 'king-voice-speed';
++	const BARGE_KEY = 'king-voice-barge';
 +
 +	const STYLE_LABEL: Record<string, string> = {
 +		calm: 'Calma',
@@ -145,6 +150,7 @@ index 0000000..5f6cf6e
 +	let voice = $state(localStorage.getItem(VOICE_KEY) ?? '');
 +	let style = $state(localStorage.getItem(STYLE_KEY) ?? '');
 +	let speed = $state(Number(localStorage.getItem(SPEED_KEY)) || 1);
++	let barge = $state(localStorage.getItem(BARGE_KEY) === '1');
 +	let canvas: HTMLCanvasElement | undefined = $state();
 +
 +	const prefs = conversationsStore.preferences;
@@ -161,6 +167,8 @@ index 0000000..5f6cf6e
 +	let speechChunks = 0;
 +	let bargeRun = 0;
 +	let micLevel = 0;
++	/** Until then (performance.now()) the microphone is not listened to: the reply's echo. */
++	let deafUntil = 0;
 +
 +	let ctx: AudioContext | null = null;
 +	let analyser: AnalyserNode | null = null;
@@ -223,6 +231,15 @@ index 0000000..5f6cf6e
 +	});
 +
 +	function onPcm(chunk: Int16Array) {
++		const replying = phase === 'thinking' || phase === 'speaking';
++
++		// the speakers reach the microphone: what it hears over the reply is the reply itself
++		if ((replying && !barge) || (phase === 'listening' && performance.now() < deafUntil)) {
++			micLevel = 0;
++
++			return;
++		}
++
 +		const db = muted ? -100 : pcmDb(chunk);
 +		const speech = detector.push(db, CHUNK_MS);
 +
@@ -249,7 +266,7 @@ index 0000000..5f6cf6e
 +			speechRun = speech ? speechRun + 1 : 0;
 +
 +			if (speechRun >= START) startTurn(speechRun);
-+		} else if (phase === 'thinking' || phase === 'speaking') {
++		} else if (replying) {
 +			const loud = speech && db > detector.floorDb + BARGE_DB;
 +
 +			bargeRun = loud ? bargeRun + 1 : 0;
@@ -471,11 +488,23 @@ index 0000000..5f6cf6e
 +	function settle() {
 +		if (streaming || fetching || queue.length > 0 || sources.length > 0) return;
 +
-+		if (phase === 'speaking' || phase === 'thinking') {
-+			phase = 'listening';
-+			saying = '';
-+			speechRun = 0;
-+		}
++		if (phase === 'speaking' || phase === 'thinking') toListening();
++	}
++
++	function toListening() {
++		phase = 'listening';
++		saying = '';
++		speechRun = 0;
++		ring = [];
++		deafUntil = performance.now() + TAIL_MS;
++	}
++
++	/** A tap on the orb: the reply stops and the turn is the user's. */
++	function stopReply() {
++		if (phase !== 'thinking' && phase !== 'speaking') return;
++
++		interrupt();
++		toListening();
 +	}
 +
 +	/** Stops the reply: its audio, the pieces still to synthesize and the generation. */
@@ -517,6 +546,12 @@ index 0000000..5f6cf6e
 +	function pickStyle(e: Event) {
 +		style = (e.target as HTMLSelectElement).value;
 +		localStorage.setItem(STYLE_KEY, style);
++	}
++
++	function toggleBarge(e: Event) {
++		barge = (e.target as HTMLInputElement).checked;
++		bargeRun = 0;
++		localStorage.setItem(BARGE_KEY, barge ? '1' : '0');
 +	}
 +
 +	function pickSpeed(e: Event) {
@@ -666,11 +701,28 @@ index 0000000..5f6cf6e
 +
 +				<span class="w-10 tabular-nums">{speed.toFixed(2).replace('.', ',')}×</span>
 +			</label>
++
++			<label
++				class="flex items-center gap-2"
++				title="Com fone de ouvido: falar por cima interrompe a resposta. Pelo alto-falante, o microfone ouve a própria resposta."
++			>
++				<input checked={barge} class="accent-primary" onchange={toggleBarge} type="checkbox" />
++
++				<span>Interromper falando</span>
++			</label>
 +		</div>
 +	</div>
 +
 +	<div class="flex flex-col items-center gap-6">
-+		<canvas bind:this={canvas} class="size-72 max-w-[80vw]"></canvas>
++		<button
++			aria-label="Interromper a resposta"
++			class="rounded-full disabled:cursor-default"
++			disabled={phase !== 'thinking' && phase !== 'speaking'}
++			onclick={stopReply}
++			type="button"
++		>
++			<canvas bind:this={canvas} class="size-72 max-w-[80vw]"></canvas>
++		</button>
 +
 +		<p class="text-lg font-medium" role="status">{muted ? 'Microfone mudo' : LABEL[phase]}</p>
 +
@@ -710,7 +762,11 @@ index 0000000..5f6cf6e
 +			</button>
 +		</div>
 +
-+		<p class="text-xs text-muted-foreground">Fale por cima da resposta para interromper</p>
++		<p class="text-xs text-muted-foreground">
++			{barge
++				? 'Fale por cima da resposta para interromper'
++				: 'Toque na esfera para interromper a resposta'}
++		</p>
 +	</div>
 +</div>
 diff --git a/ui/apps/chat/src/lib/stores/conversations/preferences.svelte.ts b/ui/apps/chat/src/lib/stores/conversations/preferences.svelte.ts
@@ -746,6 +802,40 @@ index 6839e87..3f0db10 100644
 +
  	async toggleCategory(source: ToolSource): Promise<void> {
  		const conv: DatabaseConversation | null = this.host.activeConversation;
+ 
+diff --git a/ui/apps/chat/src/lib/stores/chat/index.svelte.ts b/ui/apps/chat/src/lib/stores/chat/index.svelte.ts
+index 9cbf913..96acc6e 100644
+--- a/ui/apps/chat/src/lib/stores/chat/index.svelte.ts
++++ b/ui/apps/chat/src/lib/stores/chat/index.svelte.ts
+@@ -33,6 +33,7 @@ import { type ChatFlowsHost, ChatMessageFlows } from '#lib/stores/chat/flows.sve
+ import { chatProcessingStore } from '#lib/stores/chat/processing.svelte.ts';
+ import { type ChatStreamHost, ChatStreamManager } from '#lib/stores/chat/streams.svelte.ts';
+ import { conversationsStore } from '#lib/stores/conversations/index.svelte.ts';
++import { kingVoice } from '#lib/stores/king-voice.svelte.ts';
+ import { serverStore } from '#lib/stores/llama-server.svelte.ts';
+ import { mcpStore } from '#lib/stores/mcp/index.svelte.ts';
+ import { modelsStore } from '#lib/stores/models/index.svelte.ts';
+@@ -535,6 +536,21 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
+ 
+ 		if (currentConfig.customJson) apiOptions.custom = currentConfig.customJson;
+ 
++		// King Engine: the voice conversation is open, the reply will be spoken (the server asks for a short one)
++		if (kingVoice.open) {
++			let custom: Record<string, unknown> = {};
++
++			try {
++				const c = apiOptions.custom;
++
++				custom = typeof c === 'string' ? JSON.parse(c) : ((c as Record<string, unknown>) ?? {});
++			} catch {
++				// a custom JSON that does not parse is left out, as the chat service does
++			}
++
++			apiOptions.custom = { ...custom, king_voice: true };
++		}
++
+ 		return apiOptions;
+ 	}
  
 diff --git a/ui/apps/chat/src/lib/stores/king-voice.svelte.ts b/ui/apps/chat/src/lib/stores/king-voice.svelte.ts
 new file mode 100644
@@ -783,10 +873,10 @@ index 0000000..c294446
 +export const kingVoice = new KingVoiceStore();
 diff --git a/ui/apps/chat/src/lib/utils/king-voice.ts b/ui/apps/chat/src/lib/utils/king-voice.ts
 new file mode 100644
-index 0000000..84aa678
+index 0000000..d420e5c
 --- /dev/null
 +++ b/ui/apps/chat/src/lib/utils/king-voice.ts
-@@ -0,0 +1,97 @@
+@@ -0,0 +1,99 @@
 +/**
 + * King Engine voice conversation: the text of a streaming reply turned into pieces to speak.
 + * Pure helpers, so they are tested without a microphone or a server.
@@ -798,12 +888,14 @@ index 0000000..84aa678
 +export const KING_VOICE_PIECE_MAX = 220;
 +
 +/**
-+ * Markdown as it is heard: code blocks (also one still streaming) and inline code
-+ * dropped, links reduced to their text, bare URLs, emphasis, headings, quotes, list
++ * Markdown as it is heard: reasoning that reached the text (`<think>` or the agentic
++ * markers) and code blocks, also one still streaming, and inline code dropped, links reduced to their text, bare URLs, emphasis, headings, quotes, list
 + * marks, table pipes and emoji gone.
 + */
 +export function speakable(markdown: string): string {
 +	return markdown
++		.replace(/<think>[\s\S]*?(<\/think>|$)/g, ' ')
++		.replace(/<<<reasoning_content_start>>>[\s\S]*?(<<<reasoning_content_end>>>|$)/g, ' ')
 +		.replace(/```[\s\S]*?(```|$)/g, ' ')
 +		.replace(/`[^`\n]*`/g, ' ')
 +		.replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
@@ -917,10 +1009,10 @@ index 7ed35e0..ca2db35 100644
  	{/if}
 diff --git a/ui/apps/chat/tests/unit/king-voice.test.ts b/ui/apps/chat/tests/unit/king-voice.test.ts
 new file mode 100644
-index 0000000..fa397b9
+index 0000000..08d983c
 --- /dev/null
 +++ b/ui/apps/chat/tests/unit/king-voice.test.ts
-@@ -0,0 +1,72 @@
+@@ -0,0 +1,80 @@
 +import { pcmDb, SentenceSplitter, speakable } from '../../src/lib/utils/king-voice';
 +import { describe, expect, it } from 'vitest';
 +
@@ -932,6 +1024,14 @@ index 0000000..fa397b9
 +		expect(speakable('Antes\n```rust\nfn main() {}\n```\nDepois')).toBe('Antes\n \nDepois');
 +		expect(speakable('Antes\n```rust\nfn ma')).toBe('Antes\n ');
 +		expect(speakable('## Titulo\n- item um\n1. item dois')).toBe('Titulo\nitem um\nitem dois');
++	});
++
++	it('never speaks reasoning', () => {
++		expect(speakable('<think>o usuário quer</think>Oi.')).toBe(' Oi.');
++		expect(speakable('Oi. <think>ainda pensa')).toBe('Oi. ');
++		expect(speakable('<<<reasoning_content_start>>>plano<<<reasoning_content_end>>>Feito.')).toBe(
++			' Feito.'
++		);
 +	});
 +});
 +

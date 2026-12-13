@@ -337,8 +337,9 @@ $K --spec --prompt prompt.txt -n 400 --kv q4_0 --ctx 32768   # decodificacao esp
 | `KING_MIN_FREE_MIB=1536` | folga mínima de VRAM: pré-voo, encolhimento do servidor e DFlash2. Com 1024 o ctx 256000 mantém DFlash2, blocos de 1024 e o retrato na GPU; abaixo de ~1 GiB o WDDM pagina VRAM para a RAM e o Windows engasga |
 | `KING_CACHE_EVERY=4096` / `KING_CACHE_MIB=2048` | `king-server`: retrato do estado recorrente a cada N tokens do prefill, até esse tanto de RAM pinned (~33 MiB cada com `QR_GDN16=1`, ~63 sem); `KING_CACHE_MIB=0` desliga |
 | `KING_DFLASH2_HOT=8192` | quantos tokens do contexto entram na lista curta da cabeça do DFlash2 (0 desliga) |
-| `QR_VERIFY_EXACT=1` | força a verificação com as contas do passo T = 1 (flag 128); hoje o caminho padrão também sai bit a bit |
-| `QR_VEPS=0,05` | `king --vcheck`: diferença de logit abaixo da qual uma troca de argmax conta como quase-empate |
+| `QR_VERIFY_EXACT=1` | força a verificação com as contas do passo T = 1 (flag 128), no King Engine: tokens idênticos aos sem especulativo |
+| `QR_VPATH=1` / `0` / `2` | verificação fora do King Engine (`forward/fast/verify.rs`): `1` (padrão) onde é mais rápida (T ≥ 5; T = 4 com contexto de 8k, T = 3 com 16k), `0` sempre no King Engine, `2` sempre fora (para medir) |
+| `QR_VEPS=0,5` | `king --vcheck`: diferença de logit abaixo da qual uma troca de argmax conta como quase-empate |
 
 Sem `KING_MODEL` (ou com o arquivo ausente) os testes que precisam do modelo imprimem `SKIP: ...` e passam; o mesmo
 vale para `KING_GOLDEN` nos que comparam com o llama.cpp. O `king` e o `king-server` exigem `--model` ou `KING_MODEL`.
@@ -419,8 +420,12 @@ prioridade: flag > variável de ambiente > arquivo.
   `thinking_budget_tokens`, `return_progress` (`prompt_progress` a cada bloco do prefill, de 1024 ou 2048 tokens ou menos, ver [Contexto longo](#contexto-longo)) e
   `timings_per_token`; os samplers que o King não tem (`dry_*`, `xtc_*`, `typ_p`, `samplers`, ...) são ignorados.
 - Especulativo (`KING_SPEC=1`): o passo verifica [último, d1 .. dk] numa chamada do King Engine e aceita o maior prefixo
-  igual ao que o T = 1 daria; greedy e sampling dão os mesmos tokens que sem ele (cada coluna sorteia com o uniforme que
-  o T = 1 usaria e a penalidade sobre o histórico com os rascunhos). Parar no meio do bloco (stop, `stop`, `max_tokens`,
+  igual ao que o T = 1 daria (cada coluna sorteia com o uniforme que o T = 1 usaria e a penalidade sobre o histórico com os
+  rascunhos). A partir de T = 5 colunas (T = 4 com contexto de 8k, T = 3 com 16k) a verificação roda fora do King Engine, em
+  kernels de várias colunas (`QR_VPATH`): as contas em int8 não são as do passo T = 1, então o token pode sair diferente do que
+  sairia sem especulativo, quase sempre num quase-empate do argmax (medido: ~1 % das posições troca com diferença de 0,5 ou
+  mais nos logits, o mesmo que entre os outros caminhos int8 do King); `QR_VERIFY_EXACT=1`
+  deixa greedy e sampling idênticos ao T = 1. Parar no meio do bloco (stop, `stop`, `max_tokens`,
   orçamento de raciocínio) fecha a verificação no token da parada. Com KV q4_0 só vale acima da posição 2048.
 - A política escolhe, a cada passo, entre lookup, DFlash2 e T = 1 pelo custo medido online (V(1) e V(T)). Para o
   DFlash2 ela escolhe k de 0 a 3 pela probabilidade do top-1 de cada token rascunhado, com a aceitação por faixa

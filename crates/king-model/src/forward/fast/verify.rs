@@ -1,4 +1,4 @@
-//! Verificacao de T = 2..8 colunas fora do S6 (Fase V, frente V1; docs/fase-v/v1-esqueleto.md). `QR_VPATH=1` faz
+//! Verificacao de T = 2..8 colunas fora do S6 (Fase V, frente V1; docs/fase-v/v1-esqueleto.md). `QR_VPATH=1` (o padrao) faz
 //! `Model::verify` (s6.rs) trocar o `s6_run{T}` por uma sequencia de kernels de varias colunas, camada a camada, e o S6
 //! continua sendo o passo T = 1 sobre o mesmo estado.
 //!
@@ -27,10 +27,10 @@ use king_cuda::{DevBuf, Module};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
-/// Seleciona o caminho novo? `QR_VPATH=1` (padrao desligado ate a V2).
+/// Seleciona o caminho novo? Padrao 1 (a politica abaixo); `QR_VPATH=0` deixa toda verificacao no S6, `2` forca o novo.
 fn vpath_env() -> u8 {
     static F: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *F.get_or_init(|| match std::env::var("QR_VPATH").as_deref() { Ok("1") => 1, Ok("2") => 2, _ => 0 })
+    *F.get_or_init(|| match std::env::var("QR_VPATH").as_deref() { Ok("0") => 0, Ok("2") => 2, _ => 1 })
 }
 
 /// Politica de `QR_VPATH=1`: o caminho novo tem custo fixo alto, so ganha do S6 em larguras grandes (medido q4_0, ms:

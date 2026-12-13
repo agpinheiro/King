@@ -16,10 +16,11 @@ import time
 
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1].isdigit() else 8090
 ARGS = [a for a in sys.argv[1:] if not a.isdigit()]
-# KING_CHECK_TOL=1: servidor com a verificacao fora do S6 (QR_VPATH=1, nao e bit a bit): duas execucoes do mesmo pedido podem
+# Tolerante por padrao: a verificacao fora do S6 (QR_VPATH=1, o padrao do server) nao e bit a bit e duas execucoes do mesmo pedido podem
 # divergir num empate de argmax. Criterio: o prefixo comum cobre >= 12 caracteres e >= 25 % do menor dos textos (sem
-# QR_VERIFY_EXACT=1; com ele a conferencia e a exata de sempre). Contagem de tokens da saida deixa de ser conferida.
-TOL = os.environ.get("KING_CHECK_TOL") == "1"
+# QR_VERIFY_EXACT=1 ou QR_VPATH=0 no server, use KING_CHECK_TOL=0: a conferencia exata de sempre). Contagem de tokens da
+# saida so e conferida no modo exato.
+TOL = os.environ.get("KING_CHECK_TOL", "1") != "0"
 
 
 def same(a, b):

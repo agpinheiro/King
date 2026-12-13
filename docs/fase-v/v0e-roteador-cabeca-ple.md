@@ -107,3 +107,64 @@ QR_HEAD_DUMP=logs/hx.bin $G target/release/examples/king.exe --prompt logs/p.txt
 VE_X=logs/hx.bin $G target/release/examples/v0e_bench.exe head > logs/v0e_head.txt                           # VE_ROWS=150000 por padrao
 $G target/release/examples/v0e_bench.exe ple    > logs/v0e_ple.txt
 ```
+
+## Rodada 2 (refino de 5 bits, 2 passadas, x do roteador na smem)
+
+Resultado: **soma em m = 8 = 0,380 + 1,057 + 0,058 = 1,50 ms; o portao (1,2 ms) continua sem passar**, e as duas metas parciais
+(cabeca <= 0,6 ms, roteador <= 0,35 ms) tambem nao. O que fechou: a lista nunca mais estoura.
+
+### Cabeca (m = 8, vocabulario inteiro por extrapolacao x1,655; tempo medio sobre os 8 blocos de 8 colunas reais, nao so o primeiro)
+
+Passa a ser 5 etapas: A triagem de 4 bits, B lista (S + B >= L), **B2 refino de 5 bits** (`v0e_ref_n*`: S5 = S + corr com o plano m1,
+cota 0,5 em vez de 1,5; L2 = max (S5 - B5) por atomicMax), **B3 lista final** (`v0e_cand2_n*`), C Q6_K exato (`v0e_exact_n*`). VH_CAP = 262144
+(>= nrows: a lista nao estoura por construcao). O refino le so ~280 B por linha candidata (m1 + escalas), contra 1680 B do Q6_K.
+
+| config | lista 4 bits (media) | lista final (media / max) | estouro | A (fatia) | ate B3 | total medio (fatia) | **total, vocab inteiro** |
+|---|---|---|---|---|---|---|---|
+| dois termos, 1 passada, refino (`d2r`, padrao) | 6894 | 5 / 32 | **0 de 64** | 547 us | 572 us | 639 us | **1,057 ms** |
+| dois termos, sem refino (`d2n`) | 6894 | 6894 / 83640 | 0 (cap alto) | 547 | 569 | 704 | 1,165 ms |
+| um termo int8, refino (`d1r`) | 39059 | 58 / 873 | 0 | 370 | 618 | 700 | 1,158 ms |
+| dois termos, 2 passadas de 4 colunas (`d2p`) | 6894 | 5 / 32 | 0 | 674 | 708 | 758 | 1,255 ms |
+
+Para m = 1 / 2 / 4 (`d2r`): 0,377 / 0,416 / 0,637 ms. Numerica: argmax igual ao T = 1 em 64/64 colunas, logit igual ao bit em 58/64
+(mesmas 6 de antes, diferenca de ULP). A lista final de mediana 5 (max 32) confirma a media de 1818 do S6 como ordem de grandeza (a fatia tem
+0,6 do vocabulario).
+
+Leituras:
+- O refino faz o que o S6 faz: tira ~7000 candidatas para ~5 e zera os estouros. Mas candidatas nunca foram o gargalo: a exata em si e barata,
+  e o refino ganha so ~0,11 ms (d2n -> d2r) e a garantia de nao estourar.
+- **O custo e a triagem A, que em m = 8 e de computacao (320 GB/s do plano, piso 840)**: por (grupo de 16, coluna) cada lane faz 8 dp4a
+  (dois termos) e 3 leituras de smem de 16 B. Um termo int8 deixa a triagem 33 % mais rapida (370 us), mas a cota 245 xd (x com outliers) enche a
+  lista (39 mil) e o refino, que herda o erro de quantizacao do x, nao a recupera: perde no total. Duas passadas de 4 colunas leem o plano
+  duas vezes e o A de 4 colunas ja nao e de banda (337 us cada): pior.
+- O que sobra para a V2 / proxima rodada: reduzir o custo por (grupo, coluna) da triagem, que e o unico item que importa (A = 547 de 639 us). Candidatos:
+  processar 2 tiles por leitura de x da smem (divide as 3 leituras por tile; precisa de registradores, hoje 120), ou trocar dp4a por mma
+  m16n8k16 s8 (8 colunas = n8 de graca; a escala d sc por grupo exige um acumulador por g16).
+
+### Roteador (x na smem)
+
+`v0e_routes_n*_w*` (`V0e::route_s`): o x de todas as colunas vai uma vez para a smem do bloco, uma linha por warp, `nw` warps por bloco, e o top-8 se
+reparte entre os warps.
+
+| m | rpw 1 (antes) | smem nw = 4 | smem nw = 8 | smem nw = 16 |
+|---|------|------|------|------|
+| 1 | 5,86 us | 6,07 | 6,16 | 6,36 |
+| 2 | 6,56 | 6,78 | 6,36 | 6,64 |
+| 4 | 7,89 | 7,90 | 6,99 | 7,59 |
+| 8 | 12,59 us (0,503 ms) | 11,57 | **9,50 us (0,380 ms)** | 10,85 |
+
+Melhor: nw = 8 (0,380 ms em m = 8; 0,247 / 0,255 / 0,279 ms em m = 1 / 2 / 4, igual ao antes em m <= 2). Numerica igual (ids iguais, max|dw| 1,6e-7).
+Falta 0,03 ms para a meta de 0,35 ms: o resto e latencia (carga de 64 KB de x por bloco antes da primeira FMA e a cauda do ultimo bloco).
+
+### Soma em m = 8
+
+| peca | antes | rodada 2 |
+|---|---|---|
+| roteador | 0,505 | 0,380 |
+| cabeca | 0,979 | 1,057 (medida honesta: media dos 8 blocos; a de antes media so o primeiro bloco, de listas pequenas) |
+| PLE | 0,058 | 0,058 |
+| soma | 1,54 | **1,50** |
+
+Reproduzir a cabeca: `VE_CFG=d2r|d1r|d2p|d2n VE_X=logs/hx.bin ... v0e_bench.exe head`; o roteador mede as variantes smem (`rpw` 104, 108, 116 na tabela do bench).
+Assinatura nova: `VHead::run(s, m, m4, m1, mw, x, sx, stages)` (m1 = plano do 5o bit de `hs_build`; stages 1 A, 2 + lista, 3 + refino e lista final, 4 tudo);
+campos `two_term`, `two_pass`, `refine`; `n` tem 16 inteiros: [0..8) lista final, [8..16) lista de 4 bits.

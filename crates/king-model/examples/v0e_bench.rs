@@ -20,6 +20,11 @@ fn rng(seed: u64) -> impl FnMut() -> f32 {
 /// ~gaussiano (soma de 3 uniformes, desvio ~1)
 fn xvec(n: usize, seed: u64) -> Vec<f32> { let mut r = rng(seed); (0..n).map(|_| (r() + r() + r()) * 1.0).collect() }
 
+/// k < 100: `route` com k linhas por warp; k = 100 + nw: `route_s` (x na smem, nw warps por bloco)
+#[allow(clippy::too_many_arguments)]
+fn rt(v: &V0e, s: &Stream, m: usize, k: usize, w: u64, wg: u64, x: u64, sx: usize, lg: u64, ids: u64, wts: u64, sgate: u64, done: u64) -> king_cuda::Result<()> {
+    if k >= 100 { v.route_s(s, m, k - 100, w, wg, x, sx, lg, ids, wts, sgate, done) } else { v.route(s, m, k, w, wg, x, sx, lg, ids, wts, sgate, done) }
+}
 fn time_graph(s: &Stream, g: &Graph) -> f64 {
     let t0 = std::time::Instant::now();
     while t0.elapsed().as_millis() < 300 { for _ in 0..8 { g.launch(s).unwrap(); } s.sync().unwrap(); }
@@ -64,7 +69,7 @@ fn route(gg: &Gguf, s: &Stream, v: &V0e) {
         let (d, _, _) = raw(gg, &format!("blk.{il}.ffn_gate_inp_shexp.weight"));
         let wg = f32s(d);
         for m in MS {
-            v.route(s, m, 2, ws[il].ptr, wgs[il].ptr, xb.ptr, 2048, lg.ptr, ids.ptr, wts.ptr, sg.ptr, done.ptr).unwrap();
+            rt(v, s, m, 108, ws[il].ptr, wgs[il].ptr, xb.ptr, 2048, lg.ptr, ids.ptr, wts.ptr, sg.ptr, done.ptr).unwrap();
             s.sync().unwrap();
             let mut gi = vec![0i32; 64]; s.copy_dtoh(&mut gi, &ids).unwrap();
             let gw = download(s, &wts, 64).unwrap(); let gs = download(s, &sg, 64).unwrap();
@@ -87,9 +92,9 @@ fn route(gg: &Gguf, s: &Stream, v: &V0e) {
     println!("{:>4} {:>6} {:>12} {:>14} {:>8}", "m", "rpw", "us/camada", "ms/40 camadas", "GB/s");
     let only = std::env::var("VE_RPW").ok().and_then(|v| v.parse::<usize>().ok());
     for m in MS {
-        for rpw in [1usize, 2, 4] {
+        for rpw in [1usize, 108, 116] {
             if only.is_some_and(|o| o != rpw) { continue; }
-            let g = capture(s, || { for il in 0..nl { v.route(s, m, rpw, ws[il].ptr, wgs[il].ptr, xb.ptr, 2048, lg.ptr, ids.ptr, wts.ptr, sg.ptr, done.ptr).unwrap(); } });
+            let g = capture(s, || { for il in 0..nl { rt(v, s, m, rpw, ws[il].ptr, wgs[il].ptr, xb.ptr, 2048, lg.ptr, ids.ptr, wts.ptr, sg.ptr, done.ptr).unwrap(); } });
             let us = time_graph(s, &g) / nl as f64;
             println!("{m:>4} {rpw:>6} {us:>12.2} {:>14.3} {:>8.0}", us * 40.0 / 1000.0, bytes as f64 / us / 1e3);
         }
@@ -122,7 +127,6 @@ fn head(gg: &Gguf, s: &Stream, v: &V0e) {
     s.sync().unwrap();
     println!("== cabeca triada greedy: {rows} linhas de 248320, Q6_K {:.0} MiB + plano 4 bits {:.0} MiB", packed.len() as f64 / 1048576.0, (nt * 4672) as f64 / 1048576.0);
     let nsm = 82;
-    let hd = v.head(nt, nsm).unwrap();
     let ns = 64usize;
     let (xall, real) = xs_head(ns);
     let ns = xall.len() / 2048;
@@ -140,34 +144,53 @@ fn head(gg: &Gguf, s: &Stream, v: &V0e) {
         refs.push((best, y[best], second));
         if c < 4 { reflog.push(y); }
     }
-    println!("{:>3} {:>9} {:>10} {:>9} {:>9} {:>8}   {:>6} {:>9} {:>9}", "m", "argmax ok", "logit =bits", "cand med", "cand max", "estouro", "A us", "A+B us", "total us");
-    for m in MS {
-        // numerica: ns/m blocos de m colunas
-        let (mut ok, mut tot, mut bits, mut sum, mut mx, mut over) = (0, 0, 0, 0usize, 0usize, 0);
-        let mut c0 = 0;
-        while c0 + m <= ns {
-            hd.run(s, m, m4.ptr, mw.ptr, xb.ptr + (c0 * 8192) as u64, 2048, 3).unwrap();
-            s.sync().unwrap();
-            let mut id = vec![0i32; 8]; s.copy_dtoh(&mut id, &hd.id).unwrap();
-            let val = download(s, &hd.val, 8).unwrap();
-            let mut n = vec![0i32; 8]; s.copy_dtoh(&mut n, &hd.n).unwrap();
-            for c in 0..m {
-                tot += 1;
-                let r = refs[c0 + c];
-                if id[c] as usize == r.0 { ok += 1; }
-                if val[c].to_bits() == r.1.to_bits() { bits += 1; }
-                sum += n[c] as usize; mx = mx.max(n[c] as usize); if n[c] > 32768 { over += 1; }
+    // variantes (VE_CFG): "d2r" = dois termos int8, uma passada, com refino de 5 bits (padrao); "d1r" = um termo; "d2p" = duas passadas de 4 colunas;
+    // "d2n" = sem refino. m = 8 primeiro; as outras m so na variante padrao.
+    let cfgs: Vec<String> = std::env::var("VE_CFG").map(|v| v.split(',').map(String::from).collect()).unwrap_or(vec!["d2r".into()]);
+    println!("{:>5} {:>3} {:>9} {:>10} {:>9} {:>9} {:>7} {:>9}   {:>6} {:>8} {:>9} {:>9} {:>9}", "cfg", "m", "argmax ok", "logit =bits", "lista4 med", "final med", "final max", "estouro", "A us", "A+B us", "ate B3 us", "total us", "total max");
+    for cfg in &cfgs {
+        let mut hd = v.head(nt, nsm).unwrap();
+        hd.two_term = cfg.starts_with("d2");
+        hd.two_pass = cfg.contains('p');
+        hd.refine = !cfg.contains('n');
+        let ms: Vec<usize> = if cfgs.len() == 1 && cfg == "d2r" { vec![8, 4, 2, 1] } else { vec![8] };
+        for m in ms {
+            let (mut ok, mut tot, mut bits, mut s1, mut sf, mut mx) = (0, 0, 0, 0usize, 0usize, 0usize);
+            let mut over = 0;
+            let nbk = ns / m;
+            let (mut tsum, mut tmax) = (0f64, 0f64);
+            for bk in 0..nbk {
+                let c0 = bk * m;
+                hd.run(s, m, m4.ptr, m1.ptr, mw.ptr, xb.ptr + (c0 * 8192) as u64, 2048, 4).unwrap();
+                s.sync().unwrap();
+                let mut id = vec![0i32; 8]; s.copy_dtoh(&mut id, &hd.id).unwrap();
+                let val = download(s, &hd.val, 8).unwrap();
+                let mut n = vec![0i32; 16]; s.copy_dtoh(&mut n, &hd.n).unwrap();
+                for c in 0..m {
+                    tot += 1;
+                    let r = refs[c0 + c];
+                    if id[c] as usize == r.0 { ok += 1; }
+                    if val[c].to_bits() == r.1.to_bits() { bits += 1; }
+                    sf += n[c] as usize; s1 += n[8 + c] as usize; mx = mx.max(n[c] as usize); if n[8 + c] as usize >= 262144 { over += 1; }
+                }
+                // tempo da cadeia inteira neste bloco de colunas (a media sobre os blocos e a que vale: as listas variam muito com o passo)
+                if bk < 8 || nbk <= 16 {
+                    let g4 = capture(s, || { hd.run(s, m, m4.ptr, m1.ptr, mw.ptr, xb.ptr + (c0 * 8192) as u64, 2048, 4).unwrap(); });
+                    let t = time_graph(s, &g4);
+                    tsum += t; tmax = tmax.max(t);
+                }
             }
-            c0 += m;
+            let nt_blocks = nbk.min(if nbk <= 16 { nbk } else { 8 }) as f64;
+            let g1 = capture(s, || { hd.run(s, m, m4.ptr, m1.ptr, mw.ptr, xb.ptr, 2048, 1).unwrap(); });
+            let g2 = capture(s, || { hd.run(s, m, m4.ptr, m1.ptr, mw.ptr, xb.ptr, 2048, 2).unwrap(); });
+            let g3 = capture(s, || { hd.run(s, m, m4.ptr, m1.ptr, mw.ptr, xb.ptr, 2048, 3).unwrap(); });
+            let (t1, t2, t3) = (time_graph(s, &g1), time_graph(s, &g2), time_graph(s, &g3));
+            let f = 248320.0 / rows as f64;
+            println!("{cfg:>5} {m:>3} {:>9} {:>10} {:>9.0} {:>9.0} {mx:>7} {over:>9}   {t1:>6.0} {t2:>8.0} {t3:>9.0} {:>9.0} {tmax:>9.0}",
+                format!("{ok}/{tot}"), format!("{bits}/{tot}"), s1 as f64 / tot as f64, sf as f64 / tot as f64, tsum / nt_blocks);
+            println!("        extrapolado a 248320 linhas (x{f:.3}): A {:.0} us, ate B3 {:.0} us, total medio {:.0} us = {:.3} ms; bytes do plano {:.0} GB/s na triagem",
+                t1 * f, t3 * f, tsum / nt_blocks * f, tsum / nt_blocks * f / 1000.0, (nt * 4672) as f64 / t1 / 1e3);
         }
-        let g1 = capture(s, || { hd.run(s, m, m4.ptr, mw.ptr, xb.ptr, 2048, 1).unwrap(); });
-        let g2 = capture(s, || { hd.run(s, m, m4.ptr, mw.ptr, xb.ptr, 2048, 2).unwrap(); });
-        let g3 = capture(s, || { hd.run(s, m, m4.ptr, mw.ptr, xb.ptr, 2048, 3).unwrap(); });
-        let (t1, t2, t3) = (time_graph(s, &g1), time_graph(s, &g2), time_graph(s, &g3));
-        println!("{m:>3} {:>9} {:>10} {:>9.0} {:>9} {over:>8}   {t1:>6.0} {t2:>9.0} {t3:>9.0}", format!("{ok}/{tot}"), format!("{bits}/{tot}"), sum as f64 / tot as f64, mx);
-        let f = 248320.0 / rows as f64;
-        println!("      extrapolado a 248320 linhas (x{f:.3}): A {:.0} us, A+B {:.0} us, total {:.0} us = {:.3} ms ; bytes do plano {:.0} GB/s na triagem",
-            t1 * f, t2 * f, t3 * f, t3 * f / 1000.0, (nt * 4672) as f64 / t1 / 1e3);
     }
     println!("piso do plano de 4 bits na cabeca inteira: {:.0} us; Q6_K inteiro {:.0} us ({})", 248320.0 / 4.0 * 4672.0 / (CEIL * 1e3), 248320.0 / 4.0 * 6720.0 / (CEIL * 1e3), if real { "x reais" } else { "x sintetico" });
     let _ = reflog;

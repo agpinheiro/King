@@ -27,10 +27,14 @@ const CLMAX: usize = 4 * 512 + 4;
 const TS: usize = 32;
 const ATTN_SMEM: usize = (2 * 32 * 257 + 8 * 256) * 4;
 /// pf_fa (prefill.cu): warps por bloco (pares de tokens) e smem dinamica por warp (FA_WARPS, FA_WSMEM).
-const FA_WARPS: usize = 2;
+const FA_WARPS: usize = 1;
 const FA_SMEM: usize = FA_WARPS * 2 * 16 * 264 * 2;
 /// Atencao do prefill com tensor cores (`pf_fa`)? `QR_PF_FA=0` volta ao `pf_attn` escalar.
 /// PLE (key/value) e projecao do indexer como GEMM f32 (`pf_sgemm_bf16`)? `QR_PF_GEMM=0` volta aos matvec por token.
+/// Scores do indexer QSA com uma lane por pool (`pf_ix_score_t`, bit a bit igual)? `QR_PF_IXS=0` volta ao `pf_ix_score`.
+fn ixs_on() -> bool { std::env::var("QR_PF_IXS").map_or(true, |v| v != "0") }
+/// q4_0 do KV dequantizado em half2 no `pf_fa` (bit a bit igual)? `QR_PF_Q4H=0` volta a conta em f32 (bit 8 do kvm).
+fn q4h_on() -> bool { std::env::var("QR_PF_Q4H").map_or(true, |v| v != "0") }
 fn gemm_on() -> bool { std::env::var("QR_PF_GEMM").map_or(true, |v| v != "0") }
 fn fa_on() -> bool { std::env::var("QR_PF_FA").map_or(true, |v| v != "0") }
 /// `pf_fa` com um token so (listas do QSA, par misto, token impar) na conta transposta (`fa_one`, 32 mma por tile)?
@@ -52,7 +56,7 @@ const LEND_MIN: usize = 2048;
 const NCAT: usize = 10;
 const CATS: [&str; NCAT] = ["hc (mix/norm/post)", "densos (gemv_t)", "GDN recorrencia", "atencao", "indexer QSA", "roteador", "experts", "shared", "PLE", "cabeca/logits"];
 
-pub(super) struct PfK { _m: Module, proj: Function, qk: Function, pool: Function, ring: Function, pool_d: Function, ring_d: Function, score: Function, select: Function, attn: Function, fa: Function,
+pub(super) struct PfK { _m: Module, proj: Function, qk: Function, pool: Function, ring: Function, pool_d: Function, ring_d: Function, score: Function, score_t: Function, select: Function, attn: Function, fa: Function,
     vis_put: Function, group: Function, gather: Function, scatter: Function, sgemm: Function, sgemm_bf: Function, mq: Option<Mmq>,
     /// As duas entradas de bloco do host (`PfIn`), guardadas entre prefills: fixar a memoria custa caro.
     inb: Cell<Option<Box<[PfIn; 2]>>> }
@@ -81,7 +85,7 @@ impl PfK {
         let attn = f("pf_attn")?;
         attn.set_max_dynamic_smem(ATTN_SMEM as u32).map_err(e)?;
         let mq = if mmq_on() { Some(Mmq::new(nsm).map_err(e)?) } else { None };
-        Ok(Self { mq, inb: Cell::new(None), vis_put: f("pf_vis_put")?, fa: f("pf_fa")?, sgemm: f("pf_sgemm_nt")?, sgemm_bf: f("pf_sgemm_bf16")?, group: f("pf_moe_group")?, gather: f("pf_moe_gather")?, scatter: f("pf_moe_scatter")?, proj: f("pf_ix_proj")?, qk: f("pf_ix_qk")?, pool: f("pf_ix_pool")?, ring: f("pf_ix_ring")?, pool_d: f("pf_ix_pool_d")?, ring_d: f("pf_ix_ring_d")?, score: f("pf_ix_score")?, select: f("pf_ix_select")?, attn, _m: m })
+        Ok(Self { mq, inb: Cell::new(None), vis_put: f("pf_vis_put")?, fa: f("pf_fa")?, sgemm: f("pf_sgemm_nt")?, sgemm_bf: f("pf_sgemm_bf16")?, group: f("pf_moe_group")?, gather: f("pf_moe_gather")?, scatter: f("pf_moe_scatter")?, proj: f("pf_ix_proj")?, qk: f("pf_ix_qk")?, pool: f("pf_ix_pool")?, ring: f("pf_ix_ring")?, pool_d: f("pf_ix_pool_d")?, ring_d: f("pf_ix_ring_d")?, score: f("pf_ix_score")?, score_t: f("pf_ix_score_t")?, select: f("pf_ix_select")?, attn, _m: m })
     }
 }
 
@@ -92,9 +96,9 @@ const MMQ_KMAX: usize = R_LEN;
 const MMQ_TMP: usize = 4 << 20;
 /// Colunas por tile de expert no MMQ (largura J dos kernels IQ4_XS/Q4_K): ~2x a media de pares por expert, de 16 a 64.
 /// O custo de um tile e quase todo a conversao do peso para int8 na smem, entao colunas vazias saem baratas e o que
-/// conta e um tile por expert; J = 128 ja perde nos mma. `QR_MOE_G` = 16, 32, 64 ou 128 fixa.
+/// conta e um tile por expert; J = 128 perde nos mma com 1024 colunas no bloco, mas com 2048 e 4096 (64 e 128 pares por expert) ganha ~2 %. `QR_MOE_G` = 16, 32, 64 ou 128 fixa.
 fn moe_g(npair: usize) -> usize {
-    let auto = match npair / N_EXPERT { 0..=8 => 16, 9..=16 => 32, _ => 64 };
+    let auto = match npair / N_EXPERT { 0..=8 => 16, 9..=16 => 32, 17..=47 => 64, _ => 128 };
     std::env::var("QR_MOE_G").ok().and_then(|v| v.parse().ok()).filter(|g| matches!(g, 16 | 32 | 64 | 128)).unwrap_or(auto)
 }
 
@@ -628,7 +632,7 @@ impl<'g> Model<'g> {
                     self.attn.decode_t(s, qrb, w.big.ptr, kv, w.pos.ptr, bo, by, t).map_err(e)?;
                 } else {
                     let (mut q, mut x, mut kc, mut vc, mut mc, mut pp, mut clp, mut nclp) = (qrb, w.big.ptr, kv.k.ptr, kv.v.ptr, kv.max_ctx as u32, w.pos.ptr, cl, ncl);
-                    let (mut sc, mut kvm, mut pg, mut gt) = (1.0f32 / 16.0, kv.kvm() | if fa1_on() { 0 } else { 4 }, bo, by);
+                    let (mut sc, mut kvm, mut pg, mut gt) = (1.0f32 / 16.0, kv.kvm() | if fa1_on() { 0 } else { 4 } | if q4h_on() { 0 } else { 8 }, bo, by);
                     if let (Some(vk), true) = (fw.vk.get().filter(|v| v.on() && std::env::var("QR_V_ATTN").map_or(true, |x| x != "0")), cl != 0 && (kv.kvm() & 3) == 3) {
                         vk.attn(s, qrb, w.big.ptr, kv.k.ptr, kv.v.ptr, kv.max_ctx as u32, w.pos.ptr, cl, ncl, by, t)?;
                     } else if fa_on() {
@@ -826,8 +830,12 @@ impl<'g> Model<'g> {
             let maxnv = (pos0 + g0 + tg) >> 2;
             // SAFETY: idem.
             unsafe {
-                let (mut e0, mut e1, mut e2, mut e3, mut e4) = (Ws::at(qi, g0 * 512), st, Ws::at(&w.pos, g0), sc.ptr, *scs as i32);
-                s.launch(k.score, Launch { grid: (maxnv.div_ceil(64) as u32, tg as u32, 1), block: (256, 1, 1), smem: 0 }, &mut [arg!(e0), arg!(e1), arg!(e2), arg!(e3), arg!(e4)]).map_err(e)?;
+                let (mut e0, mut e1, mut e2, mut e3, mut e4, mut e5) = (Ws::at(qi, g0 * 512), st, Ws::at(&w.pos, g0), sc.ptr, *scs as i32, tg as i32);
+                if ixs_on() {
+                    s.launch(k.score_t, Launch { grid: (maxnv.div_ceil(128) as u32, tg.div_ceil(8) as u32, 1), block: (128, 1, 1), smem: 0 }, &mut [arg!(e0), arg!(e1), arg!(e2), arg!(e3), arg!(e4), arg!(e5)]).map_err(e)?;
+                } else {
+                    s.launch(k.score, Launch { grid: (maxnv.div_ceil(64) as u32, tg as u32, 1), block: (256, 1, 1), smem: 0 }, &mut [arg!(e0), arg!(e1), arg!(e2), arg!(e3), arg!(e4)]).map_err(e)?;
+                }
                 let (mut f0, mut f1, mut f2, mut f3, mut f4) = (sc.ptr, *scs as i32, Ws::at(&w.pos, g0), Ws::at(cl, g0 * CLMAX), Ws::at(ncl, g0));
                 s.launch(k.select, Launch { grid: (tg as u32, 1, 1), block: (512, 1, 1), smem: 0 }, &mut [arg!(f0), arg!(f1), arg!(f2), arg!(f3), arg!(f4)]).map_err(e)?;
             }
@@ -986,7 +994,7 @@ mod tests {
             // V do q4: a ordem invertida embaralha nibbles e escalas; as escalas precisam continuar finitas
             if kvm != 0 { let mut v = q4kv.clone(); v[..N_KV * max_ctx * 128].reverse(); s.copy_htod(&vc, &v).unwrap(); }
             // pf_attn; pf_fa (token so no fa_one); pf_fa com o bit 4 (token so no fa_pair)
-            let outs: Vec<Vec<f32>> = [None, Some(0), Some(4)].iter().map(|&fa_bits| {
+            let outs: Vec<Vec<f32>> = [None, Some(0), Some(4), Some(8)].iter().map(|&fa_bits| {
                 let (pg, gt) = (DevBuf::new(t * 4096 * 4).unwrap(), DevBuf::new(t * 4096 * 4).unwrap());
                 let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5) = (dq.ptr, dqkv.ptr, kc.ptr, vc.ptr, max_ctx as u32, dpos.ptr);
                 let (mut a6, mut a7, mut a8, mut a9, mut a10, mut a11, mut a12) =
@@ -1005,12 +1013,46 @@ mod tests {
                 v
             }).collect();
             let scale = outs[0].iter().fold(0f32, |a, b| a.max(b.abs()));
+            // dequantizacao half2 do q4_0 igual bit a bit a antiga (bit 8)
+            assert!(outs[1].iter().zip(&outs[3]).all(|(a, b)| a.to_bits() == b.to_bits()), "pf_fa kvm {kvm}: q4 em half2 difere do f32");
             for (k, name) in [(1, "fa_one"), (2, "fa_pair")] {
                 let (mx, cs) = compare(&outs[k], &outs[0]);
                 eprintln!("pf_fa ({name}) kvm {kvm} listas {lists}: cos {cs:.7} max|d| {mx:.3e} (max {scale:.3})");
                 assert!(cs > 0.99999 && mx < 1e-2 * scale, "pf_fa ({name}) kvm {kvm}: cos {cs} max {mx}");
             }
         }
+    }
+
+    /// `pf_ix_score_t` (uma lane por pool) bit a bit igual ao `pf_ix_score` (um warp por pool). Sem modelo.
+    #[test]
+    fn pf_ix_score_t_matches() {
+        let _d = Device::new().unwrap();
+        let s = Stream::new().unwrap();
+        let m = Module::load(king_cuda::cubin::PREFILL).unwrap();
+        let (a, b) = (m.function("pf_ix_score").unwrap(), m.function("pf_ix_score_t").unwrap());
+        let mut r = Rng(0x9e37_79b9);
+        let (tg, pos0, scs) = (21usize, 5000usize, 1600usize);
+        let qi: Vec<f32> = (0..tg * 512).map(|_| r.f() * 2.0).collect();
+        let pos: Vec<u32> = (0..tg).map(|i| (pos0 + i * 3) as u32).collect();
+        // anel: 512 floats de estado, depois os pools em f16 [j][128]
+        let npool = 1500usize;
+        let mut ring = vec![0u32; 512 + npool * 64];
+        for w in ring[512..].iter_mut() { *w = (half_bits(r.f()) as u32) | ((half_bits(r.f()) as u32) << 16); }
+        let (dq, dpos, dring) = (upload(&s, &qi).unwrap(), upload(&s, &pos).unwrap(), upload(&s, &ring).unwrap());
+        let maxnv = (pos0 + 3 * tg + 1) >> 2;
+        let outs: Vec<Vec<u32>> = [0, 1].iter().map(|&v| {
+            let sc = DevBuf::new(tg * scs * 4).unwrap();
+            s.copy_htod(&sc, &vec![0u32; tg * scs]).unwrap();
+            let (mut e0, mut e1, mut e2, mut e3, mut e4, mut e5) = (dq.ptr, dring.ptr, dpos.ptr, sc.ptr, scs as i32, tg as i32);
+            unsafe {
+                if v == 0 { s.launch(a, Launch { grid: (maxnv.div_ceil(64) as u32, tg as u32, 1), block: (256, 1, 1), smem: 0 }, &mut [arg!(e0), arg!(e1), arg!(e2), arg!(e3), arg!(e4)]).unwrap(); }
+                else { s.launch(b, Launch { grid: (maxnv.div_ceil(128) as u32, tg.div_ceil(8) as u32, 1), block: (128, 1, 1), smem: 0 }, &mut [arg!(e0), arg!(e1), arg!(e2), arg!(e3), arg!(e4), arg!(e5)]).unwrap(); }
+            }
+            download(&s, &sc, tg * scs).unwrap().into_iter().map(|f| f.to_bits()).collect()
+        }).collect();
+        let diff = outs[0].iter().zip(&outs[1]).filter(|(x, y)| x != y).count();
+        assert!(outs[0].iter().any(|&x| x != 0));
+        assert_eq!(diff, 0, "{diff} chaves diferentes de {}", outs[0].len());
     }
 
     /// f32 -> bits de f16 (arredondamento ao mais proximo; so valores normais pequenos, como no teste).

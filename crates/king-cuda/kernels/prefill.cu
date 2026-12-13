@@ -127,6 +127,51 @@ extern "C" __global__ void pf_ix_score(const float* qi, const float* ring, const
     }
 }
 
+// O mesmo pf_ix_score com uma lane por pool em vez de um warp por pool: a soma de 128 termos por cabeca (4 termos por lane,
+// depois a arvore de xor 16, 8, 4, 2, 1 do wsum) sai dos registradores, sem os 20 shuffles por par (pool, token), e cada
+// pool e lido uma vez para IXG tokens. Mesmas somas na mesma ordem: as chaves saem bit a bit iguais (teste no prefill.rs).
+// grid (ceil(maxnv / 128), ceil(tg / IXG)), 128 threads; qi, posp e SC apontam o primeiro token do grupo (tg tokens).
+#define IXG 8
+extern "C" __global__ void __launch_bounds__(128) pf_ix_score_t(const float* qi, const float* ring, const unsigned* posp, u32* SC, int scs, int tg) {
+    __shared__ __align__(16) float qs[IXG * 512];
+    const int j = blockIdx.x * 128 + threadIdx.x, t0 = blockIdx.y * IXG, ng = min(IXG, tg - t0);
+    for (int i = threadIdx.x; i < ng * 128; i += 128) ((float4*)qs)[i] = ((const float4*)(qi + (size_t)t0 * 512))[i];
+    __syncthreads();
+    if (j >= (((int)posp[t0 + ng - 1] + 1) >> 2)) return;
+    const uint4* kp = (const uint4*)((const __half*)(ring + 512) + (size_t)j * 128);
+    float k[128];
+#pragma unroll
+    for (int i = 0; i < 16; i++) {
+        const uint4 u = __ldcg(kp + i);
+        k[8 * i] = hlo(u.x); k[8 * i + 1] = hhi(u.x); k[8 * i + 2] = hlo(u.y); k[8 * i + 3] = hhi(u.y);
+        k[8 * i + 4] = hlo(u.z); k[8 * i + 5] = hhi(u.z); k[8 * i + 6] = hlo(u.w); k[8 * i + 7] = hhi(u.w);
+    }
+    for (int g = 0; g < ng; g++) {
+        const int nv = ((int)posp[t0 + g] + 1) >> 2;
+        if (nv <= IXK || j >= nv) continue;
+        float sc = 0.f;
+#pragma unroll
+        for (int h = 0; h < 4; h++) {
+            float p[32];
+#pragma unroll
+            for (int l = 0; l < 32; l++) {
+                const float4 q = *(const float4*)(qs + g * 512 + h * 128 + 4 * l);
+                p[l] = k[4 * l] * q.x + k[4 * l + 1] * q.y + k[4 * l + 2] * q.z + k[4 * l + 3] * q.w;
+            }
+#pragma unroll
+            for (int l = 0; l < 16; l++) p[l] += p[l + 16];
+#pragma unroll
+            for (int l = 0; l < 8; l++) p[l] += p[l + 8];
+#pragma unroll
+            for (int l = 0; l < 4; l++) p[l] += p[l + 4];
+            p[0] += p[2]; p[1] += p[3];
+            p[0] += p[1];
+            sc += fmaxf(p[0], 0.f);
+        }
+        SC[(size_t)(t0 + g) * scs + j] = __float_as_uint(sc * 0.08838834764831845f) & 0x7fffffffu;
+    }
+}
+
 #define NT 512
 #define NWP 16
 __device__ __forceinline__ int blk_scan_ex(int v, bool up, int* tmp, int wid, int lane) {
@@ -295,7 +340,7 @@ extern "C" __global__ void __launch_bounds__(256) pf_attn(const float* q, const 
 // repetido (lista da selecao QSA, ou par misto). Tiles de 16 celulas de K e V em f16 na smem do warp (q4_0 dequantizado na
 // carga), S = Q K^T e O += P V em registradores, softmax online. Mesmas entradas e saidas do pf_attn.
 // grid (NKV, ceil(ceil(T / 2) / FA_WARPS)), FA_WARPS * 32 threads, smem dinamica FA_WARPS * FA_WSMEM.
-#define FA_WARPS 2
+#define FA_WARPS 1
 #define FA_TC 16
 #define FA_KS 264                          // stride (halves) das linhas de K/V; 528 B: ldmatrix sem conflito de banco
 #define FA_WSMEM (2 * FA_TC * FA_KS * 2)   // K e V de um warp; tambem cabe a saida [16][264] f32
@@ -316,9 +361,18 @@ __device__ __forceinline__ void cp16(void* s, const void* g) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 16;" :: "r"((unsigned)__cvta_generic_to_shared(s)), "l"(g));
 }
 
-// Tile de FA_TC celulas de K e V em f16 na smem do warp: a linha r e a celula `myc` da lane r. q4_0 dequantizado na carga.
+// Dois valores (nibbles em x, bits 0-3 e 16-19; o resto zero) como half2 (n - 8) * d: 0x6400 | n = 1024 + n em f16, menos
+// 1032 sai n - 8 exato, e o produto em f16 e o arredondamento do produto exato, o mesmo da conta em f32 seguida de cvt.
+__device__ __forceinline__ unsigned q4h2(unsigned x, __half2 d2) {
+    const unsigned m = x | 0x64006400u;
+    const __half2 v = __hmul2(__hsub2(*(const __half2*)&m, __float2half2_rn(1032.f)), d2);
+    return *(const unsigned*)&v;
+}
+
+// Tile de FA_TC celulas de K e V em f16 na smem do warp: a linha r e a celula `myc` da lane r. q4_0 dequantizado na carga
+// (slow: a conta antiga em f32, `kvm` bit 8, para comparar).
 template <bool Q4>
-__device__ __forceinline__ void fa_tile(const void* kc, const void* vc, unsigned max_ctx, int kvh, int myc, __half* Ks, __half* Vs) {
+__device__ __forceinline__ void fa_tile(const void* kc, const void* vc, unsigned max_ctx, int kvh, int myc, __half* Ks, __half* Vs, bool slow) {
     const int lane = threadIdx.x & 31;
     if (!Q4) {
         const __half* K16 = (const __half*)kc + (size_t)kvh * max_ctx * HD;
@@ -340,13 +394,24 @@ __device__ __forceinline__ void fa_tile(const void* kc, const void* vc, unsigned
             for (int kv = 0; kv < 2; kv++) {
                 void* base = (void*)(kv ? vc : kc);
                 const uint4 nb = *(const uint4*)(kv_nib(base, max_ctx, kvh, cc) + 16 * b);
-                const float d = __half2float(kv_sc(base, max_ctx, kvh, cc)[b]);
+                const __half dh = kv_sc(base, max_ctx, kvh, cc)[b];
                 const unsigned w4[4] = {nb.x, nb.y, nb.z, nb.w};
                 unsigned lo[8], hi[8];
+                if (slow) {
+                    const float d = __half2float(dh);
 #pragma unroll
-                for (int i = 0; i < 4; i++) {
-                    lo[2 * i] = h2u(q4n(w4[i], 0) * d, q4n(w4[i], 8) * d); lo[2 * i + 1] = h2u(q4n(w4[i], 16) * d, q4n(w4[i], 24) * d);
-                    hi[2 * i] = h2u(q4n(w4[i], 4) * d, q4n(w4[i], 12) * d); hi[2 * i + 1] = h2u(q4n(w4[i], 20) * d, q4n(w4[i], 28) * d);
+                    for (int i = 0; i < 4; i++) {
+                        lo[2 * i] = h2u(q4n(w4[i], 0) * d, q4n(w4[i], 8) * d); lo[2 * i + 1] = h2u(q4n(w4[i], 16) * d, q4n(w4[i], 24) * d);
+                        hi[2 * i] = h2u(q4n(w4[i], 4) * d, q4n(w4[i], 12) * d); hi[2 * i + 1] = h2u(q4n(w4[i], 20) * d, q4n(w4[i], 28) * d);
+                    }
+                } else {
+                    const __half2 d2 = __half2half2(dh);
+#pragma unroll
+                    for (int i = 0; i < 4; i++) {
+                        const unsigned a = __byte_perm(w4[i], 0u, 0x4140), c = __byte_perm(w4[i], 0u, 0x4342);   // [b0 0 b1 0], [b2 0 b3 0]
+                        lo[2 * i] = q4h2(a & 0x000F000Fu, d2); lo[2 * i + 1] = q4h2(c & 0x000F000Fu, d2);
+                        hi[2 * i] = q4h2((a >> 4) & 0x000F000Fu, d2); hi[2 * i + 1] = q4h2((c >> 4) & 0x000F000Fu, d2);
+                    }
                 }
                 uint4* dst = (uint4*)((kv ? Vs : Ks) + r * FA_KS + 32 * b);
                 dst[0] = make_uint4(lo[0], lo[1], lo[2], lo[3]); dst[1] = make_uint4(lo[4], lo[5], lo[6], lo[7]);
@@ -386,7 +451,7 @@ __device__ __forceinline__ void fa_out(float* os, int nr, int ta, int tb, int kv
 // celula da coluna = cl ? cl[ci] : ci.
 template <bool Q4>
 __device__ __forceinline__ void fa_pair(const float* q, const float* qkv, const void* kc, const void* vc, unsigned max_ctx, int kvh,
-                                        int ta, int tb, int n, int la, int lb, const int* cl, float scale, bool vrot,
+                                        int ta, int tb, int n, int la, int lb, const int* cl, float scale, bool vrot, bool slow,
                                         __half* Ks, float* pregate, float* gated) {
     __half* Vs = Ks + FA_TC * FA_KS;
     const int lane = threadIdx.x & 31, g = lane >> 2, c = lane & 3;
@@ -411,7 +476,7 @@ __device__ __forceinline__ void fa_pair(const float* q, const float* qkv, const 
         // celula de cada linha do tile (colunas alem de n leem a celula 0: valores validos, mascarados abaixo)
         const int myc = lane < FA_TC && c0 + lane < n ? (cl ? cl[c0 + lane] : c0 + lane) : 0;
         __syncwarp();   // tile anterior consumido
-        fa_tile<Q4>(kc, vc, max_ctx, kvh, myc, Ks, Vs);
+        fa_tile<Q4>(kc, vc, max_ctx, kvh, myc, Ks, Vs, slow);
         __syncwarp();
         float s[2][4] = {};
 #pragma unroll
@@ -482,7 +547,7 @@ __device__ __forceinline__ unsigned movt(unsigned x) {
 // movmatrix: 32 mma por tile em vez de 64. n celulas; coluna ci vale se ci <= la; celula = cl ? cl[ci] : ci.
 template <bool Q4>
 __device__ __forceinline__ void fa_one(const float* q, const float* qkv, const void* kc, const void* vc, unsigned max_ctx, int kvh,
-                                       int t, int n, int la, const int* cl, float scale, bool vrot, __half* Ks, float* pregate, float* gated) {
+                                       int t, int n, int la, const int* cl, float scale, bool vrot, bool slow, __half* Ks, float* pregate, float* gated) {
     __half* Vs = Ks + FA_TC * FA_KS;
     const int lane = threadIdx.x & 31, g = lane >> 2, c = lane & 3;
     // Q^T como operando B (k = dimensao, n = cabeca g): os mesmos halves do qa do fa_pair
@@ -504,7 +569,7 @@ __device__ __forceinline__ void fa_one(const float* q, const float* qkv, const v
     for (int c0 = 0; c0 < n; c0 += FA_TC) {
         const int myc = lane < FA_TC && c0 + lane < n ? (cl ? cl[c0 + lane] : c0 + lane) : 0;
         __syncwarp();
-        fa_tile<Q4>(kc, vc, max_ctx, kvh, myc, Ks, Vs);
+        fa_tile<Q4>(kc, vc, max_ctx, kvh, myc, Ks, Vs, slow);
         __syncwarp();
         float s[4] = {};   // S^T: celulas c0 + g (0, 1) e c0 + g + 8 (2, 3), cabecas 2c (0, 2) e 2c + 1 (1, 3)
 #pragma unroll
@@ -569,13 +634,13 @@ extern "C" __global__ void __launch_bounds__(FA_WARPS * 32) pf_fa(const float* q
     __half* Ks = (__half*)(fsm + w * FA_WSMEM);
     const int t1 = t0 + 1 < T ? t0 + 1 : -1;
     const int n0 = ncl ? ncl[t0] : -1, n1 = t1 >= 0 && ncl ? ncl[t1] : -1;
-    const bool q4 = kvm & 1, vrot = kvm & 2, pair1 = kvm & 4;   // pair1: token so pelo fa_pair (as 8 linhas repetidas)
+    const bool q4 = kvm & 1, vrot = kvm & 2, pair1 = kvm & 4, slow = kvm & 8;   // pair1: token so pelo fa_pair (as 8 linhas repetidas)
     auto run = [&](int ta, int tb, int n, int la, int lb, const int* cl) {
         if (ta == tb && !pair1) {
-            if (q4) fa_one<true>(q, qkv, kc, vc, max_ctx, kvh, ta, n, la, cl, scale, vrot, Ks, pregate, gated);
-            else fa_one<false>(q, qkv, kc, vc, max_ctx, kvh, ta, n, la, cl, scale, vrot, Ks, pregate, gated);
-        } else if (q4) fa_pair<true>(q, qkv, kc, vc, max_ctx, kvh, ta, tb, n, la, lb, cl, scale, vrot, Ks, pregate, gated);
-        else fa_pair<false>(q, qkv, kc, vc, max_ctx, kvh, ta, tb, n, la, lb, cl, scale, vrot, Ks, pregate, gated);
+            if (q4) fa_one<true>(q, qkv, kc, vc, max_ctx, kvh, ta, n, la, cl, scale, vrot, slow, Ks, pregate, gated);
+            else fa_one<false>(q, qkv, kc, vc, max_ctx, kvh, ta, n, la, cl, scale, vrot, slow, Ks, pregate, gated);
+        } else if (q4) fa_pair<true>(q, qkv, kc, vc, max_ctx, kvh, ta, tb, n, la, lb, cl, scale, vrot, slow, Ks, pregate, gated);
+        else fa_pair<false>(q, qkv, kc, vc, max_ctx, kvh, ta, tb, n, la, lb, cl, scale, vrot, slow, Ks, pregate, gated);
     };
     auto one = [&](int t, int nc) {
         if (nc < 0) { const int p = (int)posp[t]; run(t, t, p + 1, p, p, nullptr); }

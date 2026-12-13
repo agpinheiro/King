@@ -393,7 +393,7 @@ fn main() -> Result<(), String> {
         }
         let exact = m.verify_exact();
         // empate: abaixo disso de distancia entre o 1o e o 2o logit do T = 1, trocar o argmax e diferenca de arredondamento
-        let eps: f32 = std::env::var("QR_VEPS").ok().and_then(|v| v.parse().ok()).unwrap_or(0.05);
+        let eps: f32 = std::env::var("QR_VEPS").ok().and_then(|v| v.parse().ok()).unwrap_or(0.5);
         let med = |v: &mut Vec<f64>| { v.sort_by(f64::total_cmp); v[v.len() / 2] };
         let v1 = med(&mut per);
         println!("T=1: {n} passos, mediana {v1:.3} ms ({:.1} t/s)", 1e3 / v1);

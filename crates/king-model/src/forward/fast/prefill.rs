@@ -50,7 +50,7 @@ const LEND_MIN: usize = 2048;
 const NCAT: usize = 10;
 const CATS: [&str; NCAT] = ["hc (mix/norm/post)", "densos (gemv_t)", "GDN recorrencia", "atencao", "indexer QSA", "roteador", "experts", "shared", "PLE", "cabeca/logits"];
 
-pub(super) struct PfK { _m: Module, proj: Function, qk: Function, pool: Function, ring: Function, score: Function, select: Function, attn: Function, fa: Function,
+pub(super) struct PfK { _m: Module, proj: Function, qk: Function, pool: Function, ring: Function, pool_d: Function, ring_d: Function, score: Function, select: Function, attn: Function, fa: Function,
     vis_put: Function, group: Function, gather: Function, scatter: Function, sgemm: Function, sgemm_bf: Function, mq: Option<Mmq>,
     /// As duas entradas de bloco do host (`PfIn`), guardadas entre prefills: fixar a memoria custa caro.
     inb: Cell<Option<Box<[PfIn; 2]>>> }
@@ -79,7 +79,7 @@ impl PfK {
         let attn = f("pf_attn")?;
         attn.set_max_dynamic_smem(ATTN_SMEM as u32).map_err(e)?;
         let mq = if mmq_on() { Some(Mmq::new(nsm).map_err(e)?) } else { None };
-        Ok(Self { mq, inb: Cell::new(None), vis_put: f("pf_vis_put")?, fa: f("pf_fa")?, sgemm: f("pf_sgemm_nt")?, sgemm_bf: f("pf_sgemm_bf16")?, group: f("pf_moe_group")?, gather: f("pf_moe_gather")?, scatter: f("pf_moe_scatter")?, proj: f("pf_ix_proj")?, qk: f("pf_ix_qk")?, pool: f("pf_ix_pool")?, ring: f("pf_ix_ring")?, score: f("pf_ix_score")?, select: f("pf_ix_select")?, attn, _m: m })
+        Ok(Self { mq, inb: Cell::new(None), vis_put: f("pf_vis_put")?, fa: f("pf_fa")?, sgemm: f("pf_sgemm_nt")?, sgemm_bf: f("pf_sgemm_bf16")?, group: f("pf_moe_group")?, gather: f("pf_moe_gather")?, scatter: f("pf_moe_scatter")?, proj: f("pf_ix_proj")?, qk: f("pf_ix_qk")?, pool: f("pf_ix_pool")?, ring: f("pf_ix_ring")?, pool_d: f("pf_ix_pool_d")?, ring_d: f("pf_ix_ring_d")?, score: f("pf_ix_score")?, select: f("pf_ix_select")?, attn, _m: m })
     }
 }
 
@@ -576,7 +576,7 @@ impl<'g> Model<'g> {
     pub(super) fn pf_layer(&self, fw: &FastW, w: &Ws, il: usize, t: usize, pos0: usize, qsa: bool, rp: u64) -> Res<()> {
         let (s, lw, tt) = (&self.s, &fw.layers[il], w.t);
         self.pmix(fw, w, &lw.hc[0], t, il != 0 && il != self.ple_il, w.a.ptr, self.hcq(fw, w, &lw.hc[0].down) != 0)?;
-        if let (Some(h), true) = (self.hook.as_ref(), il >= 20 && il <= 36 && il % 4 == 0) { h.rows(s, w.a.ptr, t, pos0, (il - 20) / 4)?; }   // gancho do DFlash2
+        if let (Some(h), true) = (self.hook.as_ref(), il >= 20 && il <= 36 && il % 4 == 0) { if fw.vk.get().is_some_and(|v| v.on()) { h.rows_d(s, w.a.ptr, t, w.pos.ptr, (il - 20) / 4)?; } else { h.rows(s, w.a.ptr, t, pos0, (il - 20) / 4)?; } }   // gancho do DFlash2
         if il % 4 == 3 && let Some(vk) = fw.vk.get().filter(|v| v.on()) { vk.stash_a(s, il, w.a.ptr, t)?; }   // verificacao fora do S6 (verify.rs)
         let (bo, by) = (w.bb.ptr, Ws::at(&w.bb, tt * 4096));
         match &lw.mixer {
@@ -636,13 +636,23 @@ impl<'g> Model<'g> {
         self.hcm.hc_post_norm_t(s, w.y.ptr, w.r.ptr, w.inj.ptr, lw.hc[1].norm.ptr, w.xn.ptr, q1, self.hck(fw, w, &lw.hc[1]), t).map_err(e)?;
         self.pmix(fw, w, &lw.hc[1], t, true, w.a.ptr, q1 != 0)?;
         let rt = &lw.router;
-        if rt.ty == GgmlType::F32 && rt.cols % 16 == 0 && std::env::var("QR_PF_SGEMM").map_or(true, |v| v != "0") {
+        let vk = fw.vk.get().filter(|v| v.on() && std::env::var("QR_V_ROUTE").map_or(true, |x| x != "0"));
+        if let Some(vk) = vk { vk.route(s, t, rt.buf.ptr, w.a.ptr, w.ids.ptr, w.wts.ptr)?; }
+        else if rt.ty == GgmlType::F32 && rt.cols % 16 == 0 && std::env::var("QR_PF_SGEMM").map_or(true, |v| v != "0") {
             // roteador F32 (repacked = linha a linha) num GEMM f32 em tiles 64x64: o peso sai da DRAM uma vez por bloco
             self.sgemm(false, rt.buf.ptr, rt.cols, rt.rows, w.a.ptr, N_EMBD, t, rt.cols, w.logits_r.ptr, rt.rows)?;
         } else { self.pgt(fw, rt, w.a.ptr, N_EMBD, w.logits_r.ptr, t)?; }
-        self.hcm.moe_route_t(s, w.logits_r.ptr, w.ids.ptr, w.wts.ptr, t).map_err(e)?;
+        if vk.is_none() { self.hcm.moe_route_t(s, w.logits_r.ptr, w.ids.ptr, w.wts.ptr, t).map_err(e)?; }
         self.tick(w, 5)?;
         let (g, d) = (&lw.exp_gu, &lw.exp_down);
+        let vmoe = vk.is_some() && std::env::var("QR_V_MOE").map_or(true, |x| x != "0") && matches!(g.ty, GgmlType::IQ4XS | GgmlType::Q5K) && matches!(d.ty, GgmlType::Q4K | GgmlType::Q5K)
+            && lw.sh_gu.ty == GgmlType::Q8_0 && lw.sh_down.ty == GgmlType::Q8_0;
+        let ed = w.big.ptr;
+        if vmoe {
+            // V0a: roteados + compartilhado num kernel persistente (peso lido uma vez para as colunas); `w.sh` recebe a saida somada
+            vk.unwrap().moe(s, g, d, &lw.sh_gu, &lw.sh_down, w.ids.ptr, w.wts.ptr, w.a.ptr, t, w.sh.ptr)?;
+            self.tick(w, 6)?;
+        } else {
         let (gu, ed) = (w.bb.ptr, w.big.ptr);
         let mmq_moe = std::env::var("QR_MMQ_MOE").map_or(true, |v| v != "0");
         // o `a` quantizado por token (D4, K 2048) vai para as colunas dos pares; o shared reaproveita essa quantizacao
@@ -697,14 +707,21 @@ impl<'g> Model<'g> {
             _ => fw.fast.gemv_t_sw(s, m.ty, m.buf.ptr, w.sgu.ptr, 2 * N_FF, w.sh.ptr, m.rows, m.cols, t, true).map_err(e)?,
         }
         self.tick(w, 7)?;
+        }
         let next = if il + 1 < N_LAYER { &fw.layers[il + 1].hc[0] } else { &fw.head_hc };
-        let sgate = w.logits_r.ptr + (N_EXPERT * 4) as u64;
-        if il + 1 != self.ple_il {
+        let (sgate, ssg) = if let Some(vk) = vk { (vk.sgate(), 1) } else { (w.logits_r.ptr + (N_EXPERT * 4) as u64, N_ROUTER) };
+        if vmoe {
+            // `w.sh` ja e o ffn das colunas: o mesmo que `moe_post_norm_t` / `moe_out_t` + `hc_post_t`, a partir da soma pronta
+            if il + 1 != self.ple_il {
+                let q = self.hcq(fw, w, &next.down);
+                self.hcm.hc_post_norm_t(s, w.sh.ptr, w.r.ptr, w.inj.ptr, next.norm.ptr, w.xn.ptr, q, self.hck(fw, w, next), t).map_err(e)?;
+            } else { self.hcm.hc_post_t(s, w.sh.ptr, w.r.ptr, w.inj.ptr, w.r.ptr, t).map_err(e)?; }
+        } else if il + 1 != self.ple_il {
             let q = self.hcq(fw, w, &next.down);
-            self.hcm.moe_post_norm_t(s, ed, w.wts.ptr, w.sh.ptr, sgate, N_ROUTER, w.r.ptr, w.inj.ptr, next.norm.ptr, w.xn.ptr, q, self.hck(fw, w, next), t).map_err(e)?;
+            self.hcm.moe_post_norm_t(s, ed, w.wts.ptr, w.sh.ptr, sgate, ssg, w.r.ptr, w.inj.ptr, next.norm.ptr, w.xn.ptr, q, self.hck(fw, w, next), t).map_err(e)?;
         }
         else {
-            self.hcm.moe_out_t(s, ed, w.wts.ptr, w.sh.ptr, sgate, N_ROUTER, w.moe.ptr, w.ffn.ptr, t).map_err(e)?;
+            self.hcm.moe_out_t(s, ed, w.wts.ptr, w.sh.ptr, sgate, ssg, w.moe.ptr, w.ffn.ptr, t).map_err(e)?;
             self.hcm.hc_post_t(s, w.ffn.ptr, w.r.ptr, w.inj.ptr, w.r.ptr, t).map_err(e)?;
         }
         self.tick(w, 0)
@@ -716,6 +733,7 @@ impl<'g> Model<'g> {
         let (s, k) = (&self.s, fw.pf.get().unwrap());
         let [wp, nw, st] = fw.s6.get().unwrap().ix[il].ok_or("QSA sem indexer nesta camada")?;
         let (ix, qi, kr, sc, cl, ncl, scs) = w.ix.as_ref().unwrap();
+        let graph = fw.vk.get().is_some_and(|v| v.on());   // verificacao fora do S6: so kernels com a posicao no dispositivo (CUDA graph)
         // SAFETY: assinaturas em prefill.cu (pf_ix_*); ponteiros de dispositivo vivos ate o fim do prefill.
         unsafe {
             if gemm_on() { self.sgemm(true, wp, N_EMBD, IXR, w.a.ptr, N_EMBD, t, N_EMBD, ix.ptr, IXR)?; }
@@ -725,6 +743,20 @@ impl<'g> Model<'g> {
             }
             let (mut b0, mut b1, mut b2, mut b3, mut b4, mut b5) = (ix.ptr, nw, w.pos.ptr, qi.ptr, kr.ptr, rp);
             s.launch(k.qk, Launch { grid: (t as u32, 1, 1), block: (160, 1, 1), smem: 0 }, &mut [arg!(b0), arg!(b1), arg!(b2), arg!(b3), arg!(b4), arg!(b5)]).map_err(e)?;
+            if graph {
+                let (mut c0, mut c1, mut c2, mut c3, mut c4, mut c5) = (kr.ptr, nw, st, w.pos.ptr, t as i32, rp);
+                s.launch(k.pool_d, Launch { grid: (t.div_ceil(4) as u32, 1, 1), block: (32, 1, 1), smem: 0 }, &mut [arg!(c0), arg!(c1), arg!(c2), arg!(c3), arg!(c4), arg!(c5)]).map_err(e)?;
+                let nr = 4.min(t);
+                let (mut d0, mut d1, mut d2, mut d3) = (kr.ptr, st, w.pos.ptr, (t - nr) as i32);
+                s.launch(k.ring_d, Launch { grid: (nr as u32, 1, 1), block: (128, 1, 1), smem: 0 }, &mut [arg!(d0), arg!(d1), arg!(d2), arg!(d3)]).map_err(e)?;
+                // posicao e densa/esparsa so no dispositivo (ncl = -1: densa): a grade cobre o contexto inteiro e as colunas curtas saem logo
+                let maxnv = self.kv[il].as_ref().ok_or("sem KV")?.max_ctx >> 2;
+                let (mut e0, mut e1, mut e2, mut e3, mut e4) = (qi.ptr, st, w.pos.ptr, sc.ptr, *scs as i32);
+                s.launch(k.score, Launch { grid: (maxnv.div_ceil(64) as u32, t as u32, 1), block: (256, 1, 1), smem: 0 }, &mut [arg!(e0), arg!(e1), arg!(e2), arg!(e3), arg!(e4)]).map_err(e)?;
+                let (mut f0, mut f1, mut f2, mut f3, mut f4) = (sc.ptr, *scs as i32, w.pos.ptr, cl.ptr, ncl.ptr);
+                s.launch(k.select, Launch { grid: (t as u32, 1, 1), block: (512, 1, 1), smem: 0 }, &mut [arg!(f0), arg!(f1), arg!(f2), arg!(f3), arg!(f4)]).map_err(e)?;
+                return Ok((cl.ptr, ncl.ptr));
+            }
             let pf = pos0 + ((3 - (pos0 & 3)) & 3);
             if pf < pos0 + t {
                 let np = (pos0 + t - 1 - pf) / 4 + 1;
@@ -764,6 +796,7 @@ impl Ws {
     pub(super) fn ple_scr(&self) -> (u64, u64, u64) { (self.big.ptr, Self::at(&self.big, self.t * 8192), Self::at(&self.big, self.t * 18432)) }
     pub(super) fn head_in(&self) -> u64 { self.c.ptr }
     /// QR_PF_PROF=1: o relogio das categorias recomeca (depois de um sync) / as somas desde a ultima leitura, zeradas.
+    pub(super) fn prof_off(&self) -> bool { self.prof.is_none() }
     pub(super) fn prof_start(&self) { if let Some(p) = &self.prof { p.borrow_mut().1 = Instant::now(); } }
     pub(super) fn prof_take(&self) -> Option<Vec<(&'static str, f64)>> {
         self.prof.as_ref().map(|p| { let mut p = p.borrow_mut(); let v = CATS.iter().copied().zip(p.0.iter().copied()).collect(); p.0 = [0.0; NCAT]; v })

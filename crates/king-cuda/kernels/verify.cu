@@ -44,3 +44,10 @@ extern "C" __global__ void v1_head_in(u32* acc, const float* c) {
     __syncthreads();
     for (int i = threadIdx.x; i < N_EMBD; i += 256) ((float*)(A0 + OA))[i] = c[(size_t)j * N_EMBD + i];
 }
+
+// Saida do MoE fundido da V0a: ffn[c][e] = y[c][e] + sigmoide(sgate[c]) * ysh[c][e] (y ja leva os pesos do roteador; a mesma conta do
+// `moe_out`: acc + sigm(sg) * shexp). grid (8, t), 256 threads.
+extern "C" __global__ void v2_moe_comb(const float* y, const float* ysh, const float* sgate, float* ffn) {
+    const size_t i = (size_t)blockIdx.y * N_EMBD + blockIdx.x * 256 + threadIdx.x;
+    ffn[i] = y[i] + (1.0f / (1.0f + expf(-sgate[blockIdx.y]))) * ysh[i];
+}

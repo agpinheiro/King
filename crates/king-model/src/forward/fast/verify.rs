@@ -23,8 +23,9 @@ use super::*;
 use super::prefill::Ws;
 use super::s6::{LW, OA, NCMAX};
 use crate::gdn::{GdnKernels, GdnState, GdnWeights, gdn_decode_t};
-use king_cuda::Module;
-use std::cell::Cell;
+use king_cuda::{DevBuf, Module};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 
 /// Seleciona o caminho novo? `QR_VPATH=1` (padrao desligado ate a V2).
 fn vpath_env() -> bool {
@@ -33,24 +34,57 @@ fn vpath_env() -> bool {
 }
 
 pub(super) struct VerK {
-    _m: Module, gdn_pend: Function, ple_pend: Function, stash: Function, head_in: Function,
+    _m: Module, v0e: crate::v0e::V0e, /// scratch do roteador: lg [8][260], sgate [8], contador `done`
+    /// entrada da PLE das colunas (do host), copiada para o `bb` do workspace so na camada da PLE (as outras o usam)
+    ple_stage: DevBuf, rt_lg: DevBuf, rt_sg: DevBuf, rt_done: DevBuf, gdn_pend: Function,
+    /// MoE fundido da V0a (`QR_V_MOE=0` volta ao MMQ do prefill): scratch h, shh, y, ysh e os contadores
+    moe: crate::vmoe::Vmoe, mo_h: DevBuf, mo_shh: DevBuf, mo_y: DevBuf, mo_ysh: DevBuf, mo_sy: DevBuf, comb: Function, ple_pend: Function, stash: Function, head_in: Function,
     /// Workspace de NCMAX colunas (o do prefill) e o estado GDN de rascunho das colunas 1 .. T - 1.
     ws: Ws, scr: GdnState,
     /// Dentro de `verify_seq` (o `pf_layer` so ve estas pontas nesse caso) e o ultimo `verify` foi por aqui (`hook_cols`).
     on: Cell<bool>, last: Cell<bool>,
     /// `acc` do S6 e o `pend` dele durante o `verify_seq`.
     acc: Cell<u64>, pend: Cell<u64>,
+    /// CUDA graph por largura (2 ..= 8): as camadas, a cabeca e a cola `v1_head_in`; posicao e tamanhos no dispositivo.
+    graphs: RefCell<HashMap<usize, king_cuda::Graph>>,
 }
 
 impl VerK {
     fn new(s: &Stream, qsa_ctx: Option<usize>) -> Res<Self> {
         let m = Module::load(king_cuda::cubin::VERIFY).map_err(e)?;
         let f = |n: &str| m.function(n).map_err(e);
-        Ok(Self { gdn_pend: f("v1_gdn_pend")?, ple_pend: f("v1_ple_pend")?, stash: f("v1_stash_a")?, head_in: f("v1_head_in")?, _m: m,
+        let rt_done = DevBuf::new(64).map_err(e)?;
+        s.memset(&rt_done, 0).map_err(e)?;
+        let mo_sy = DevBuf::new(crate::vmoe::SYNC_BYTES.next_multiple_of(16)).map_err(e)?;
+        s.memset(&mo_sy, 0).map_err(e)?;
+        let nsm = king_cuda::Device::new().map_err(e)?.attr(king_cuda::ATTR_SM_COUNT).map_err(e)? as u32;
+        Ok(Self { ple_stage: DevBuf::new(NCMAX * N_EMBD * 4).map_err(e)?, moe: crate::vmoe::Vmoe::new(2 * nsm).map_err(e)?, mo_h: DevBuf::new(crate::vmoe::H_BYTES).map_err(e)?, mo_shh: DevBuf::new(8 * 512 * 4).map_err(e)?,
+                  mo_y: DevBuf::new(8 * 2048 * 4).map_err(e)?, mo_ysh: DevBuf::new(8 * 2048 * 4).map_err(e)?, mo_sy, comb: m.function("v2_moe_comb").map_err(e)?,
+                  v0e: crate::v0e::V0e::new().map_err(e)?, rt_lg: DevBuf::new(8 * 260 * 4).map_err(e)?, rt_sg: DevBuf::new(64).map_err(e)?, rt_done,
+                  gdn_pend: f("v1_gdn_pend")?, ple_pend: f("v1_ple_pend")?, stash: f("v1_stash_a")?, head_in: f("v1_head_in")?, _m: m,
                   ws: Ws::open(NCMAX, qsa_ctx)?, scr: GdnState::new(s).map_err(e)?,
-                  on: Cell::new(false), last: Cell::new(false), acc: Cell::new(0), pend: Cell::new(0) })
+                  on: Cell::new(false), last: Cell::new(false), acc: Cell::new(0), pend: Cell::new(0), graphs: Default::default() })
     }
     pub(super) fn on(&self) -> bool { self.on.get() }
+
+    /// Roteador das `t` colunas de `x` (f32 [t][2048], `rt` = ffn_gate_inp F32 [257][2048] repacked, a ultima linha e o gate do
+    /// shared): `ids` i32 [t][8], `wts` f32 [t][8] e o logit do gate em `sgate()` (f32 [t], stride 1). V0e `route_s`.
+    pub(super) fn route(&self, s: &Stream, t: usize, rt: u64, x: u64, ids: u64, wts: u64) -> Res<()> {
+        self.v0e.route_s(s, t, 8, rt, rt + (256 * N_EMBD * 4) as u64, x, N_EMBD, self.rt_lg.ptr, ids, wts, self.rt_sg.ptr, self.rt_done.ptr).map_err(e)
+    }
+    /// MoE roteado + compartilhado das `t` colunas de `x` (f32 [t][2048]) da camada `lw`: `ffn` f32 [t][2048] = soma ponderada dos 8
+    /// experts + sigmoide(sgate) * shared. Um kernel persistente da V0a e a cola `v2_moe_comb`.
+    pub(super) fn moe(&self, s: &Stream, g: &FMat, d: &FMat, sh_gu: &FMat, sh_down: &FMat, ids: u64, wts: u64, x: u64, t: usize, ffn: u64) -> Res<()> {
+        let (gq5, dq5) = (g.ty == GgmlType::Q5K, d.ty == GgmlType::Q5K);
+        let (gst, dst) = (crate::vmoe::gu_bytes(gq5), crate::vmoe::dn_bytes(dq5));
+        debug_assert!(gst == crate::gemv_fast::packed_len(g.ty, g.rows, g.cols) && dst == crate::gemv_fast::packed_len(d.ty, d.rows, d.cols));
+        self.moe.moe(s, gq5, dq5, g.buf.ptr, gst as u64, d.buf.ptr, dst as u64, sh_gu.buf.ptr, sh_down.buf.ptr, ids, wts, x, t,
+                     self.mo_h.ptr, self.mo_shh.ptr, self.mo_y.ptr, self.mo_ysh.ptr, self.mo_sy.ptr, 0, 0).map_err(e)?;
+        let (mut y, mut ys, mut sg, mut f) = (self.mo_y.ptr, self.mo_ysh.ptr, self.rt_sg.ptr, ffn);
+        // SAFETY: v2_moe_comb(const float*, const float*, const float*, float*): grade (8, t) x 256.
+        unsafe { s.launch(self.comb, Launch { grid: (8, t as u32, 1), block: (256, 1, 1), smem: 0 }, &mut [arg!(y), arg!(ys), arg!(sg), arg!(f)]).map_err(e) }
+    }
+    pub(super) fn sgate(&self) -> u64 { self.rt_sg.ptr }
 
     /// Camada de atencao `il`: a entrada do misturador de cada coluna (`a` f32 [t][2048]) para o acumulador da coluna.
     pub(super) fn stash_a(&self, s: &Stream, il: usize, a: u64, t: usize) -> Res<()> {
@@ -120,29 +154,48 @@ impl Model<'_> {
         let r = (|| -> Res<()> {
             s.copy_dtod_raw(w.r(), rn, n * R_LEN * 4).map_err(e)?;
             s.copy_htod(w.pos(), &(pos..pos + n).map(|p| p as u32).collect::<Vec<_>>()).map_err(e)?;
+            s.copy_htod(&vk.ple_stage, emb).map_err(e)?;
             w.prof_start();
-            for il in 0..N_LAYER {
-                if il == self.ple_il {
-                    // PLE: key/value como GEMM (o peso sai da DRAM uma vez), a injecao em paralelo nas colunas; o historico
-                    // so avanca a coluna 0 (`nh` = 1) e o nrm das outras vai para `pend`
-                    s.copy_htod(w.ple_in(), emb).map_err(e)?;
-                    let (key, value, g) = w.ple_scr();
-                    let (pl, ch) = (&self.ple, 4 * N_EMBD);
-                    self.sgemm(true, pl.key_w.ptr, N_EMBD, ch, w.ple_in().ptr, N_EMBD, n, N_EMBD, key, ch)?;
-                    self.sgemm(true, pl.val_w.ptr, N_EMBD, N_EMBD, w.ple_in().ptr, N_EMBD, n, N_EMBD, value, N_EMBD)?;
-                    pl.inject_par_h(s, w.r(), key, value, g, n, 1)?;
-                    let (mut v, mut gg, mut nc, mut pp) = (value, g, pl.nc.ptr, pend);
-                    // SAFETY: v1_ple_pend(const float*, const float*, const float*, float*): grade (32, n - 1) x 256.
-                    unsafe { s.launch(vk.ple_pend, Launch { grid: (32, n as u32 - 1, 1), block: (256, 1, 1), smem: 0 }, &mut [arg!(v), arg!(gg), arg!(nc), arg!(pp)]).map_err(e)?; }
-                    self.tick(w, 8)?;
+            let body = || -> Res<()> {
+                for il in 0..N_LAYER {
+                    if il == self.ple_il {
+                        // PLE: key/value como GEMM (o peso sai da DRAM uma vez), a injecao em paralelo nas colunas; o historico
+                        // so avanca a coluna 0 (`nh` = 1) e o nrm das outras vai para `pend`
+                        s.copy_dtod_raw(w.ple_in().ptr, vk.ple_stage.ptr, n * N_EMBD * 4).map_err(e)?;
+                        let (key, value, g) = w.ple_scr();
+                        let (pl, ch) = (&self.ple, 4 * N_EMBD);
+                        if std::env::var("QR_V_PLE").map_or(true, |x| x != "0") {
+                            vk.v0e.ple(s, n, 82, pl.key_w.ptr, pl.val_w.ptr, w.ple_in().ptr, N_EMBD, key, value).map_err(e)?;   // V0e: um lancamento, o peso lido uma vez
+                        } else {
+                            self.sgemm(true, pl.key_w.ptr, N_EMBD, ch, w.ple_in().ptr, N_EMBD, n, N_EMBD, key, ch)?;
+                            self.sgemm(true, pl.val_w.ptr, N_EMBD, N_EMBD, w.ple_in().ptr, N_EMBD, n, N_EMBD, value, N_EMBD)?;
+                        }
+                        pl.inject_par_h(s, w.r(), key, value, g, n, 1)?;
+                        let (mut v, mut gg, mut nc, mut pp) = (value, g, pl.nc.ptr, pend);
+                        // SAFETY: v1_ple_pend(const float*, const float*, const float*, float*): grade (32, n - 1) x 256.
+                        unsafe { s.launch(vk.ple_pend, Launch { grid: (32, n as u32 - 1, 1), block: (256, 1, 1), smem: 0 }, &mut [arg!(v), arg!(gg), arg!(nc), arg!(pp)]).map_err(e)?; }
+                        self.tick(w, 8)?;
+                    }
+                    self.pf_layer(fw, w, il, n, pos, qsa, 0)?;
                 }
-                self.pf_layer(fw, w, il, n, pos, qsa, 0)?;
-            }
-            self.pf_head(fw, w, n)?;
-            self.tick(w, 9)?;
-            let (mut a, mut c) = (acc, w.head_in());
-            // SAFETY: v1_head_in(u32*, const float*): grade n x 256; acc tem NCMAX regioes de CW palavras.
-            unsafe { s.launch(vk.head_in, Launch { grid: (n as u32, 1, 1), block: (256, 1, 1), smem: 0 }, &mut [arg!(a), arg!(c)]).map_err(e) }
+                self.pf_head(fw, w, n)?;
+                self.tick(w, 9)?;
+                let (mut a, mut c) = (acc, w.head_in());
+                // SAFETY: v1_head_in(u32*, const float*): grade n x 256; acc tem NCMAX regioes de CW palavras.
+                unsafe { s.launch(vk.head_in, Launch { grid: (n as u32, 1, 1), block: (256, 1, 1), smem: 0 }, &mut [arg!(a), arg!(c)]).map_err(e) }
+            };
+            // um graph por largura: a posicao vem de `w.pos` e as colunas de `pend`/`acc` ficam nos mesmos enderecos; so com QSA
+            // (sem ele a atencao densa usa `pos` do host). `QR_V_GRAPH=0` lanca os kernels direto no stream.
+            if qsa && w.prof_off() && std::env::var("QR_V_GRAPH").map_or(true, |x| x != "0") {
+                if !vk.graphs.borrow().contains_key(&n) {
+                    s.begin_capture().map_err(e)?;
+                    let r = body();
+                    let g = s.end_capture();
+                    r?;
+                    vk.graphs.borrow_mut().insert(n, g.map_err(e)?);
+                }
+                vk.graphs.borrow()[&n].launch(s).map_err(e)
+            } else { body() }
         })();
         vk.on.set(false);
         r

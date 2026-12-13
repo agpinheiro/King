@@ -94,9 +94,9 @@ const MMQ_KMAX: usize = R_LEN;
 const MMQ_TMP: usize = 4 << 20;
 /// Colunas por tile de expert no MMQ (largura J dos kernels IQ4_XS/Q4_K): ~2x a media de pares por expert, de 16 a 64.
 /// O custo de um tile e quase todo a conversao do peso para int8 na smem, entao colunas vazias saem baratas e o que
-/// conta e um tile por expert; J = 128 ja perde nos mma. `QR_MOE_G` = 16, 32, 64 ou 128 fixa.
+/// conta e um tile por expert; J = 128 perde nos mma com 1024 colunas no bloco, mas com 2048 e 4096 (64 e 128 pares por expert) ganha ~2 %. `QR_MOE_G` = 16, 32, 64 ou 128 fixa.
 fn moe_g(npair: usize) -> usize {
-    let auto = match npair / N_EXPERT { 0..=8 => 16, 9..=16 => 32, _ => 64 };
+    let auto = match npair / N_EXPERT { 0..=8 => 16, 9..=16 => 32, 17..=47 => 64, _ => 128 };
     std::env::var("QR_MOE_G").ok().and_then(|v| v.parse().ok()).filter(|g| matches!(g, 16 | 32 | 64 | 128)).unwrap_or(auto)
 }
 

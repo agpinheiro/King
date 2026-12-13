@@ -4,13 +4,13 @@
 //! min(2048, t) posicoes de cada bloco). So existe com `Model::enable_hook` (KING_DFLASH2).
 use super::*;
 
-pub(crate) struct HookK { ring: u64, _m: Module, fa: Function, fr: Function }
+pub(crate) struct HookK { ring: u64, _m: Module, fa: Function, fr: Function, frd: Function }
 
 impl HookK {
     pub(crate) fn new(ring: u64) -> Res<Self> {
         let m = Module::load(king_cuda::cubin::SPEC_HOOK).map_err(e)?;
-        let (fa, fr) = (m.function("hook_acc").map_err(e)?, m.function("hook_rows").map_err(e)?);
-        Ok(HookK { ring, _m: m, fa, fr })
+        let (fa, fr, frd) = (m.function("hook_acc").map_err(e)?, m.function("hook_rows").map_err(e)?, m.function("hook_rows_d").map_err(e)?);
+        Ok(HookK { ring, _m: m, fa, fr, frd })
     }
 
     /// Colunas 0 .. ncol da regiao de acumuladores `acc` (stride `cw` u32), posicoes pos .. pos + ncol.
@@ -30,6 +30,16 @@ impl HookK {
     }
 }
 
+impl HookK {
+    /// `rows` com a posicao da coluna 0 em `posp[0]` (no dispositivo; a verificacao fora do S6 roda num CUDA graph).
+    pub(crate) fn rows_d(&self, s: &Stream, a: u64, t: usize, posp: u64, l: usize) -> Res<()> {
+        let from = t.saturating_sub(2048);
+        let (mut x, mut f, mut p, mut ll, mut r) = (a, from as i32, posp, l as i32, self.ring);
+        // SAFETY: hook_rows_d(const float*, int, const unsigned*, int, u16*): grade (t - from) x 256.
+        unsafe { s.launch(self.frd, Launch { grid: ((t - from) as u32, 1, 1), block: (256, 1, 1), smem: 0 }, &mut [arg!(x), arg!(f), arg!(p), arg!(ll), arg!(r)]).map_err(e) }
+    }
+}
+
 impl Model<'_> {
     /// Liga o gancho: o alvo passa a escrever o anel `ring` (ponteiro de dispositivo, `dflash::HOOK_BYTES`). So com o King
     /// Engine (o caminho do graph nao tem os acumuladores por camada).
@@ -43,6 +53,7 @@ impl Model<'_> {
     /// o proximo lancamento, entao vale chamar logo depois do `verify` (no mesmo stream).
     pub fn hook_cols(&self, pos: usize, n: usize) -> Res<()> {
         let Some(h) = self.hook.as_ref() else { return Ok(()) };
+        if self.vpath_last() { return Ok(()); }   // verify.rs: o `pf_layer` ja gravou o anel das colunas
         let k = self.fast.as_ref().and_then(|f| f.s6.get()).ok_or("gancho: sem King Engine")?;
         h.acc(&self.s, k.acc_ptr(), s6::CW, n, pos)
     }

@@ -438,8 +438,33 @@ impl<'g> Model<'g> {
         self.mm(&lw.sh_down, b.ssw.ptr, b.sh.ptr)?;
         self.hcm.dot(s, &lw.sh_gate_inp, &b.a, &b.sgate, N_EMBD).map_err(e)?;
         self.hcm.moe_out(s, &b.ed, &b.wts, &b.sh, &b.sgate, &b.moe, &b.ffn).map_err(e)?;
+        if let Ok(pre) = std::env::var("QR_MOE_DUMP") { self.moe_dump(&pre, il, pos)?; }
         self.sample_vram();
         self.hcm.hc_post(s, &b.ffn, &b.r, &b.inj, &b.r).map_err(e)
+    }
+
+    /// `QR_MOE_DUMP=prefixo` (so o caminho lento, QR_SLOW=1; Fase V0a): por (posicao, camada) anexa a `prefixo.route` os
+    /// ids e os pesos do top-8 (u32 pos, u32 camada, 8 x i32, 8 x f32) e, nas camadas de `QR_MOE_DUMP_LAYERS` (lista,
+    /// padrao nenhuma), a `prefixo.vec` o x do MoE, a saida dos experts roteados, a do shared (down) e o sgate (f32 x 2048 x 3 + 1).
+    fn moe_dump(&self, pre: &str, il: usize, pos: usize) -> Res<()> {
+        use std::io::Write;
+        let s = &self.s;
+        let (mut ids, mut wts) = ([0i32; N_USED], [0f32; N_USED]);
+        s.copy_dtoh(&mut ids, &self.b.ids).map_err(e)?;
+        s.copy_dtoh(&mut wts, &self.b.wts).map_err(e)?;
+        s.sync().map_err(e)?;
+        let mut rec: Vec<u8> = [pos as u32, il as u32].iter().flat_map(|v| v.to_le_bytes()).collect();
+        rec.extend(ids.iter().flat_map(|v| v.to_le_bytes()));
+        rec.extend(wts.iter().flat_map(|v| v.to_le_bytes()));
+        let app = |f: String, d: &[u8]| std::fs::OpenOptions::new().create(true).append(true).open(&f).and_then(|mut h| h.write_all(d)).map_err(|x| format!("{f}: {x}"));
+        app(format!("{pre}.route"), &rec)?;
+        let want = std::env::var("QR_MOE_DUMP_LAYERS").unwrap_or_default();
+        if want.split(',').any(|l| l.trim().parse::<usize>().is_ok_and(|l| l == il)) {
+            let mut v = vec![il as f32, pos as f32];
+            for (buf, n) in [(&self.b.a, N_EMBD), (&self.b.moe, N_EMBD), (&self.b.sh, N_EMBD), (&self.b.sgate, 1)] { v.extend(crate::download(s, buf, n).map_err(e)?); }
+            app(format!("{pre}.vec"), &v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
+        }
+        Ok(())
     }
 
     /// Cabeca: HC_MIX final -> `output.weight` (em chunks no Streaming) -> logits em `b.logits` -> argmax.

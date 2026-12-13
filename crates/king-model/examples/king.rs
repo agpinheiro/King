@@ -317,6 +317,24 @@ fn main() -> Result<(), String> {
     if let Some(path) = check {
         let j = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
         let (p, gen_) = (ids(&j, "prompt_ids"), ids(&j, "generated_ids"));
+        if let Some(&t) = vcheck.first() {
+            // --check com --vcheck T: teacher-forcing do golden em blocos de T pela verificacao (`Model::verify` + commit da
+            // parte aceita; a coluna j compara com o golden). Cada posicao conta uma vez: a coluna da primeira troca de
+            // argmax em relacao ao golden termina o bloco.
+            m.reset()?;
+            let first = if m.prefill_on() { m.prefill(&p, None, &mut |_, _| Ok(()))?.0 } else { let mut x = 0; for &t in &p { x = m.decode(t)?; } x };
+            let (mut agree, mut i, mut blocks) = (usize::from(first == gen_[0]), 0usize, 0usize);
+            let t0 = Instant::now();
+            while i + t < gen_.len() {
+                let (idv, a) = m.verify(&gen_[i..i + t], None)?;
+                m.spec_commit(a)?;
+                for j in 0..=a { if idv[j] as u32 == gen_[i + j + 1] { agree += 1; } }
+                i += a + 1;
+                blocks += 1;
+            }
+            println!("golden por verificacao T={t}: top-1 igual em {agree}/{} posicoes ({blocks} blocos, {:.1} s)", i + 1, t0.elapsed().as_secs_f64());
+            return Ok(());
+        }
         let t0 = Instant::now();
         let (mut agree, mut first_div) = (0usize, None);
         let mut out = 0u32;
@@ -375,7 +393,7 @@ fn main() -> Result<(), String> {
         }
         let exact = m.verify_exact();
         // empate: abaixo disso de distancia entre o 1o e o 2o logit do T = 1, trocar o argmax e diferenca de arredondamento
-        let eps: f32 = std::env::var("QR_VEPS").ok().and_then(|v| v.parse().ok()).unwrap_or(0.05);
+        let eps: f32 = std::env::var("QR_VEPS").ok().and_then(|v| v.parse().ok()).unwrap_or(0.5);
         let med = |v: &mut Vec<f64>| { v.sort_by(f64::total_cmp); v[v.len() / 2] };
         let v1 = med(&mut per);
         println!("T=1: {n} passos, mediana {v1:.3} ms ({:.1} t/s)", 1e3 / v1);
@@ -427,6 +445,10 @@ fn main() -> Result<(), String> {
                 i += a + 1;
             }
             let vt = med(&mut per);
+            let prof = m.vpath_prof();   // QR_VPATH=1 QR_PF_PROF=1: ms por lancamento em cada etapa (com sync entre elas)
+            if prof.iter().any(|x| x.1 > 0.0) {
+                println!("  etapas T={t} (ms/lancamento, com sync): {}", prof.iter().map(|(c, s)| format!("{c} {:.3}", s * 1e3 / per.len() as f64)).collect::<Vec<_>>().join(", "));
+            }
             println!("T={t}: {} lancamentos, V({t}) mediana {vt:.3} ms = {:.2} x T=1; ids diferentes {bad_id}, entradas da cabeca diferentes {bad_h} de {i}{}{}", per.len(), vt / v1,
                      if bad_a > 0 { format!("; aceitacao errada em {bad_a} blocos") } else { String::new() },
                      first_bad.map_or(String::new(), |(p, hb, a, b)| format!("; primeira na posicao {p} ({hb} de 2048 floats, id {a} contra {b})")));

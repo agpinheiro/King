@@ -57,23 +57,25 @@ extern "C" __global__ void __launch_bounds__(512) pf_ix_proj(const u8* W, const 
 
 // q normado/rodado das 4 cabecas (qi [T][512]) e k_raw arredondado a f16 (kr [T][128]). grid T, 160 threads.
 // rp: posicoes do rope [T][4] (com imagens) ou nulo (posp).
-extern "C" __global__ void pf_ix_qk(const float* IX, const float* nw, const unsigned* posp, float* qi, float* kr, const unsigned* rp) {
+// np planos de somas parciais (GEMV da V0b com K dividido: plano j em IX + j * ps; np = 1 no prefill) somados em ordem.
+extern "C" __global__ void pf_ix_qk(const float* IX, const float* nw, const unsigned* posp, float* qi, float* kr, const unsigned* rp, int np, int ps) {
     const int t = blockIdx.x, wid = threadIdx.x >> 5, lane = threadIdx.x & 31, pos = (int)posp[t];
     const float* ix = IX + (size_t)t * IXR;
+    auto ld = [&](int i) { float a = ix[i]; for (int j = 1; j < np; j++) a += ix[(size_t)j * ps + i]; return a; };
     if (wid < 4) { float v[4];
 #pragma unroll
-        for (int i = 0; i < 4; i++) v[i] = ix[wid * 128 + lane + 32 * i];
+        for (int i = 0; i < 4; i++) v[i] = ld(wid * 128 + lane + 32 * i);
         ix_norm_rope(v, nw, pos, lane, rp ? rp + 4 * t : nullptr);
 #pragma unroll
         for (int i = 0; i < 4; i++) qi[(size_t)t * 512 + wid * 128 + lane + 32 * i] = v[i]; }
-    else for (int i = 0; i < 4; i++) kr[(size_t)t * 128 + lane + 32 * i] = h2f(ix[512 + lane + 32 * i]);
+    else for (int i = 0; i < 4; i++) kr[(size_t)t * 128 + lane + 32 * i] = h2f(ld(512 + lane + 32 * i));
 }
 
 // Pools que fecham no lote (posicoes pos0..pos0+T-1 com pos & 3 == 3): um warp por pool; membros anteriores a pos0 vem
 // do anel (estado de antes do lote). grid npool, 32 threads; o pool k fecha na posicao pf + 4k.
 // rp: posicoes do rope da celula pos0 em diante (rp[4 (c - pos0)], c >= pos0 - 3) ou nulo (a celula).
-extern "C" __global__ void pf_ix_pool(const float* kr, const float* nw, float* ring, int pos0, int pf, const unsigned* rp) {
-    const int lane = threadIdx.x, pos = pf + 4 * blockIdx.x;
+__device__ __forceinline__ void ix_pool_body(const float* kr, const float* nw, float* ring, int pos0, int pos, const unsigned* rp) {
+    const int lane = threadIdx.x;
     __half* PK = (__half*)(ring + 512);
     const float* r[4];
 #pragma unroll
@@ -84,10 +86,23 @@ extern "C" __global__ void pf_ix_pool(const float* kr, const float* nw, float* r
     ix_norm_rope(v, nw + 128, pos - 3, lane, rp ? rp + 4 * (pos - 3 - pos0) : nullptr);
     for (int i = 0; i < 4; i++) PK[(size_t)(pos >> 2) * 128 + lane + 32 * i] = __float2half(v[i]);
 }
+extern "C" __global__ void pf_ix_pool(const float* kr, const float* nw, float* ring, int pos0, int pf, const unsigned* rp) {
+    ix_pool_body(kr, nw, ring, pos0, pf + 4 * blockIdx.x, rp);
+}
+// Com a posicao no dispositivo (posp[0] = pos0; a verificacao fora do S6 roda num CUDA graph): grade fixa de ceil(t / 4) blocos, os
+// que passam dos pools que fecham em pos0 .. pos0 + t - 1 saem sem fazer nada.
+extern "C" __global__ void pf_ix_pool_d(const float* kr, const float* nw, float* ring, const unsigned* posp, int t, const unsigned* rp) {
+    const int pos0 = (int)posp[0], pos = pos0 + ((3 - (pos0 & 3)) & 3) + 4 * blockIdx.x;
+    if (pos < pos0 + t) ix_pool_body(kr, nw, ring, pos0, pos, rp);
+}
 
 // Anel depois do lote: as ultimas min(4, T) posicoes. grid nr, 128 threads.
 extern "C" __global__ void pf_ix_ring(const float* kr, float* ring, int pos0, int t0) {
     const int p = pos0 + t0 + blockIdx.x;
+    ring[(p & 3) * 128 + threadIdx.x] = kr[(size_t)(t0 + blockIdx.x) * 128 + threadIdx.x];
+}
+extern "C" __global__ void pf_ix_ring_d(const float* kr, float* ring, const unsigned* posp, int t0) {
+    const int p = (int)posp[0] + t0 + blockIdx.x;
     ring[(p & 3) * 128 + threadIdx.x] = kr[(size_t)(t0 + blockIdx.x) * 128 + threadIdx.x];
 }
 

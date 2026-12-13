@@ -29,3 +29,11 @@ extern "C" __global__ void __launch_bounds__(256) hook_rows(const float* a, int 
     u16* o = ring + (size_t)((pos0 + i) & 2047) * ROW + l * 2048;
     for (int c = threadIdx.x; c < 2048; c += 256) o[c] = bf16(x[c]);
 }
+
+// idem com a posicao da coluna 0 no dispositivo (posp[0]): a verificacao fora do S6 roda num CUDA graph (verify.rs).
+extern "C" __global__ void __launch_bounds__(256) hook_rows_d(const float* a, int from, const unsigned* posp, int l, u16* ring) {
+    const int i = from + blockIdx.x;
+    const float* x = a + (size_t)i * 2048;
+    u16* o = ring + (size_t)((posp[0] + i) & 2047) * ROW + l * 2048;
+    for (int c = threadIdx.x; c < 2048; c += 256) o[c] = bf16(x[c]);
+}

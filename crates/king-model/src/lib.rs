@@ -7,12 +7,15 @@ pub mod hc_moe;
 pub mod ple;
 pub mod forward;
 pub mod gemv_fast;
+pub mod vdense;
 pub mod mmq;
+pub mod vmoe;
 pub mod sampler;
 pub mod spec;
 pub mod dflash;
 pub mod spec_df;
 pub mod vision;
+pub mod v0e;
 
 use king_cuda::{DevBuf, Stream};
 

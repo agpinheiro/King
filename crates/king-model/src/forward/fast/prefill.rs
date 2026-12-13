@@ -45,6 +45,8 @@ fn fa1_on() -> bool { std::env::var("QR_PF_FA1").map_or(true, |v| v != "0") }
 /// (no minimo 64: o rascunho mora no xn).
 fn gdn_chunk_min() -> usize { std::env::var("QR_PF_GDN").ok().and_then(|v| v.parse().ok()).map_or(64, |n: usize| if n == 0 { usize::MAX } else { n.max(64) }) }
 /// hc_pre fundido no fim do matmul do hc_up (MMQ Q6_K)? `QR_PF_HCE=0` volta ao gate na memoria + `hc_pre_t`.
+/// A projecao do indexer na verificacao fora do S6 pelo GEMV de m colunas da V0b (BF16 direto); `QR_V_IX=0` volta ao sgemm.
+fn vdense_ix() -> bool { std::env::var("QR_V_IX").map_or(true, |v| v != "0") }
 fn hce_on() -> bool { std::env::var("QR_PF_HCE").map_or(true, |v| v != "0") }
 /// `a` quantizado uma vez por token e copiado para as colunas dos pares (o shared reaproveita a quantizacao)? `QR_PF_GQ=0`
 /// volta ao `mmq_quant_d4` com gather, que relia o `a` f32 8 vezes (um por par).
@@ -54,7 +56,7 @@ const LEND_MIN: usize = 2048;
 const NCAT: usize = 10;
 const CATS: [&str; NCAT] = ["hc (mix/norm/post)", "densos (gemv_t)", "GDN recorrencia", "atencao", "indexer QSA", "roteador", "experts", "shared", "PLE", "cabeca/logits"];
 
-pub(super) struct PfK { _m: Module, proj: Function, qk: Function, pool: Function, ring: Function, score: Function, score_t: Function, select: Function, attn: Function, fa: Function,
+pub(super) struct PfK { _m: Module, proj: Function, qk: Function, pool: Function, ring: Function, pool_d: Function, ring_d: Function, score: Function, score_t: Function, select: Function, attn: Function, fa: Function,
     vis_put: Function, group: Function, gather: Function, scatter: Function, sgemm: Function, sgemm_bf: Function, mq: Option<Mmq>,
     /// As duas entradas de bloco do host (`PfIn`), guardadas entre prefills: fixar a memoria custa caro.
     inb: Cell<Option<Box<[PfIn; 2]>>> }
@@ -77,13 +79,13 @@ fn pin_as<T: Copy>(b: &mut PinnedBuf) -> &mut [T] {
 /// Monta o bloco seguinte no host enquanto a GPU roda o atual? `QR_PF_AHEAD=0` monta depois do sync, com a GPU parada.
 fn ahead_on() -> bool { std::env::var("QR_PF_AHEAD").map_or(true, |v| v != "0") }
 impl PfK {
-    fn new(nsm: usize) -> Res<Self> {
+    pub(super) fn new(nsm: usize) -> Res<Self> {
         let m = Module::load(king_cuda::cubin::PREFILL).map_err(e)?;
         let f = |n: &str| m.function(n).map_err(e);
         let attn = f("pf_attn")?;
         attn.set_max_dynamic_smem(ATTN_SMEM as u32).map_err(e)?;
         let mq = if mmq_on() { Some(Mmq::new(nsm).map_err(e)?) } else { None };
-        Ok(Self { mq, inb: Cell::new(None), vis_put: f("pf_vis_put")?, fa: f("pf_fa")?, sgemm: f("pf_sgemm_nt")?, sgemm_bf: f("pf_sgemm_bf16")?, group: f("pf_moe_group")?, gather: f("pf_moe_gather")?, scatter: f("pf_moe_scatter")?, proj: f("pf_ix_proj")?, qk: f("pf_ix_qk")?, pool: f("pf_ix_pool")?, ring: f("pf_ix_ring")?, score: f("pf_ix_score")?, score_t: f("pf_ix_score_t")?, select: f("pf_ix_select")?, attn, _m: m })
+        Ok(Self { mq, inb: Cell::new(None), vis_put: f("pf_vis_put")?, fa: f("pf_fa")?, sgemm: f("pf_sgemm_nt")?, sgemm_bf: f("pf_sgemm_bf16")?, group: f("pf_moe_group")?, gather: f("pf_moe_gather")?, scatter: f("pf_moe_scatter")?, proj: f("pf_ix_proj")?, qk: f("pf_ix_qk")?, pool: f("pf_ix_pool")?, ring: f("pf_ix_ring")?, pool_d: f("pf_ix_pool_d")?, ring_d: f("pf_ix_ring_d")?, score: f("pf_ix_score")?, score_t: f("pf_ix_score_t")?, select: f("pf_ix_select")?, attn, _m: m })
     }
 }
 
@@ -105,7 +107,7 @@ fn moe_g(npair: usize) -> usize {
 /// bb = saida do delta | entrada do ssm_out (ou pregate | gated), depois gate;up dos experts, e o ple_embd.
 /// GDN em chunks: o rascunho (`gdn::chunk_scratch`) mora em xn (T, A) e logits_r (b, gamma), livres entre o
 /// hc_pre e o hc_post_norm (cabe com T >= 64: 8 KiB e 392 B por token de T arredondado para 64).
-struct Ws {
+pub(super) struct Ws {
     t: usize,
     r: DevBuf, xn: DevBuf, li: DevBuf, lo: DevBuf, inj: DevBuf, a: DevBuf,
     /// Escala da norma [T][4] que o post_norm grava no lugar do xn quando o hc_up fundido refaz o xn do R (`hck`).
@@ -469,7 +471,7 @@ impl<'g> Model<'g> {
     }
 
     /// QR_PF_PROF=1: sincroniza e soma o tempo desde o ultimo `tick` na categoria `cat`.
-    fn tick(&self, w: &Ws, cat: usize) -> Res<()> {
+    pub(super) fn tick(&self, w: &Ws, cat: usize) -> Res<()> {
         if let Some(p) = &w.prof {
             self.s.sync().map_err(e)?;
             let mut p = p.borrow_mut();
@@ -481,7 +483,7 @@ impl<'g> Model<'g> {
     }
 
     /// `y[n*ldy + m] = sum_k W[m][k] x[n*ldx + k]` (m < rows, n < t, k < cols) em f32: `pf_sgemm_nt` (W F32) ou `pf_sgemm_bf16`.
-    fn sgemm(&self, bf: bool, wp: u64, ldw: usize, rows: usize, x: u64, ldx: usize, t: usize, cols: usize, y: u64, ldy: usize) -> Res<()> {
+    pub(super) fn sgemm(&self, bf: bool, wp: u64, ldw: usize, rows: usize, x: u64, ldx: usize, t: usize, cols: usize, y: u64, ldy: usize) -> Res<()> {
         let k = self.fast.as_ref().unwrap().pf.get().unwrap();
         if cols % 16 != 0 || ldx % 4 != 0 || ldw % 4 != 0 { return Err("sgemm: cols % 16, ldx % 4 e ldw % 4".into()); }
         let l = Launch { grid: (rows.div_ceil(64) as u32, t.div_ceil(64) as u32, 1), block: (256, 1, 1), smem: 0 };
@@ -577,29 +579,44 @@ impl<'g> Model<'g> {
 
     /// `rp`: posicoes do rope da coluna 0 (`RP_BYTES`, com imagens) ou 0.
     #[allow(clippy::too_many_arguments)]
-    fn pf_layer(&self, fw: &FastW, w: &Ws, il: usize, t: usize, pos0: usize, qsa: bool, rp: u64) -> Res<()> {
+    pub(super) fn pf_layer(&self, fw: &FastW, w: &Ws, il: usize, t: usize, pos0: usize, qsa: bool, rp: u64) -> Res<()> {
         let (s, lw, tt) = (&self.s, &fw.layers[il], w.t);
-        self.pmix(fw, w, &lw.hc[0], t, il != 0 && il != self.ple_il, w.a.ptr, self.hcq(fw, w, &lw.hc[0].down) != 0)?;
-        if let (Some(h), true) = (self.hook.as_ref(), il >= 20 && il <= 36 && il % 4 == 0) { h.rows(s, w.a.ptr, t, pos0, (il - 20) / 4)?; }   // gancho do DFlash2
+        // HC_MIX fundido da V0b (verificacao fora do S6): o combine do MoE da camada anterior (y, y2, sgate ainda nos scratch do Vmoe) entra aqui;
+        // a camada 0 e a da PLE (R mexido entre o combine e a norma) seguem o pmix de sempre, e o combine delas fica por conta do pmix/hc_post_t.
+        let vhc = fw.vk.get().filter(|v| v.on() && v.hc_on());
+        let fuse0 = vhc.is_some() && il != 0 && il != self.ple_il;
+        if let (Some(vk), true) = (vhc, fuse0) {
+            let (my, msh) = vk.mo_parts();
+            vk.hc(s, t, w.r.ptr, Some((my, 1, msh, vk.sgate(), vk.inj_f.ptr)), &lw.hc[0], w.a.ptr, vk.inj_a.ptr)?;
+        } else { self.pmix(fw, w, &lw.hc[0], t, il != 0 && il != self.ple_il, w.a.ptr, self.hcq(fw, w, &lw.hc[0].down) != 0)?; }
+        let inj0 = if fuse0 { vhc.unwrap().inj_a.ptr } else { w.inj.ptr };   // inject da HC do misturador
+        let injf = vhc.map_or(w.inj.ptr, |v| v.inj_f.ptr);                  // inject da HC da FFN
+        if let (Some(h), true) = (self.hook.as_ref(), il >= 20 && il <= 36 && il % 4 == 0) { if fw.vk.get().is_some_and(|v| v.on()) { h.rows_d(s, w.a.ptr, t, w.pos.ptr, (il - 20) / 4)?; } else { h.rows(s, w.a.ptr, t, pos0, (il - 20) / 4)?; } }   // gancho do DFlash2
+        if il % 4 == 3 && let Some(vk) = fw.vk.get().filter(|v| v.on()) { vk.stash_a(s, il, w.a.ptr, t)?; }   // verificacao fora do S6 (verify.rs)
         let (bo, by) = (w.bb.ptr, Ws::at(&w.bb, tt * 4096));
         match &lw.mixer {
             FMixer::Gdn { qkvz, ba, out, w: gw } => {
-                self.pmm(fw, w, qkvz, w.a.ptr, N_EMBD, w.big.ptr, t, 0)?;
-                self.pmm(fw, w, ba, w.a.ptr, N_EMBD, w.ba.ptr, t, 0)?;
+                if !self.vdense(fw, 0, il, t, w.a.ptr, N_EMBD, fuse0, false)? {
+                    self.pmm(fw, w, qkvz, w.a.ptr, N_EMBD, w.big.ptr, t, 0)?;
+                    self.pmm(fw, w, ba, w.a.ptr, N_EMBD, w.ba.ptr, t, 0)?;
+                }
                 self.tick(w, 1)?;
                 let st = self.gdn[il].as_ref().unwrap();
-                if t >= gdn_chunk_min() {
+                if let Some(vk) = fw.vk.get().filter(|v| v.on()) {
+                    // verificacao fora do S6: o estado fica depois da coluna 0 e as outras vao para `pend` (verify.rs)
+                    vk.gdn(&self.gdn_k, s, il, gw, st, Ws::at(&w.big, tt * 12288), bo, w.big.ptr, w.ba.ptr, by, t)?;
+                } else if t >= gdn_chunk_min() {
                     let (a, b) = crate::gdn::chunk_scratch(t);
                     assert!(a <= w.xn.bytes && b <= w.logits_r.bytes);
                     gdn_chunk_t(&self.gdn_k, s, gw, st, Ws::at(&w.big, tt * 12288), bo, w.big.ptr, w.ba.ptr, by, t, w.xn.ptr, w.logits_r.ptr).map_err(e)?;
                 } else { gdn_decode_t(&self.gdn_k, s, gw, st, Ws::at(&w.big, tt * 12288), bo, w.big.ptr, w.ba.ptr, by, t).map_err(e)?; }
                 self.tick(w, 2)?;
-                self.pmm(fw, w, out, by, 4096, w.y.ptr, t, 0)?;
+                if !self.vdense(fw, 1, il, t, by, 4096, false, vhc.is_some())? { self.pmm(fw, w, out, by, 4096, w.y.ptr, t, 0)?; }
                 self.tick(w, 1)?;
             }
             FMixer::Attn { qkv, o, qn, kn } => {
                 let kv = self.kv[il].as_ref().unwrap();
-                self.pmm(fw, w, qkv, w.a.ptr, N_EMBD, w.big.ptr, t, 0)?;
+                if !self.vdense(fw, 0, il, t, w.a.ptr, N_EMBD, fuse0, false)? { self.pmm(fw, w, qkv, w.a.ptr, N_EMBD, w.big.ptr, t, 0)?; }
                 self.tick(w, 1)?;
                 let (qnb, qrb) = (Ws::at(&w.big, tt * 12288), Ws::at(&w.big, tt * 16384));
                 self.attn.prep_t(s, w.big.ptr, qn, kn, w.pos.ptr, kv, qnb, qrb, w.kn.ptr, t, rp).map_err(e)?;
@@ -616,7 +633,9 @@ impl<'g> Model<'g> {
                 } else {
                     let (mut q, mut x, mut kc, mut vc, mut mc, mut pp, mut clp, mut nclp) = (qrb, w.big.ptr, kv.k.ptr, kv.v.ptr, kv.max_ctx as u32, w.pos.ptr, cl, ncl);
                     let (mut sc, mut kvm, mut pg, mut gt) = (1.0f32 / 16.0, kv.kvm() | if fa1_on() { 0 } else { 4 } | if q4h_on() { 0 } else { 8 }, bo, by);
-                    if fa_on() {
+                    if let (Some(vk), true) = (fw.vk.get().filter(|v| v.on() && std::env::var("QR_V_ATTN").map_or(true, |x| x != "0")), cl != 0 && (kv.kvm() & 3) == 3) {
+                        vk.attn(s, qrb, w.big.ptr, kv.k.ptr, kv.v.ptr, kv.max_ctx as u32, w.pos.ptr, cl, ncl, by, t)?;
+                    } else if fa_on() {
                         let mut tt = t as i32;
                         // SAFETY: pf_fa(as do pf_attn, int T); grid (N_KV, pares / FA_WARPS).
                         unsafe { s.launch(k.fa, Launch { grid: (N_KV as u32, t.div_ceil(2).div_ceil(FA_WARPS) as u32, 1), block: (32 * FA_WARPS as u32, 1, 1), smem: FA_SMEM as u32 },
@@ -628,21 +647,45 @@ impl<'g> Model<'g> {
                     }
                 }
                 self.tick(w, 3)?;
-                self.pmm(fw, w, o, by, 4096, w.y.ptr, t, 0)?;
+                if !self.vdense(fw, 1, il, t, by, 4096, false, vhc.is_some())? { self.pmm(fw, w, o, by, 4096, w.y.ptr, t, 0)?; }
                 self.tick(w, 1)?;
             }
         }
+        if let Some(vk) = vhc {
+            let (yp, ny) = vk.dres(1, il, t).ok_or("HC fundido: plano do misturador ausente")?;
+            vk.hc(s, t, w.r.ptr, Some((yp, ny, 0, 0, inj0)), &lw.hc[1], w.a.ptr, injf)?;
+        } else {
         let q1 = self.hcq(fw, w, &lw.hc[1].down);
         self.hcm.hc_post_norm_t(s, w.y.ptr, w.r.ptr, w.inj.ptr, lw.hc[1].norm.ptr, w.xn.ptr, q1, self.hck(fw, w, &lw.hc[1]), t).map_err(e)?;
         self.pmix(fw, w, &lw.hc[1], t, true, w.a.ptr, q1 != 0)?;
+        }
         let rt = &lw.router;
-        if rt.ty == GgmlType::F32 && rt.cols % 16 == 0 && std::env::var("QR_PF_SGEMM").map_or(true, |v| v != "0") {
+        let vk = fw.vk.get().filter(|v| v.on() && std::env::var("QR_V_ROUTE").map_or(true, |x| x != "0"));
+        if let Some(vk) = vk { vk.route(s, t, rt.buf.ptr, w.a.ptr, w.ids.ptr, w.wts.ptr)?; }
+        else if rt.ty == GgmlType::F32 && rt.cols % 16 == 0 && std::env::var("QR_PF_SGEMM").map_or(true, |v| v != "0") {
             // roteador F32 (repacked = linha a linha) num GEMM f32 em tiles 64x64: o peso sai da DRAM uma vez por bloco
             self.sgemm(false, rt.buf.ptr, rt.cols, rt.rows, w.a.ptr, N_EMBD, t, rt.cols, w.logits_r.ptr, rt.rows)?;
         } else { self.pgt(fw, rt, w.a.ptr, N_EMBD, w.logits_r.ptr, t)?; }
-        self.hcm.moe_route_t(s, w.logits_r.ptr, w.ids.ptr, w.wts.ptr, t).map_err(e)?;
+        if vk.is_none() { self.hcm.moe_route_t(s, w.logits_r.ptr, w.ids.ptr, w.wts.ptr, t).map_err(e)?; }
         self.tick(w, 5)?;
         let (g, d) = (&lw.exp_gu, &lw.exp_down);
+        let vmoe = vk.is_some() && std::env::var("QR_V_MOE").map_or(true, |x| x != "0") && matches!(g.ty, GgmlType::IQ4XS | GgmlType::Q5K) && matches!(d.ty, GgmlType::Q4K | GgmlType::Q5K)
+            && lw.sh_gu.ty == GgmlType::Q8_0 && lw.sh_down.ty == GgmlType::Q8_0;
+        let ed = w.big.ptr;
+        // QR_V_MOECMP=1 (depuracao, sem grafo): roda o MoE fundido e o MMQ do prefill nas mesmas entradas e imprime a diferenca do ffn
+        let cmp = vmoe && std::env::var("QR_V_MOECMP").is_ok_and(|v| v == "1");
+        let mut fused = Vec::new();
+        if cmp {
+            vk.unwrap().moe(s, g, d, &lw.sh_gu, &lw.sh_down, w.ids.ptr, w.wts.ptr, w.a.ptr, t, w.sh.ptr, true)?;
+            fused = crate::download(s, &w.sh, t * N_EMBD).map_err(e)?;
+        }
+        let vmoe = vmoe && !cmp;
+        if vmoe {
+            // V0a: roteados + compartilhado num kernel persistente (peso lido uma vez para as colunas); `w.sh` recebe a saida somada
+            let defer = vhc.is_some() && il + 1 != self.ple_il && il + 1 < N_LAYER;   // o combine fica no HC fundido da proxima camada
+            vk.unwrap().moe(s, g, d, &lw.sh_gu, &lw.sh_down, w.ids.ptr, w.wts.ptr, w.a.ptr, t, w.sh.ptr, !defer)?;
+            self.tick(w, 6)?;
+        } else {
         let (gu, ed) = (w.bb.ptr, w.big.ptr);
         let mmq_moe = std::env::var("QR_MMQ_MOE").map_or(true, |v| v != "0");
         // o `a` quantizado por token (D4, K 2048) vai para as colunas dos pares; o shared reaproveita essa quantizacao
@@ -697,14 +740,34 @@ impl<'g> Model<'g> {
             _ => fw.fast.gemv_t_sw(s, m.ty, m.buf.ptr, w.sgu.ptr, 2 * N_FF, w.sh.ptr, m.rows, m.cols, t, true).map_err(e)?,
         }
         self.tick(w, 7)?;
+        }
+        if cmp {
+            let sg = vk.unwrap().sgate();
+            self.hcm.moe_out_t(s, ed, w.wts.ptr, w.sh.ptr, sg, 1, w.moe.ptr, w.ffn.ptr, t).map_err(e)?;
+            let refv = crate::download(s, &w.ffn, t * N_EMBD).map_err(e)?;
+            let ids = crate::download(s, &w.ids, t * N_USED).map_err(e)?;
+            for c in 0..t {
+                let (f, r) = (&fused[c * N_EMBD..(c + 1) * N_EMBD], &refv[c * N_EMBD..(c + 1) * N_EMBD]);
+                let (mut dd, mut rr, mut mx) = (0f64, 0f64, 0f32);
+                for i in 0..N_EMBD { let x = f[i] - r[i]; dd += (x * x) as f64; rr += (r[i] * r[i]) as f64; mx = mx.max(x.abs()); }
+                eprintln!("MOECMP il {il} col {c}: rel L2 {:.4} max {:.4} |ref| {:.3} ids {:?}", (dd / rr.max(1e-30)).sqrt(), mx, rr.sqrt(), &ids[c * N_USED..(c + 1) * N_USED].iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+            }
+        }
         let next = if il + 1 < N_LAYER { &fw.layers[il + 1].hc[0] } else { &fw.head_hc };
-        let sgate = w.logits_r.ptr + (N_EXPERT * 4) as u64;
-        if il + 1 != self.ple_il {
+        let (sgate, ssg) = if let Some(vk) = vk { (vk.sgate(), 1) } else { (w.logits_r.ptr + (N_EXPERT * 4) as u64, N_ROUTER) };
+        if vmoe {
+            // `w.sh` ja e o ffn das colunas: o mesmo que `moe_post_norm_t` / `moe_out_t` + `hc_post_t`, a partir da soma pronta
+            if vhc.is_some() && il + 1 != self.ple_il && il + 1 < N_LAYER { /* combine no HC fundido da proxima camada */ }
+            else if il + 1 != self.ple_il {
+                let q = self.hcq(fw, w, &next.down);
+                self.hcm.hc_post_norm_t(s, w.sh.ptr, w.r.ptr, injf, next.norm.ptr, w.xn.ptr, q, self.hck(fw, w, next), t).map_err(e)?;
+            } else { self.hcm.hc_post_t(s, w.sh.ptr, w.r.ptr, injf, w.r.ptr, t).map_err(e)?; }
+        } else if il + 1 != self.ple_il {
             let q = self.hcq(fw, w, &next.down);
-            self.hcm.moe_post_norm_t(s, ed, w.wts.ptr, w.sh.ptr, sgate, N_ROUTER, w.r.ptr, w.inj.ptr, next.norm.ptr, w.xn.ptr, q, self.hck(fw, w, next), t).map_err(e)?;
+            self.hcm.moe_post_norm_t(s, ed, w.wts.ptr, w.sh.ptr, sgate, ssg, w.r.ptr, w.inj.ptr, next.norm.ptr, w.xn.ptr, q, self.hck(fw, w, next), t).map_err(e)?;
         }
         else {
-            self.hcm.moe_out_t(s, ed, w.wts.ptr, w.sh.ptr, sgate, N_ROUTER, w.moe.ptr, w.ffn.ptr, t).map_err(e)?;
+            self.hcm.moe_out_t(s, ed, w.wts.ptr, w.sh.ptr, sgate, ssg, w.moe.ptr, w.ffn.ptr, t).map_err(e)?;
             self.hcm.hc_post_t(s, w.ffn.ptr, w.r.ptr, w.inj.ptr, w.r.ptr, t).map_err(e)?;
         }
         self.tick(w, 0)
@@ -716,15 +779,40 @@ impl<'g> Model<'g> {
         let (s, k) = (&self.s, fw.pf.get().unwrap());
         let [wp, nw, st] = fw.s6.get().unwrap().ix[il].ok_or("QSA sem indexer nesta camada")?;
         let (ix, qi, kr, sc, cl, ncl, scs) = w.ix.as_ref().unwrap();
+        let graph = fw.vk.get().is_some_and(|v| v.on());   // verificacao fora do S6: so kernels com a posicao no dispositivo (CUDA graph)
         // SAFETY: assinaturas em prefill.cu (pf_ix_*); ponteiros de dispositivo vivos ate o fim do prefill.
         unsafe {
-            if gemm_on() { self.sgemm(true, wp, N_EMBD, IXR, w.a.ptr, N_EMBD, t, N_EMBD, ix.ptr, IXR)?; }
+            if graph && vdense_ix() {
+                let vk = fw.vk.get().unwrap();
+                vk.vd.run(s, vk.ixp.borrow().get(&(t, il)).ok_or("indexer: plano da V0b nao preparado (pf_prep_ix)")?).map_err(e)?;
+            }
+            else if gemm_on() { self.sgemm(true, wp, N_EMBD, IXR, w.a.ptr, N_EMBD, t, N_EMBD, ix.ptr, IXR)?; }
             else {
                 let (mut a0, mut a1, mut a2) = (wp, w.a.ptr, ix.ptr);
                 s.launch(k.proj, Launch { grid: ((IXR / 16) as u32, t as u32, 1), block: (512, 1, 1), smem: 0 }, &mut [arg!(a0), arg!(a1), arg!(a2)]).map_err(e)?;
             }
-            let (mut b0, mut b1, mut b2, mut b3, mut b4, mut b5) = (ix.ptr, nw, w.pos.ptr, qi.ptr, kr.ptr, rp);
-            s.launch(k.qk, Launch { grid: (t as u32, 1, 1), block: (160, 1, 1), smem: 0 }, &mut [arg!(b0), arg!(b1), arg!(b2), arg!(b3), arg!(b4), arg!(b5)]).map_err(e)?;
+            let (mut np, mut ps) = (1i32, 0i32);
+            let mut b0 = ix.ptr;
+            if graph && vdense_ix() {   // a V0b deixa `ks` planos de somas parciais em `ix_part`
+                let vk = fw.vk.get().unwrap();
+                (b0, np, ps) = (vk.ix_part.ptr, vk.ixp.borrow()[&(t, il)].ks[0] as i32, (8 * IXR) as i32);
+            }
+            let (mut b1, mut b2, mut b3, mut b4, mut b5) = (nw, w.pos.ptr, qi.ptr, kr.ptr, rp);
+            s.launch(k.qk, Launch { grid: (t as u32, 1, 1), block: (160, 1, 1), smem: 0 }, &mut [arg!(b0), arg!(b1), arg!(b2), arg!(b3), arg!(b4), arg!(b5), arg!(np), arg!(ps)]).map_err(e)?;
+            if graph {
+                let (mut c0, mut c1, mut c2, mut c3, mut c4, mut c5) = (kr.ptr, nw, st, w.pos.ptr, t as i32, rp);
+                s.launch(k.pool_d, Launch { grid: (t.div_ceil(4) as u32, 1, 1), block: (32, 1, 1), smem: 0 }, &mut [arg!(c0), arg!(c1), arg!(c2), arg!(c3), arg!(c4), arg!(c5)]).map_err(e)?;
+                let nr = 4.min(t);
+                let (mut d0, mut d1, mut d2, mut d3) = (kr.ptr, st, w.pos.ptr, (t - nr) as i32);
+                s.launch(k.ring_d, Launch { grid: (nr as u32, 1, 1), block: (128, 1, 1), smem: 0 }, &mut [arg!(d0), arg!(d1), arg!(d2), arg!(d3)]).map_err(e)?;
+                // posicao e densa/esparsa so no dispositivo (ncl = -1: densa): a grade cobre o contexto inteiro e as colunas curtas saem logo
+                let maxnv = self.kv[il].as_ref().ok_or("sem KV")?.max_ctx >> 2;
+                let (mut e0, mut e1, mut e2, mut e3, mut e4) = (qi.ptr, st, w.pos.ptr, sc.ptr, *scs as i32);
+                s.launch(k.score, Launch { grid: (maxnv.div_ceil(64) as u32, t as u32, 1), block: (256, 1, 1), smem: 0 }, &mut [arg!(e0), arg!(e1), arg!(e2), arg!(e3), arg!(e4)]).map_err(e)?;
+                let (mut f0, mut f1, mut f2, mut f3, mut f4) = (sc.ptr, *scs as i32, w.pos.ptr, cl.ptr, ncl.ptr);
+                s.launch(k.select, Launch { grid: (t as u32, 1, 1), block: (512, 1, 1), smem: 0 }, &mut [arg!(f0), arg!(f1), arg!(f2), arg!(f3), arg!(f4)]).map_err(e)?;
+                return Ok((cl.ptr, ncl.ptr));
+            }
             let pf = pos0 + ((3 - (pos0 & 3)) & 3);
             if pf < pos0 + t {
                 let np = (pos0 + t - 1 - pf) / 4 + 1;
@@ -754,6 +842,75 @@ impl<'g> Model<'g> {
             g0 += tg;
         }
         Ok((cl.ptr, ncl.ptr))
+    }
+}
+
+fn vdense_mix() -> bool { std::env::var("QR_V_DENSE").map_or(true, |x| x != "0") }
+
+impl Model<'_> {
+    /// Densos do misturador pela V0b (so na verificacao fora do S6): falso se desligado ou sem plano (volta ao MMQ).
+    fn vdense(&self, fw: &FastW, grp: usize, il: usize, t: usize, x: u64, xs: usize, quantized: bool, planes: bool) -> Res<bool> {
+        match fw.vk.get().filter(|v| v.on() && vdense_mix()) { Some(vk) => vk.dense(&self.s, grp, il, t, x, xs, quantized, planes), None => Ok(false) }
+    }
+    /// Planos da V0b dos densos do misturador (grupo 0: qkvz + ba ou qkv sobre `a`; grupo 1: saida sobre o resultado do misturador) para `t` colunas.
+    pub(super) fn pf_prep_dense(&self, fw: &FastW, w: &Ws, t: usize) -> Res<()> {
+        let Some(vk) = fw.vk.get().filter(|_| vdense_mix()) else { return Ok(()) };
+        let mut hc_ok = std::env::var("QR_V_HC").map_or(true, |x| x != "0") && std::env::var("QR_V_MOE").map_or(true, |x| x != "0") && std::env::var("QR_V_ROUTE").map_or(true, |x| x != "0")
+            && !std::env::var("QR_V_MOECMP").is_ok_and(|v| v == "1");
+        for (il, lw) in fw.layers.iter().enumerate() {
+            hc_ok &= lw.hc.iter().all(|h| h.down.ty == GgmlType::Q8_0 && h.down.rows == 260 && h.down.cols == 8192 && h.up.ty == GgmlType::Q6K && h.up.rows == 8192 && h.up.cols == 256)
+                && matches!(lw.exp_gu.ty, GgmlType::IQ4XS | GgmlType::Q5K) && matches!(lw.exp_down.ty, GgmlType::Q4K | GgmlType::Q5K) && lw.sh_gu.ty == GgmlType::Q8_0 && lw.sh_down.ty == GgmlType::Q8_0;
+            match &lw.mixer {
+                FMixer::Gdn { qkvz, ba, out, .. } => {
+                    vk.dprep(0, il, t, &[(qkvz, w.big.ptr), (ba, w.ba.ptr)], N_EMBD)?;
+                    vk.dprep(1, il, t, &[(out, w.y.ptr)], 4096)?;
+                }
+                FMixer::Attn { qkv, o, .. } => {
+                    vk.dprep(0, il, t, &[(qkv, w.big.ptr)], N_EMBD)?;
+                    vk.dprep(1, il, t, &[(o, w.y.ptr)], 4096)?;
+                }
+            }
+            hc_ok &= vk.dres(0, il, t).is_some() && vk.dres(1, il, t).is_some_and(|r| r.1 <= 4);
+        }
+        vk.set_hc(hc_ok);
+        Ok(())
+    }
+    /// Planos da V0b (projecao do indexer) das camadas de atencao para `t` colunas; criados fora da captura do graph (alocam e sincronizam).
+    pub(super) fn pf_prep_ix(&self, fw: &FastW, w: &Ws, t: usize) -> Res<()> {
+        let (Some(vk), Some(_), Some(k6)) = (fw.vk.get(), w.ix.as_ref(), fw.s6.get()) else { return Ok(()) };
+        for il in (3..N_LAYER).step_by(4) {
+            if vk.ixp.borrow().contains_key(&(t, il)) { continue; }
+            let [wp, ..] = k6.ix[il].ok_or("QSA sem indexer nesta camada")?;
+            let seg = crate::vdense::Seg { w: wp, ty: GgmlType::BF16, rows: IXR, k: N_EMBD, x: w.a.ptr, xds: 0, xs: N_EMBD, y: vk.ix_part.ptr, ys: IXR };
+            let p = vk.vd.plan(&[seg], t, 0).map_err(e)?;
+            vk.ixp.borrow_mut().insert((t, il), p);
+        }
+        Ok(())
+    }
+}
+
+/// Interface para a verificacao fora do S6 (`verify.rs`): o workspace de poucas colunas e o que ela precisa dele.
+impl Ws {
+    pub(super) fn open(t: usize, qsa_ctx: Option<usize>) -> Res<Self> { Self::new(t, qsa_ctx, None) }
+    /// R das colunas ([t][R_LEN]), posicoes (u32), PLE (entrada [t][2048], key/value/g em `big`), entrada da cabeca [t][2048].
+    pub(super) fn r(&self) -> u64 { self.r.ptr }
+    pub(super) fn pos(&self) -> &DevBuf { &self.pos }
+    pub(super) fn ple_in(&self) -> &DevBuf { &self.bb }
+    /// key [t][8192], value [t][2048] e o scratch `g` [t][4][2] da PLE, em `big`
+    pub(super) fn ple_scr(&self) -> (u64, u64, u64) { (self.big.ptr, Self::at(&self.big, self.t * 8192), Self::at(&self.big, self.t * 18432)) }
+    pub(super) fn head_in(&self) -> u64 { self.c.ptr }
+    /// QR_PF_PROF=1: o relogio das categorias recomeca (depois de um sync) / as somas desde a ultima leitura, zeradas.
+    pub(super) fn prof_off(&self) -> bool { self.prof.is_none() }
+    pub(super) fn prof_start(&self) { if let Some(p) = &self.prof { p.borrow_mut().1 = Instant::now(); } }
+    pub(super) fn prof_take(&self) -> Option<Vec<(&'static str, f64)>> {
+        self.prof.as_ref().map(|p| { let mut p = p.borrow_mut(); let v = CATS.iter().copied().zip(p.0.iter().copied()).collect(); p.0 = [0.0; NCAT]; v })
+    }
+}
+
+impl Model<'_> {
+    /// A mistura da cabeca de `t` colunas: a entrada da cabeca em `w.c` (como no fim de cada bloco do prefill).
+    pub(super) fn pf_head(&self, fw: &FastW, w: &Ws, t: usize) -> Res<()> {
+        self.pmix(fw, w, &fw.head_hc, t, true, w.c.ptr, self.hcq(fw, w, &fw.head_hc.down) != 0)
     }
 }
 

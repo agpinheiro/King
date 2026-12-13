@@ -40,7 +40,7 @@ __device__ __forceinline__ uint4 ldw(const uint4* p) { return __ldcs(p); }
 // ---------------------------------------------------------------------------------------------------- tabela IQ4 com sinal
 #define KS4(a, b, c, d) ((u32)((a) & 0xff) | ((u32)((b) & 0xff) << 8) | ((u32)((c) & 0xff) << 16) | ((u32)((d) & 0xff) << 24))
 // 8 nibbles (4 bytes) -> (valores dos nibbles baixos, valores dos altos) como 4 int8 com sinal cada
-__device__ __forceinline__ uint2 iq4s(u32 q4) {
+template <bool PM = false> __device__ __forceinline__ uint2 iq4s(u32 q4) {
     const u32 t0 = KS4(-127, -104, -83, -65), t1 = KS4(-49, -35, -22, -10), t2 = KS4(1, 13, 25, 38), t3 = KS4(53, 69, 89, 113);
     u32 tmp[2];
     const u32 sel = 0x32103210u | ((q4 & 0x88888888u) >> 1);
@@ -49,13 +49,15 @@ __device__ __forceinline__ uint2 iq4s(u32 q4) {
         u32 low = __byte_perm(t0, t1, q4 >> (16 * i)), high = __byte_perm(t2, t3, q4 >> (16 * i));
         tmp[i] = __byte_perm(low, high, sel >> (16 * i));
     }
+    // PM: sem o destrocar final: (lo0,hi0,lo1,hi1) e (lo2,hi2,lo3,hi3); o x e permutado igual em quant_x<_, true>
+    if (PM) return make_uint2(tmp[0], tmp[1]);
     return make_uint2(__byte_perm(tmp[0], tmp[1], 0x6420), __byte_perm(tmp[0], tmp[1], 0x7531));
 }
 
 // ------------------------------------------------------------------------------------------------ x em int8 (smem)
 // x f32 [n_cols][ld] -> xq int8 [c][kb][XKB] + xs f32 [c][kb * 9 + ib]; K = 2048 (8 blocos de 256): thread t pega 8 floats.
 // Chamado por todas as threads do bloco (256).
-template <bool XM = false> __device__ __forceinline__ void quant_x(const float* __restrict__ x, int m, signed char* xq, float* xs, int t, float* xm = nullptr) {
+template <bool XM = false, bool PM = false> __device__ __forceinline__ void quant_x(const float* __restrict__ x, int m, signed char* xq, float* xs, int t, float* xm = nullptr) {
     float4 f[8][2];
 #pragma unroll
     for (int c = 0; c < 8; c++) if (c < m) { const float4* p = (const float4*)(x + c * 2048 + t * 8); f[c][0] = p[0]; f[c][1] = p[1]; }
@@ -74,6 +76,13 @@ template <bool XM = false> __device__ __forceinline__ void quant_x(const float* 
             w0 |= ((u32)q0 & 0xffu) << (8 * i); w1 |= ((u32)q1 & 0xffu) << (8 * i);
         }
         const int kb = t >> 5, ib = (t >> 2) & 7;
+        if (PM) {   // palavra j = 2w: (x[4w],x[16+4w],x[4w+1],x[17+4w]); j = 2w+1: (x[4w+2],x[18+4w],x[4w+3],x[19+4w]); w = t & 3
+            const int q = t & 3, s1 = (t & ~3) + (q >> 1), s2 = s1 + 2;
+            const u32 a0 = __shfl_sync(0xffffffffu, w0, s1), a1 = __shfl_sync(0xffffffffu, w1, s1);
+            const u32 b0 = __shfl_sync(0xffffffffu, w0, s2), b1 = __shfl_sync(0xffffffffu, w1, s2);
+            const u32 lo4 = (q & 1) ? a1 : a0, hi4 = (q & 1) ? b1 : b0;
+            w0 = __byte_perm(lo4, hi4, 0x5140); w1 = __byte_perm(lo4, hi4, 0x7362);
+        }
         *(uint2*)(xq + c * 8 * XKB + kb * XKB + ib * 32 + (t & 3) * 8) = make_uint2(w0, w1);
         if (XM) { sum += __shfl_xor_sync(0xffffffffu, sum, 1); sum += __shfl_xor_sync(0xffffffffu, sum, 2); }
         if ((t & 3) == 0) { xs[c * 72 + kb * 9 + ib] = a * (1.f / 127.f); if (XM) xm[c * 72 + kb * 9 + ib] = a * (1.f / 127.f) * (float)sum; }
@@ -123,7 +132,7 @@ __device__ __forceinline__ void ld_iq4(UI4& u, const unsigned char* tile, int la
 }
 
 // acumula na lane (sem somar entre lanes) a conta da unidade contra as colunas da mascara
-template <class T> __device__ __forceinline__ void dot_iq4(float (&acc)[8], const T& u, const signed char* xq, const float* xs, int kb, unsigned mask, int diag) {
+template <bool PM = false, class T> __device__ __forceinline__ void dot_iq4(float (&acc)[8], const T& u, const signed char* xq, const float* xs, int kb, unsigned mask, int diag) {
     const float d = hlo(u.t.x); const u32 sh = u.t.x >> 16, sl = u.t.y;
     if (diag == 1) { u32 z = u.t.x ^ u.t.y; for (int k = 0; k < 8; k++) z ^= u.q[k].x ^ u.q[k].y ^ u.q[k].z ^ u.q[k].w; acc[0] += (float)z; return; }
 #pragma unroll
@@ -131,15 +140,20 @@ template <class T> __device__ __forceinline__ void dot_iq4(float (&acc)[8], cons
         const int ls = (int)((sl >> (4 * ib)) & 0xfu) | (int)(((sh >> (2 * ib)) & 3u) << 4);
         const float sc = d * (float)(ls - 32);
         const uint4 pl = u.q[ib];
-        const uint2 v0 = iq4s(pl.x), v1 = iq4s(pl.y), v2 = iq4s(pl.z), v3 = iq4s(pl.w);
+        const uint2 v0 = iq4s<PM>(pl.x), v1 = iq4s<PM>(pl.y), v2 = iq4s<PM>(pl.z), v3 = iq4s<PM>(pl.w);
 #pragma unroll
         for (int c = 0; c < 8; c++) if (mask & (1u << c)) {
             if (diag == 3) { acc[c] += (float)(v0.x ^ v1.x ^ v2.x ^ v3.x ^ v0.y ^ v1.y ^ v2.y ^ v3.y); continue; }
             const uint4* xp = (const uint4*)(xq + c * 8 * XKB + kb * XKB + ib * 32);
             const uint4 x0 = diag == 2 ? make_uint4(c, ib, 3, 4) : xp[0], x1 = diag == 2 ? make_uint4(5, kb, 7, 8) : xp[1];
             int a = 0;
-            a = DPA(v0.x, x0.x, a); a = DPA(v1.x, x0.y, a); a = DPA(v2.x, x0.z, a); a = DPA(v3.x, x0.w, a);
-            a = DPA(v0.y, x1.x, a); a = DPA(v1.y, x1.y, a); a = DPA(v2.y, x1.z, a); a = DPA(v3.y, x1.w, a);
+            if (PM) {
+                a = DPA(v0.x, x0.x, a); a = DPA(v0.y, x0.y, a); a = DPA(v1.x, x0.z, a); a = DPA(v1.y, x0.w, a);
+                a = DPA(v2.x, x1.x, a); a = DPA(v2.y, x1.y, a); a = DPA(v3.x, x1.z, a); a = DPA(v3.y, x1.w, a);
+            } else {
+                a = DPA(v0.x, x0.x, a); a = DPA(v1.x, x0.y, a); a = DPA(v2.x, x0.z, a); a = DPA(v3.x, x0.w, a);
+                a = DPA(v0.y, x1.x, a); a = DPA(v1.y, x1.y, a); a = DPA(v2.y, x1.z, a); a = DPA(v3.y, x1.w, a);
+            }
             acc[c] += sc * xs[c * 72 + kb * 9 + ib] * (float)a;
         }
     }
@@ -165,7 +179,7 @@ vo_gu(const unsigned char* __restrict__ gu, unsigned long long estride, const in
         if (t == 0) ws->nu = nu;
         for (int i = t; i < m * 2048; i += 256) y[i] = 0.f;
     }
-    quant_x(x, m, xq, xs, t);
+    quant_x<false, true>(x, m, xq, xs, t);
     __syncthreads();
     for (int it = s0; it < s0 + cnt; it++) {
         const int u = it / NEXP_TILES, p = it - u * NEXP_TILES;
@@ -175,9 +189,9 @@ vo_gu(const unsigned char* __restrict__ gu, unsigned long long estride, const in
         float ag[8], au[8];
 #pragma unroll
         for (int c = 0; c < 8; c++) { ag[c] = 0.f; au[c] = 0.f; }
-        dot_iq4(ag, cur, xq, xs, kb, mask, diag);
+        dot_iq4<true>(ag, cur, xq, xs, kb, mask, diag);
         if (it + 1 < s0 + cnt) { const int u2 = (it + 1) / NEXP_TILES, p2 = it + 1 - u2 * NEXP_TILES; ld_iq4(cur, gu + (unsigned long long)su.uni[u2] * estride + (unsigned long long)p2 * TIQ4, lane); }
-        dot_iq4(au, nxt, xq, xs, kb, mask, diag);
+        dot_iq4<true>(au, nxt, xq, xs, kb, mask, diag);
 #pragma unroll
         for (int c = 0; c < 8; c++) if (mask & (1u << c)) {
             float g = ag[c], v = au[c];
@@ -326,12 +340,17 @@ __device__ __forceinline__ void ld_q80(UQ8& u, const unsigned char* tile, int la
     u.d = __ldcs((const u32*)(tile + 2048) + lane);
 }
 // unidade `ul` da linha (elementos 64 ul ..): bloco de 256 kb = ul >> 2, sub-blocos 2 (ul & 3) e +1; xq/xs com os passos xqc / xsc por coluna
-__device__ __forceinline__ void dot_q80(float (&acc)[8], const UQ8& u, const signed char* xq, const float* xs, int xqc, int xsc, int ul, int m) {
+template <bool PM = false> __device__ __forceinline__ void dot_q80(float (&acc)[8], const UQ8& u, const signed char* xq, const float* xs, int xqc, int xsc, int ul, int m) {
     const int kb = ul >> 2, ib0 = 2 * (ul & 3);
 #pragma unroll
     for (int b = 0; b < 2; b++) {
         const float d = b ? hhi(u.d) : hlo(u.d);
-        const uint4 q0 = u.q[2 * b], q1 = u.q[2 * b + 1];
+        uint4 q0 = u.q[2 * b], q1 = u.q[2 * b + 1];
+        if (PM) {   // pesos na ordem do x permutado (A0,B0,A1,B1 | A2,B2,A3,B3)
+            const uint4 a = q0, b2 = q1;
+            q0 = make_uint4(__byte_perm(a.x, b2.x, 0x5140), __byte_perm(a.x, b2.x, 0x7362), __byte_perm(a.y, b2.y, 0x5140), __byte_perm(a.y, b2.y, 0x7362));
+            q1 = make_uint4(__byte_perm(a.z, b2.z, 0x5140), __byte_perm(a.z, b2.z, 0x7362), __byte_perm(a.w, b2.w, 0x5140), __byte_perm(a.w, b2.w, 0x7362));
+        }
 #pragma unroll
         for (int c = 0; c < 8; c++) if (c < m) {
             const uint4* xp = (const uint4*)(xq + c * xqc + kb * XKB + (ib0 + b) * 32);
@@ -481,7 +500,7 @@ __device__ __forceinline__ void moe_fused(const unsigned char* __restrict__ gu, 
         __syncthreads();
         if (t == 0) { __threadfence(); atomicAdd(&sy[64], 1u); }
     }
-    quant_x<GF == 1>(x, m, sm.a.g.xq, sm.a.g.xs, t, sm.a.g.xm);
+    quant_x<GF == 1, GF == 0>(x, m, sm.a.g.xq, sm.a.g.xs, t, sm.a.g.xm);
     __syncthreads();
     const int row = lane >> 3, kb8 = lane & 7;
     signed char* wxq = sm.a.d.xq; float* wxs = sm.a.d.xs; float* wxm = sm.a.d.xm;
@@ -499,9 +518,9 @@ __device__ __forceinline__ void moe_fused(const unsigned char* __restrict__ gu, 
             float ag[8], au[8];
 #pragma unroll
             for (int c = 0; c < 8; c++) { ag[c] = 0.f; au[c] = 0.f; }
-            if (GF) dot_kq<1>(ag, cur, sm.a.g.xq, sm.a.g.xs, sm.a.g.xm, kb8, mask, 8 * XKB, 72, diag); else dot_iq4(ag, cur, sm.a.g.xq, sm.a.g.xs, kb8, mask, diag);
+            if (GF) dot_kq<1>(ag, cur, sm.a.g.xq, sm.a.g.xs, sm.a.g.xm, kb8, mask, 8 * XKB, 72, diag); else dot_iq4<true>(ag, cur, sm.a.g.xq, sm.a.g.xs, kb8, mask, diag);
             if (hn) ld_first(cur, rn);
-            if (GF) dot_kq<1>(au, nxt, sm.a.g.xq, sm.a.g.xs, sm.a.g.xm, kb8, mask, 8 * XKB, 72, diag); else dot_iq4(au, nxt, sm.a.g.xq, sm.a.g.xs, kb8, mask, diag);
+            if (GF) dot_kq<1>(au, nxt, sm.a.g.xq, sm.a.g.xs, sm.a.g.xm, kb8, mask, 8 * XKB, 72, diag); else dot_iq4<true>(au, nxt, sm.a.g.xq, sm.a.g.xs, kb8, mask, diag);
 #pragma unroll
             for (int c = 0; c < 8; c++) if (mask & (1u << c)) {
                 float g = ag[c], v = au[c];
@@ -517,9 +536,9 @@ __device__ __forceinline__ void moe_fused(const unsigned char* __restrict__ gu, 
             float ag[8], au[8];
 #pragma unroll
             for (int c = 0; c < 8; c++) { ag[c] = 0.f; au[c] = 0.f; }
-            dot_q80(ag, as_q8(cur), sm.a.g.xq, sm.a.g.xs, 8 * XKB, 72, lane, m);
+            dot_q80<GF == 0>(ag, as_q8(cur), sm.a.g.xq, sm.a.g.xs, 8 * XKB, 72, lane, m);
             if (hn) ld_first(cur, rn);
-            dot_q80(au, as_q8(nxt), sm.a.g.xq, sm.a.g.xs, 8 * XKB, 72, lane, m);
+            dot_q80<GF == 0>(au, as_q8(nxt), sm.a.g.xq, sm.a.g.xs, 8 * XKB, 72, lane, m);
 #pragma unroll
             for (int c = 0; c < 8; c++) if (c < m) {
                 float a = ag[c], b = au[c];
@@ -535,7 +554,7 @@ __device__ __forceinline__ void moe_fused(const unsigned char* __restrict__ gu, 
             if (sg != 2) { wait_ge(&sy[u], 128u); wait_ge(&sy[64], 1u); }
             if (u != qu) {   // as rodadas do bloco sao do mesmo expert: o warp c quantiza a coluna c, os 8 warps usam
                 __syncthreads();
-                if (mask & (1u << wib)) quant_h(h + (u * 8 + wib) * 512, sm.wt[u][wib], wxq + wib * XQW, wxs + wib * 18, wxm + wib * 18, lane);
+                if (diag != 4 && (mask & (1u << wib))) quant_h(h + (u * 8 + wib) * 512, sm.wt[u][wib], wxq + wib * XQW, wxs + wib * 18, wxm + wib * 18, lane);
                 __syncthreads(); qu = u;
             }
             float acc[8];

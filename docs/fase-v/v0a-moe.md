@@ -197,3 +197,37 @@ zerados uma vez (o kernel se reinicia). Grade 2 x SMs blocos x 256 threads, **to
 Bloco gate/up e down com formato misto: instancia `00` (IQ4/Q4_K, camadas 0..39) e `11` (bloco MTP).
 
 Reproduzir: `vmoe_bench types | q5 | numerics | time` (mesmos argumentos acima; `VO_BPS` = blocos por SM).
+
+## Rodada 3
+
+Ultima da fase. Uma medida por mudanca (maquina disputada, m=8 e m=4 primeiro; duas passadas finais iguais a 0,3 us).
+**Meta (<= 3,3 ms/40 com o compartilhado em m=8) nao atingida; melhor: 3,79 ms/40 em m=8 (94,7 us/camada), 2,73 ms em m=4,
+2,02 em m=2, 1,50 em m=1.** Rodada 2 era 3,98 / 2,87 / 2,11 / 1,51.
+
+1. **Sem os 2 prmt finais do decode IQ4: feito, ganho de ~5%.** `iq4s<PM>` devolve (lo0,hi0,lo1,hi1) e (lo2,hi2,lo3,hi3)
+   sem o destrocar; o x e permutado na quantizacao (`quant_x<_, PM>`: por palavra w, (x[4w],x[16+4w],x[4w+1],x[17+4w]) e
+   (x[4w+2],x[18+4w],x[4w+3],x[19+4w]); 4 shfl + 2 prmt por 8 floats, uma vez por bloco). O compartilhado Q8_0 usa o mesmo x:
+   `dot_q80<PM>` permuta os pesos com 8 prmt por bloco (fora do laco de colunas). Q5_K/Q4_K seguem com x natural.
+   Numerica inalterada (kernel vs int8 1e-7..2e-7 em m=1,2; mesmos picos de arredondamento em m=4/8; Q5_K 1,8..2,6e-7).
+   m=8 99,5 -> 94,3 us, m=4 72,0 -> 68,4, m=2 53,0 -> 50,4, m=1 38,0 -> 37,5.
+2. **dp4a em IMMA (`mma.sync m16n8k32 s8`): NAO implementado, descartado com limite medido.** O teto do ganho e o que o
+   dp4a custa: "so decodifica" (diag 3, sem dp4a nem LDS de x) = 87,9 us contra 94,9 us completo em m=8 (66,4 contra
+   68,4 em m=4): no maximo ~7 us (7%) em m=8, ~2 us em m=4, antes de pagar o custo novo. Esse custo e alto: o fragmento A do mma
+   pede que o thread (g, q=lane%4) tenha a palavra q da unidade da linha g; a lane do repack tem as 4 palavras de UMA
+   unidade, entao ha transposicao 4x4 por quad (~8 shfl + 8 selecoes por sub-bloco de 16 B/lane, mais que o decode que
+   se queria aliviar), e as escalas por linha e sub-bloco tambem precisariam ser transpostas para o layout de D. Alem
+   disso a mascara real tem so ~2,3 colunas por expert em m=8 (64 pares (expert, coluna)), entao n=8 do mma desperdica
+   ~70%. Nao ha caminho em que a soma fique positiva.
+3. **h quantizado no produtor: NAO feito; limite medido ~1 us.** Diag 4 (pula o `quant_h` do down: resultado errado, so
+   tempo): m=8 93,4/94,4 us contra 94,7/95,0 com ele (m=4 67,2 contra 68,1). A quantizacao em bloco e as 2 barreiras
+   custam <= 1,3% (m=8), nao justifica mexer no epilogo do gu.
+4. **Ocupacao: nao ha espaco.** `__launch_bounds__(256,3)` pede 3 blocos x ~47 KB = 141 KB de smem estatica, e o SM tem
+   100 KB (2 x 47 = 94 KB ja usa quase tudo); alem disso 3 blocos precisariam de <= 85 registradores (hoje 128, com spill
+   a 24-88 B). Cortar smem para caber exigiria desfazer o x de 8 colunas em smem (o ganho de 3o bloco nao e medivel sem isso).
+
+Onde sobra tempo (m=8, 94,7 us por camada, piso 57,5): so cargas 74,5 (1,30x o piso); so decodifica 87,9; completo
+94,7. Ou seja, 17 us acima das cargas puras, ~13 us de decode que nao se esconde atras das cargas (pipe INT) e ~7 us de
+dp4a + LDS. O que ainda daria algo e reduzir instrucoes do decode (hoje ~6 prmt + 2 lop3/shift por palavra) ou cargas
+em voo (cp.async), mas nenhuma chega a 82 us/camada (3,3 ms) com o que foi medido: o limite de cargas puras (74,5) deixaria
+so ~7 us para todo o resto. Registro como melhor resultado desta fase: **m=8 3,79 ms/40 (kernel `vo_moe_00`, `sg` 0 ou 1)**.
+Para a V2 a integracao e a da rodada 2 (a permutacao de x e interna ao kernel; nada muda na assinatura).

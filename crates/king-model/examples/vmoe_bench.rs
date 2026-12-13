@@ -268,8 +268,9 @@ fn timing(g: &Gguf, v: &Vmoe, s: &Stream, routes: &[Route], gen_from: usize, wan
         // (pf, sg): sg 0 = fence por item, 1 = sinal por rodada (barreira de bloco), 2 = SEM dependencias (so tempo; resultado errado)
         for (pf, sg) in [(0, 0), (0, 1), (8, 1), (0, 2)] { fv.push((pf, sg, fused(pf | (sg << 8), 0).min(fused(pf | (sg << 8), 0)))); }
         let (flo, fdec) = (fused(1 << 8, 1), fused(1 << 8, 3));
+        let fnq = fused(1 << 8, 4);
         let best = fv.iter().take(3).map(|x| x.2).fold(f64::MAX, f64::min);
-        println!("   m={m}: FUNDIDO (roteado + shared, 1 lancamento) sg0 {:.1} | sg1 {:.1} | sg1+pf8 {:.1} | sem dependencias {:.1} | sg1: so cargas {flo:.1}, so decodifica {fdec:.1} | piso {ffloor:.1} -> melhor {:.2}x piso, {:.0} GB/s, ms/40 {:.2} (separado: {:.2})",
+        println!("   m={m}: FUNDIDO (roteado + shared, 1 lancamento) sg0 {:.1} | sg1 {:.1} | sg1+pf8 {:.1} | sem dependencias {:.1} | sg1: so cargas {flo:.1}, so decodifica {fdec:.1}, sem quant_h do down {fnq:.1} | piso {ffloor:.1} -> melhor {:.2}x piso, {:.0} GB/s, ms/40 {:.2} (separado: {:.2})",
             fv[0].2, fv[1].2, fv[2].2, fv[3].2, best / ffloor, fl / (best * 1e-6) / 1e9, 40.0 * best / 1e3, 40.0 * (tot + sh) / 1e3);
         println!("{m:>2} {uni:>6.2} | {tot:>8.1} {tot:>8.1} {t2f:>8.1} | {gu_us:>7.1} {dn_us:>7.1} | {floor:>7.1} {:>7.0} {:>7.2} {:>6} | {lo:>9.1} {:>8.2} | {sh:>7.1} {:>7.2}",
             bytes / (tot * 1e-6) / 1e9, tot / floor, "", lo / floor, 40.0 * (tot + sh) / 1e3);

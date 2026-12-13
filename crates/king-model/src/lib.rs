@@ -8,6 +8,7 @@ pub mod ple;
 pub mod forward;
 pub mod gemv_fast;
 pub mod mmq;
+pub mod vmoe;
 pub mod sampler;
 pub mod spec;
 pub mod dflash;

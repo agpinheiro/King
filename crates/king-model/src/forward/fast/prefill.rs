@@ -27,7 +27,7 @@ const CLMAX: usize = 4 * 512 + 4;
 const TS: usize = 32;
 const ATTN_SMEM: usize = (2 * 32 * 257 + 8 * 256) * 4;
 /// pf_fa (prefill.cu): warps por bloco (pares de tokens) e smem dinamica por warp (FA_WARPS, FA_WSMEM).
-const FA_WARPS: usize = 2;
+const FA_WARPS: usize = 1;
 const FA_SMEM: usize = FA_WARPS * 2 * 16 * 264 * 2;
 /// Atencao do prefill com tensor cores (`pf_fa`)? `QR_PF_FA=0` volta ao `pf_attn` escalar.
 /// PLE (key/value) e projecao do indexer como GEMM f32 (`pf_sgemm_bf16`)? `QR_PF_GEMM=0` volta aos matvec por token.

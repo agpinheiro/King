@@ -325,7 +325,7 @@ extern "C" __global__ void __launch_bounds__(256) pf_attn(const float* q, const 
 // repetido (lista da selecao QSA, ou par misto). Tiles de 16 celulas de K e V em f16 na smem do warp (q4_0 dequantizado na
 // carga), S = Q K^T e O += P V em registradores, softmax online. Mesmas entradas e saidas do pf_attn.
 // grid (NKV, ceil(ceil(T / 2) / FA_WARPS)), FA_WARPS * 32 threads, smem dinamica FA_WARPS * FA_WSMEM.
-#define FA_WARPS 2
+#define FA_WARPS 1
 #define FA_TC 16
 #define FA_KS 264                          // stride (halves) das linhas de K/V; 528 B: ldmatrix sem conflito de banco
 #define FA_WSMEM (2 * FA_TC * FA_KS * 2)   // K e V de um warp; tambem cabe a saida [16][264] f32

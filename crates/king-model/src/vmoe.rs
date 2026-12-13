@@ -12,12 +12,19 @@ pub const WS_BYTES: usize = 8 + 64 * 4 * 2 + 64 * 8 * 4 * 2;
 pub const TILE_IQ4XS: usize = 4352;
 pub const TILE_Q4K: usize = 4608;
 pub const TILE_Q80: usize = 2176;
+pub const TILE_Q5K: usize = 5632;
 /// Bytes de um expert repacked: gate+up (IQ4_XS, 1024 linhas x 2048) e down (Q4_K, 2048 x 512).
 pub const GU_BYTES: usize = 256 * TILE_IQ4XS;
 pub const DN_BYTES: usize = 128 * TILE_Q4K;
 /// Bytes do `h` (silu(g)*u por expert da uniao e coluna) e do `pbuf` do modo 1.
 pub const H_BYTES: usize = 64 * 8 * 512 * 4;
 pub const PBUF_BYTES: usize = 8 * 8 * 2048 * 4;
+
+/// Bytes de um expert repacked por formato (gate+up: IQ4_XS ou Q5_K; down: Q4_K ou Q5_K).
+pub fn gu_bytes(q5: bool) -> usize { 256 * if q5 { TILE_Q5K } else { TILE_IQ4XS } }
+pub fn dn_bytes(q5: bool) -> usize { 128 * if q5 { TILE_Q5K } else { TILE_Q4K } }
+/// Contadores do kernel fundido (u32 [67], devem comecar em zero; o proprio kernel zera no fim).
+pub const SYNC_BYTES: usize = 67 * 4;
 
 pub struct Vmoe { m: Module, /// blocos da grade dos kernels de experts
     pub blocks: u32 }
@@ -42,6 +49,19 @@ impl Vmoe {
         // SAFETY: vo_dn(const u8*, u64, const Ws*, const float*, int, float*, int, int).
         unsafe { s.launch(self.f("vo_dn")?, Launch { grid: (self.blocks, 1, 1), block: (256, 1, 1), smem: 0 },
             &mut [arg!(dn), arg!(es), arg!(ws), arg!(h), arg!(m), arg!(y), arg!(mode), arg!(diag)]) }
+    }
+    /// Kernel FUNDIDO (gate/up + down roteados + expert compartilhado num lancamento). `gq5`/`dq5`: gate/up e down em Q5_K.
+    /// `h`: f32 [64][8][512]; `shh`: f32 [8][512]; `y`: roteado f32 [m][2048] (zerado no kernel); `ysh`: compartilhado f32 [m][2048];
+    /// `sy`: SYNC_BYTES zerados. `pf`: linhas de 128 B de prefetch L2 por warp (0 = nenhum).
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe(&self, s: &Stream, gq5: bool, dq5: bool, gu: u64, gst: u64, dn: u64, dst: u64, shg: u64, shd: u64, ids: u64, wts: u64, x: u64, m: usize,
+               h: u64, shh: u64, y: u64, ysh: u64, sy: u64, pf: i32, diag: i32) -> king_cuda::Result<()> {
+        let (mut gu, mut gst, mut dn, mut dst, mut shg, mut shd, mut ids, mut wts, mut x, mut m, mut h, mut shh, mut y, mut ysh, mut sy, mut pf, mut diag) =
+            (gu, gst, dn, dst, shg, shd, ids, wts, x, m as i32, h, shh, y, ysh, sy, pf, diag);
+        let name = format!("vo_moe_{}{}", gq5 as u8, dq5 as u8);
+        // SAFETY: vo_moe_*(const u8*, u64, const u8*, u64, const u8*, const u8*, const int*, const float*, const float*, int, float*, float*, float*, float*, u32*, int, int).
+        unsafe { s.launch(self.f(&name)?, Launch { grid: (self.blocks, 1, 1), block: (256, 1, 1), smem: 0 },
+            &mut [arg!(gu), arg!(gst), arg!(dn), arg!(dst), arg!(shg), arg!(shd), arg!(ids), arg!(wts), arg!(x), arg!(m), arg!(h), arg!(shh), arg!(y), arg!(ysh), arg!(sy), arg!(pf), arg!(diag)]) }
     }
     /// modo 1: `y[c][r] = soma_k pbuf[k][c][r]`.
     pub fn red(&self, s: &Stream, pbuf: u64, y: u64, m: usize) -> king_cuda::Result<()> {

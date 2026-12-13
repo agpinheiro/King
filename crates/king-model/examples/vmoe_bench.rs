@@ -2,6 +2,7 @@
 //! `vmoe_bench <union|numerics|time|all> --model GGUF --route PREFIXO [--gen P] [--layers a,b,..]`
 //!   PREFIXO = o `QR_MOE_DUMP` de um `king` com QR_SLOW=1 (`PREFIXO.route`, e `PREFIXO.vec` com `QR_MOE_DUMP_LAYERS`).
 //!   --gen P: primeira posicao gerada (antes dela e prompt; as janelas de colunas consecutivas comecam em P ou depois).
+//!   types: formatos de gate/up/down por camada (sem GPU). q5: numerica do kernel fundido em camadas Q5_K com rota sintetica.
 //!   union: tamanho real da uniao de T posicoes consecutivas (CPU, so o dump). numerics: erro contra o f64 dos pesos
 //!   desquantizados e contra o MoE do T = 1 (dump). time: us por camada e GB/s sobre os bytes da uniao, m = 1, 2, 4, 8.
 //! Pesos de camadas distintas (<= 640 MiB no total), so os experts que as 8 colunas da janela usam; ids viram slots do pool.
@@ -18,18 +19,21 @@ const CEIL: f64 = 884.0;
 
 fn arg(name: &str) -> Option<String> { let a: Vec<String> = std::env::args().collect(); a.iter().position(|x| x == name).and_then(|i| a.get(i + 1).cloned()) }
 
-struct Layer { il: usize, experts: Vec<usize>, ids: Vec<i32>, wts: Vec<f32>, pos0: usize, gu: DevBuf, dn: DevBuf, shg: DevBuf, shd: DevBuf }
+struct Layer { gq5: bool, dq5: bool, il: usize, experts: Vec<usize>, ids: Vec<i32>, wts: Vec<f32>, pos0: usize, gu: DevBuf, dn: DevBuf, shg: DevBuf, shd: DevBuf }
 
 fn win(routes: &[Route], il: usize, pos0: usize) -> Option<Vec<&Route>> {
     let v: Vec<&Route> = (0..8).filter_map(|j| routes.iter().find(|r| r.layer as usize == il && r.pos as usize == pos0 + j)).collect();
     (v.len() == 8).then_some(v)
 }
 
-fn check_ty(g: &Gguf, il: usize) -> bool {
+fn tys(g: &Gguf, il: usize) -> Option<(GgmlType, GgmlType, bool)> {
     let t = |n: &str| g.tensor(&format!("blk.{il}.{n}")).and_then(|t| ty_from_gguf(t.info.ty));
-    t("ffn_gate_exps.weight") == Some(GgmlType::IQ4XS) && t("ffn_up_exps.weight") == Some(GgmlType::IQ4XS) && t("ffn_down_exps.weight") == Some(GgmlType::Q4K)
-        && t("ffn_gate_shexp.weight") == Some(GgmlType::Q8_0) && t("ffn_up_shexp.weight") == Some(GgmlType::Q8_0) && t("ffn_down_shexp.weight") == Some(GgmlType::Q8_0)
+    let (gt, ut, dt) = (t("ffn_gate_exps.weight")?, t("ffn_up_exps.weight")?, t("ffn_down_exps.weight")?);
+    let sh = t("ffn_gate_shexp.weight") == Some(GgmlType::Q8_0) && t("ffn_up_shexp.weight") == Some(GgmlType::Q8_0) && t("ffn_down_shexp.weight") == Some(GgmlType::Q8_0);
+    (gt == ut && matches!(gt, GgmlType::IQ4XS | GgmlType::Q5K) && matches!(dt, GgmlType::Q4K | GgmlType::Q5K)).then_some((gt, dt, sh))
 }
+/// camada com os formatos do caminho padrao (os kernels gu/dn separados so entendem esses)
+fn check_ty(g: &Gguf, il: usize) -> bool { tys(g, il) == Some((GgmlType::IQ4XS, GgmlType::Q4K, true)) }
 
 /// pool de experts de uma janela de 8 colunas (so os usados) + shared; ids em slots do pool.
 fn load_layer(g: &Gguf, s: &Stream, routes: &[Route], il: usize, pos0: usize) -> Result<Layer, String> {
@@ -37,22 +41,25 @@ fn load_layer(g: &Gguf, s: &Stream, routes: &[Route], il: usize, pos0: usize) ->
     let mut experts: Vec<usize> = w.iter().flat_map(|r| r.ids.iter().map(|&i| i as usize)).collect();
     experts.sort(); experts.dedup();
     let t = |n: &str| g.tensor(&format!("blk.{il}.{n}")).ok_or(format!("blk.{il}.{n}"));
+    let sil = if tys(g, il).is_some_and(|x| x.2) { il } else { 0 };   // shexp que nao e Q8_0 (bloco MTP): usa o da camada 0
+    let ts = |n: &str| g.tensor(&format!("blk.{sil}.{n}")).ok_or(format!("blk.{sil}.{n}"));
     let (gt, ut, dt) = (t("ffn_gate_exps.weight")?, t("ffn_up_exps.weight")?, t("ffn_down_exps.weight")?);
     let (gty, dty) = (ty_from_gguf(gt.info.ty).unwrap(), ty_from_gguf(dt.info.ty).unwrap());
     let (cols, rows) = (gt.info.shape[0] as usize, gt.info.shape[1] as usize);
-    if (cols, rows) != (2048, 512) || gty != GgmlType::IQ4XS || dty != GgmlType::Q4K { return Err(format!("camada {il}: formato {gty:?}/{dty:?} {cols}x{rows}")); }
+    if (cols, rows) != (2048, 512) || tys(g, il).is_none() { return Err(format!("camada {il}: formato {gty:?}/{dty:?} {cols}x{rows}")); }
+    let (gq5, dq5) = (gty == GgmlType::Q5K, dty == GgmlType::Q5K);
     let (eb, deb) = (rows * gty.row_bytes(cols), 2048 * dty.row_bytes(512));
     let take = |t: &[u8], eb: usize| experts.iter().flat_map(|&e| t[e * eb..(e + 1) * eb].to_vec()).collect::<Vec<u8>>();
     let gu = repack_gate_up(gty, &take(gt.data, eb), &take(ut.data, eb), experts.len(), rows, cols)?;
     let dn = repack_many(dty, &take(dt.data, deb), experts.len(), 2048, 512)?;
-    assert_eq!((gu.len(), dn.len()), (experts.len() * GU_BYTES, experts.len() * DN_BYTES));
-    let (sg, su, sd) = (t("ffn_gate_shexp.weight")?, t("ffn_up_shexp.weight")?, t("ffn_down_shexp.weight")?);
+    assert_eq!((gu.len(), dn.len()), (experts.len() * gu_bytes(gq5), experts.len() * dn_bytes(dq5)));
+    let (sg, su, sd) = (ts("ffn_gate_shexp.weight")?, ts("ffn_up_shexp.weight")?, ts("ffn_down_shexp.weight")?);
     let shg = repack(GgmlType::Q8_0, &[sg.data, su.data].concat(), 1024, 2048)?;
     let shd = repack(GgmlType::Q8_0, sd.data, 2048, 512)?;
     let slot = |e: i32| experts.iter().position(|&x| x == e as usize).unwrap() as i32;
     let ids = w.iter().flat_map(|r| r.ids.iter().map(|&e| slot(e))).collect();
     let wts = w.iter().flat_map(|r| r.wts.iter().copied()).collect();
-    Ok(Layer { il, experts, ids, wts, pos0, gu: upload(s, &gu).map_err(|e| e.to_string())?, dn: upload(s, &dn).map_err(|e| e.to_string())?,
+    Ok(Layer { gq5, dq5, il, experts, ids, wts, pos0, gu: upload(s, &gu).map_err(|e| e.to_string())?, dn: upload(s, &dn).map_err(|e| e.to_string())?,
         shg: upload(s, &shg).map_err(|e| e.to_string())?, shd: upload(s, &shd).map_err(|e| e.to_string())? })
 }
 
@@ -95,64 +102,100 @@ fn err(got: &[f32], want: &[f64]) -> (f64, f64) {
 }
 fn matvec(w: &[f32], x: &[f64], rows: usize, cols: usize) -> Vec<f64> { (0..rows).map(|r| w[r * cols..(r + 1) * cols].iter().zip(x).map(|(a, b)| *a as f64 * b).sum()).collect() }
 
-fn numerics(g: &Gguf, v: &Vmoe, s: &Stream, routes: &[Route], vecs: &[Vecs], gen_from: usize) {
-    println!("== numerics: MoE roteado (e shared) de m colunas CONSECUTIVAS reais; erro = max|e| / max|ref| (media: mean|e| / mean|ref|)");
-    println!("   ref f64 = pesos desquantizados, x f32; T=1 = saida do MoE do caminho de decode (slow, x f32) no dump");
-    println!("{:>5} {:>2} {:>5} {:>10} {:>10} {:>10} {:>10}   {:>10} {:>10}", "camada", "m", "uniao", "max/f64", "med/f64", "max/T=1", "med/T=1", "sh max/f64", "sh max/T=1");
-    let mut layers: Vec<usize> = vecs.iter().map(|x| x.layer).collect(); layers.sort(); layers.dedup();
-    for il in layers {
-        let maxpos = vecs.iter().filter(|x| x.layer == il).map(|x| x.pos).max().unwrap();
-        let pos0 = maxpos.saturating_sub(7).max(gen_from);
+/// int8 por bloco de 32 como o kernel (escala = amax/127, arredonda ao par), de volta em f64: a entrada exata que a conta inteira enxerga.
+fn q8_round(v: &[f64]) -> Vec<f64> {
+    v.chunks(32).flat_map(|b| {
+        let a = b.iter().fold(0f32, |m, &x| m.max((x as f32).abs()));
+        let (inv, sc) = (if a > 0.0 { 127f32 / a } else { 0.0 }, a * (1.0 / 127.0));
+        b.iter().map(move |&x| ((x as f32 * inv).round_ties_even() * sc) as f64).collect::<Vec<_>>()
+    }).collect()
+}
+fn silu(v: f64) -> f64 { v / (1.0 + (-v).exp()) }
+
+/// Numerica do kernel fundido (e, nas camadas padrao com dump, dos kernels separados). Tres referencias por coluna, todas com os pesos
+/// desquantizados em f64: `f64` (x e h em f32/f64), `q8` (x e h*peso passados por int8 como o kernel: o erro que sobra do kernel e
+/// so a ordem das somas em f32) e, quando ha dump, o T=1 do King. `synth`: rota e x sinteticos (camadas sem dump, p. ex. Q5_K).
+fn numerics(g: &Gguf, v: &Vmoe, s: &Stream, routes: &[Route], vecs: &[Vecs], gen_from: usize, layers: &[usize], synth: bool) {
+    println!("== numerics: MoE roteado e shared de m colunas CONSECUTIVAS; erro = max|e| / max|ref| (media: mean|e| / mean|ref|)");
+    println!("   f64 = pesos desquantizados, x f32; q8 = mesma conta com x e h*peso em int8 (o kernel sem o erro do int8); T=1 = decode do King (dump)");
+    println!("{:>5} {:>6} {:>2} {:>5} | {:>9} {:>9} | {:>9} {:>9} | {:>9} {:>9} | {:>9} {:>9} | {:>9} {:>9} {:>9}  {}",
+        "camada", "formato", "m", "uniao", "ker/q8 mx", "med", "ker/f64 mx", "med", "q8/f64 mx", "med", "ker/T1 mx", "med", "sh k/q8", "sh k/f64", "sh q8/f64", "kernel");
+    for &il in layers {
+        let pos0 = if synth { 0 } else { vecs.iter().filter(|x| x.layer == il).map(|x| x.pos).max().map_or(0, |mp| mp.saturating_sub(7).max(gen_from)) };
         let l = match load_layer(g, s, routes, il, pos0) { Ok(l) => l, Err(e) => { println!("{il:>5}: {e}"); continue } };
         let t = |n: &str| g.tensor(&format!("blk.{il}.{n}")).unwrap();
         let (gw, uw, dw) = (t("ffn_gate_exps.weight"), t("ffn_up_exps.weight"), t("ffn_down_exps.weight"));
-        let (geb, deb) = (512 * GgmlType::IQ4XS.row_bytes(2048), 2048 * GgmlType::Q4K.row_bytes(512));
+        let (gty, dty) = (ty_from_gguf(gw.info.ty).unwrap(), ty_from_gguf(dw.info.ty).unwrap());
+        let (geb, deb) = (512 * gty.row_bytes(2048), 2048 * dty.row_bytes(512));
         let deq: Vec<(Vec<f32>, Vec<f32>, Vec<f32>)> = l.experts.iter().map(|&e| (
-            dequant(GgmlType::IQ4XS, &gw.data[e * geb..(e + 1) * geb], 512, 2048), dequant(GgmlType::IQ4XS, &uw.data[e * geb..(e + 1) * geb], 512, 2048),
-            dequant(GgmlType::Q4K, &dw.data[e * deb..(e + 1) * deb], 2048, 512))).collect();
-        let (shgw, shuw, shdw) = (t("ffn_gate_shexp.weight"), t("ffn_up_shexp.weight"), t("ffn_down_shexp.weight"));
+            dequant(gty, &gw.data[e * geb..(e + 1) * geb], 512, 2048), dequant(gty, &uw.data[e * geb..(e + 1) * geb], 512, 2048),
+            dequant(dty, &dw.data[e * deb..(e + 1) * deb], 2048, 512))).collect();
+        let sil = if tys(g, il).is_some_and(|x| x.2) { il } else { 0 };
+        let ts = |n: &str| g.tensor(&format!("blk.{sil}.{n}")).unwrap();
+        let (shgw, shuw, shdw) = (ts("ffn_gate_shexp.weight"), ts("ffn_up_shexp.weight"), ts("ffn_down_shexp.weight"));
         let (sg, su, sd) = (dequant(GgmlType::Q8_0, shgw.data, 512, 2048), dequant(GgmlType::Q8_0, shuw.data, 512, 2048), dequant(GgmlType::Q8_0, shdw.data, 2048, 512));
-        let xs: Vec<&Vecs> = (0..8).map(|j| vecs.iter().find(|x| x.layer == il && x.pos == pos0 + j).unwrap()).collect();
-        let xh: Vec<f32> = xs.iter().flat_map(|x| x.x.iter().copied()).collect();
+        let xcols: Vec<Vec<f32>> = if synth {
+            (0..8).map(|c| (0..2048).map(|i| (((i * 8 + c) as u32).wrapping_mul(2654435761) >> 8) as f32 / (1u32 << 24) as f32 * 2.0 - 1.0).collect()).collect()
+        } else { (0..8).map(|j| vecs.iter().find(|x| x.layer == il && x.pos == pos0 + j).unwrap().x.clone()).collect() };
+        let t1: Vec<Option<(&[f32], &[f32])>> = (0..8).map(|j| if synth { None } else { vecs.iter().find(|x| x.layer == il && x.pos == pos0 + j).map(|x| (&x.moe[..], &x.sh[..])) }).collect();
+        let xh: Vec<f32> = xcols.concat();
         let (dx, dids, dwts) = (upload(s, &xh).unwrap(), upload(s, &l.ids).unwrap(), upload(s, &l.wts).unwrap());
         let (ws, dh, dy, dp) = (DevBuf::new(WS_BYTES.max(8192)).unwrap(), DevBuf::new(H_BYTES).unwrap(), DevBuf::new(8 * 2048 * 4).unwrap(), DevBuf::new(PBUF_BYTES).unwrap());
         let (dshh, dshy) = (DevBuf::new(8 * 512 * 4).unwrap(), DevBuf::new(8 * 2048 * 4).unwrap());
-        // referencia f64 por coluna (uma vez para as 8)
-        let mut refm = vec![vec![0f64; 2048]; 8];
-        let mut refs = vec![vec![0f64; 2048]; 8];
+        let dsy = upload(s, &[0u32; 72]).unwrap();
+        // referencias por coluna (uma vez para as 8): f64 e q8, do roteado e do shared
+        let (mut rf, mut rq, mut sf, mut sq) = (vec![vec![0f64; 2048]; 8], vec![vec![0f64; 2048]; 8], vec![vec![]; 8], vec![vec![]; 8]);
         for c in 0..8 {
-            let x: Vec<f64> = xs[c].x.iter().map(|&v| v as f64).collect();
+            let x: Vec<f64> = xcols[c].iter().map(|&v| v as f64).collect();
+            let xq = q8_round(&x);
             for k in 0..8 {
                 let e = l.ids[c * 8 + k] as usize;
-                let (gg, uu) = (matvec(&deq[e].0, &x, 512, 2048), matvec(&deq[e].1, &x, 512, 2048));
-                let hh: Vec<f64> = (0..512).map(|i| gg[i] / (1.0 + (-gg[i]).exp()) * uu[i] * l.wts[c * 8 + k] as f64).collect();
-                let o = matvec(&deq[e].2, &hh, 2048, 512);
-                for r in 0..2048 { refm[c][r] += o[r]; }
+                let wt = l.wts[c * 8 + k] as f64;
+                for (xx, out, quant) in [(&x, &mut rf[c], false), (&xq, &mut rq[c], true)] {
+                    let (gg, uu) = (matvec(&deq[e].0, xx, 512, 2048), matvec(&deq[e].1, xx, 512, 2048));
+                    let mut hh: Vec<f64> = (0..512).map(|i| silu(gg[i]) * uu[i] * wt).collect();
+                    if quant { hh = q8_round(&hh); }
+                    let o = matvec(&deq[e].2, &hh, 2048, 512);
+                    for r in 0..2048 { out[r] += o[r]; }
+                }
             }
-            let (gg, uu) = (matvec(&sg, &x, 512, 2048), matvec(&su, &x, 512, 2048));
-            let hh: Vec<f64> = (0..512).map(|i| gg[i] / (1.0 + (-gg[i]).exp()) * uu[i]).collect();
-            refs[c] = matvec(&sd, &hh, 2048, 512);
+            for (xx, out, quant) in [(&x, &mut sf[c], false), (&xq, &mut sq[c], true)] {
+                let (gg, uu) = (matvec(&sg, xx, 512, 2048), matvec(&su, xx, 512, 2048));
+                let mut hh: Vec<f64> = (0..512).map(|i| silu(gg[i]) * uu[i]).collect();
+                if quant { hh = q8_round(&hh); }
+                *out = matvec(&sd, &hh, 2048, 512);
+            }
         }
+        let fmt = format!("{}/{}", if l.gq5 { "Q5K" } else { "IQ4" }, if l.dq5 { "Q5K" } else { "Q4K" });
+        let fl = |c: usize| -> Vec<f64> { (0..c).flat_map(|j| t1[j].map(|(a, _)| a.iter().map(|&x| x as f64).collect::<Vec<_>>()).unwrap_or_default()).collect() };
         for m in [1usize, 2, 4, 8] {
-            for mode in [0, 1] {
-                v.gu(s, l.gu.ptr, GU_BYTES as u64, dids.ptr, dwts.ptr, dx.ptr, m, ws.ptr, dh.ptr, if mode == 0 { dy.ptr } else { dp.ptr }, 0).unwrap();
-                v.dn(s, l.dn.ptr, DN_BYTES as u64, ws.ptr, dh.ptr, m, if mode == 0 { dy.ptr } else { dp.ptr }, mode, 0).unwrap();
-                if mode == 1 { v.red(s, dp.ptr, dy.ptr, m).unwrap(); }
-                v.sh_gu(s, l.shg.ptr, dx.ptr, m, dshh.ptr).unwrap();
-                v.sh_dn(s, l.shd.ptr, dshh.ptr, m, dshy.ptr).unwrap();
-                let got = king_model::download(s, &dy, m * 2048).unwrap();
-                let gsh = king_model::download(s, &dshy, m * 2048).unwrap();
-                let (want_f, want_1): (Vec<f64>, Vec<f64>) = (refm[..m].concat(), (0..m).flat_map(|c| xs[c].moe.iter().map(|&x| x as f64).collect::<Vec<_>>()).collect());
-                let (e64, e1) = (err(&got, &want_f), err(&got, &want_1));
-                let (s64, s1) = (err(&gsh, &refs[..m].concat()), err(&gsh, &(0..m).flat_map(|c| xs[c].sh.iter().map(|&x| x as f64).collect::<Vec<_>>()).collect::<Vec<_>>()));
-                println!("{il:>5} {m:>2} {:>5} {:>10.2e} {:>10.2e} {:>10.2e} {:>10.2e}   {:>10.2e} {:>10.2e}   {}", uni_of(&l, m), e64.0, e64.1, e1.0, e1.1, s64.0, s1.0, if mode == 0 { "atomico" } else { "2 fases" });
+            let (wf, wq) = (rf[..m].concat(), rq[..m].concat());
+            let (swf, swq) = (sf[..m].concat(), sq[..m].concat());
+            let mut runs: Vec<(&str, Vec<f32>, Vec<f32>)> = Vec::new();
+            // fundido
+            v.moe(s, l.gq5, l.dq5, l.gu.ptr, gu_bytes(l.gq5) as u64, l.dn.ptr, dn_bytes(l.dq5) as u64, l.shg.ptr, l.shd.ptr, dids.ptr, dwts.ptr, dx.ptr, m, dh.ptr, dshh.ptr, dy.ptr, dshy.ptr, dsy.ptr, 0, 0).unwrap();
+            runs.push(("fundido", king_model::download(s, &dy, m * 2048).unwrap(), king_model::download(s, &dshy, m * 2048).unwrap()));
+            // fundido de novo (contadores se zeram sozinhos? o mesmo resultado)
+            v.moe(s, l.gq5, l.dq5, l.gu.ptr, gu_bytes(l.gq5) as u64, l.dn.ptr, dn_bytes(l.dq5) as u64, l.shg.ptr, l.shd.ptr, dids.ptr, dwts.ptr, dx.ptr, m, dh.ptr, dshh.ptr, dy.ptr, dshy.ptr, dsy.ptr, 1 << 8, 0).unwrap();
+            runs.push(("fund sg1", king_model::download(s, &dy, m * 2048).unwrap(), king_model::download(s, &dshy, m * 2048).unwrap()));
+            if check_ty(g, il) {
+                for mode in [0, 1] {
+                    let yb = if mode == 0 { dy.ptr } else { dp.ptr };
+                    v.gu(s, l.gu.ptr, GU_BYTES as u64, dids.ptr, dwts.ptr, dx.ptr, m, ws.ptr, dh.ptr, yb, 0).unwrap();
+                    v.dn(s, l.dn.ptr, DN_BYTES as u64, ws.ptr, dh.ptr, m, yb, mode, 0).unwrap();
+                    if mode == 1 { v.red(s, dp.ptr, dy.ptr, m).unwrap(); }
+                    v.sh_gu(s, l.shg.ptr, dx.ptr, m, dshh.ptr).unwrap(); v.sh_dn(s, l.shd.ptr, dshh.ptr, m, dshy.ptr).unwrap();
+                    runs.push((if mode == 0 { "separado" } else { "2 fases" }, king_model::download(s, &dy, m * 2048).unwrap(), king_model::download(s, &dshy, m * 2048).unwrap()));
+                }
+            }
+                        for (name, got, gsh) in &runs {
+                let (kq, kf, qf) = (err(got, &wq), err(got, &wf), err(&wq.iter().map(|&x| x as f32).collect::<Vec<_>>(), &wf));
+                let k1 = if t1.iter().take(m).all(|x| x.is_some()) { let e = err(got, &fl(m)); format!("{:>9.2e} {:>9.2e}", e.0, e.1) } else { format!("{:>9} {:>9}", "-", "-") };
+                let (skq, skf, sqf) = (err(gsh, &swq), err(gsh, &swf), err(&swq.iter().map(|&x| x as f32).collect::<Vec<_>>(), &swf));
+                println!("{il:>5} {fmt:>6} {m:>2} {:>5} | {:>9.2e} {:>9.2e} | {:>9.2e} {:>9.2e} | {:>9.2e} {:>9.2e} | {k1} | {:>9.2e} {:>9.2e} {:>9.2e}  {name}",
+                    uni_of(&l, m), kq.0, kq.1, kf.0, kf.1, qf.0, qf.1, skq.0, skf.0, sqf.0);
             }
         }
-        // o proprio T=1 (slow) contra o f64: o piso de erro do dump (x f32, pesos f32 contra f32 do GEMV)
-        let t1: Vec<f64> = xs.iter().flat_map(|x| x.moe.iter().map(|&v| v as f64).collect::<Vec<_>>()).collect();
-        let e = err(&xs.iter().flat_map(|x| x.moe.clone()).collect::<Vec<f32>>(), &refm.concat());
-        let _ = t1;
-        println!("{il:>5}  (T=1 do dump contra o f64: max {:.2e}, med {:.2e})", e.0, e.1);
     }
 }
 
@@ -168,7 +211,7 @@ fn time_graph(s: &Stream, g: &Graph, n: usize) -> f64 {
 }
 fn capture(s: &Stream, f: impl FnOnce()) -> Graph { s.begin_capture().unwrap(); f(); s.end_capture().unwrap() }
 
-struct Bufs { ids: DevBuf, wts: DevBuf, x: DevBuf, ws: DevBuf, h: DevBuf, y: DevBuf, p: DevBuf, shh: DevBuf, shy: DevBuf }
+struct Bufs { sy: DevBuf, ids: DevBuf, wts: DevBuf, x: DevBuf, ws: DevBuf, h: DevBuf, y: DevBuf, p: DevBuf, shh: DevBuf, shy: DevBuf }
 
 fn timing(g: &Gguf, v: &Vmoe, s: &Stream, routes: &[Route], gen_from: usize, want: &[usize]) {
     println!("== time: {} camadas distintas, janelas reais de 8 posicoes consecutivas; m = primeiras m posicoes; us por camada (mediana de graph)", want.len());
@@ -186,7 +229,7 @@ fn timing(g: &Gguf, v: &Vmoe, s: &Stream, routes: &[Route], gen_from: usize, wan
     let n = layers.len();
     let bufs: Vec<Bufs> = layers.iter().map(|l| {
         let xs: Vec<f32> = (0..8 * 2048).map(|i| ((i as u32).wrapping_mul(2654435761) >> 8) as f32 / (1u32 << 24) as f32 * 2.0 - 1.0).collect();
-        Bufs { ids: upload(s, &l.ids).unwrap(), wts: upload(s, &l.wts).unwrap(), x: upload(s, &xs).unwrap(), ws: DevBuf::new(8192).unwrap(), h: DevBuf::new(H_BYTES).unwrap(),
+        Bufs { sy: upload(s, &[0u32; 72]).unwrap(), ids: upload(s, &l.ids).unwrap(), wts: upload(s, &l.wts).unwrap(), x: upload(s, &xs).unwrap(), ws: DevBuf::new(8192).unwrap(), h: DevBuf::new(H_BYTES).unwrap(),
             y: DevBuf::new(8 * 2048 * 4).unwrap(), p: DevBuf::new(PBUF_BYTES).unwrap(), shh: DevBuf::new(8 * 512 * 4).unwrap(), shy: DevBuf::new(8 * 2048 * 4).unwrap() }
     }).collect();
     println!("{:>2} {:>6} | {:>8} {:>8} {:>8} | {:>7} {:>7} | {:>7} {:>7} {:>7} {:>6} | {:>9} {:>8} | {:>7} {:>7}",
@@ -213,6 +256,21 @@ fn timing(g: &Gguf, v: &Vmoe, s: &Stream, routes: &[Route], gen_from: usize, wan
         let (lo_gu, lo_dn, d2, d3) = (run(1, 0, 1), run(2, 0, 1), run(3, 0, 2), run(3, 0, 3));
         println!("   m={m}: so cargas gu {lo_gu:.1} dn {lo_dn:.1} | sem LDS de x (diag 2) {d2:.1} | so decodifica (diag 3) {d3:.1} us (atomico total {tot:.1})");
         let sh = { let gr = capture(s, || for (l, b) in layers.iter().zip(&bufs) { v.sh_gu(s, l.shg.ptr, b.x.ptr, m, b.shh.ptr).unwrap(); v.sh_dn(s, l.shd.ptr, b.shh.ptr, m, b.shy.ptr).unwrap(); }); time_graph(s, &gr, n) };
+        let fused = |pf: i32, diag: i32| -> f64 {
+            let gr = capture(s, || for (l, b) in layers.iter().zip(&bufs) {
+                v.moe(s, l.gq5, l.dq5, l.gu.ptr, gu_bytes(l.gq5) as u64, l.dn.ptr, dn_bytes(l.dq5) as u64, l.shg.ptr, l.shd.ptr, b.ids.ptr, b.wts.ptr, b.x.ptr, m, b.h.ptr, b.shh.ptr, b.y.ptr, b.shy.ptr, b.sy.ptr, pf, diag).unwrap();
+            });
+            time_graph(s, &gr, n)
+        };
+        let fl = (GU_BYTES + DN_BYTES) as f64 * uni + (layers[0].shg.bytes + layers[0].shd.bytes) as f64;
+        let ffloor = fl / CEIL / 1e3;
+        let mut fv = Vec::new();
+        // (pf, sg): sg 0 = fence por item, 1 = sinal por rodada (barreira de bloco), 2 = SEM dependencias (so tempo; resultado errado)
+        for (pf, sg) in [(0, 0), (0, 1), (8, 1), (0, 2)] { fv.push((pf, sg, fused(pf | (sg << 8), 0).min(fused(pf | (sg << 8), 0)))); }
+        let (flo, fdec) = (fused(1 << 8, 1), fused(1 << 8, 3));
+        let best = fv.iter().take(3).map(|x| x.2).fold(f64::MAX, f64::min);
+        println!("   m={m}: FUNDIDO (roteado + shared, 1 lancamento) sg0 {:.1} | sg1 {:.1} | sg1+pf8 {:.1} | sem dependencias {:.1} | sg1: so cargas {flo:.1}, so decodifica {fdec:.1} | piso {ffloor:.1} -> melhor {:.2}x piso, {:.0} GB/s, ms/40 {:.2} (separado: {:.2})",
+            fv[0].2, fv[1].2, fv[2].2, fv[3].2, best / ffloor, fl / (best * 1e-6) / 1e9, 40.0 * best / 1e3, 40.0 * (tot + sh) / 1e3);
         println!("{m:>2} {uni:>6.2} | {tot:>8.1} {tot:>8.1} {t2f:>8.1} | {gu_us:>7.1} {dn_us:>7.1} | {floor:>7.1} {:>7.0} {:>7.2} {:>6} | {lo:>9.1} {:>8.2} | {sh:>7.1} {:>7.2}",
             bytes / (tot * 1e-6) / 1e9, tot / floor, "", lo / floor, 40.0 * (tot + sh) / 1e3);
     }
@@ -222,13 +280,18 @@ fn timing(g: &Gguf, v: &Vmoe, s: &Stream, routes: &[Route], gen_from: usize, wan
 fn main() {
     let arg0 = std::env::args().nth(1).unwrap_or_else(|| "all".into());
     let model = arg("--model").or_else(|| std::env::var("KING_MODEL").ok()).expect("--model GGUF");
-    let pre = arg("--route").expect("--route PREFIXO");
+    let pre = arg("--route").unwrap_or_default();
     let gen_from: usize = arg("--gen").and_then(|x| x.parse().ok()).unwrap_or(0);
-    let routes = read_route(&format!("{pre}.route")).unwrap();
+    let routes = if arg0 == "types" || arg0 == "q5" { Vec::new() } else { read_route(&format!("{pre}.route")).unwrap() };
     println!("{} registros de roteamento, {} posicoes", routes.len(), routes.iter().map(|r| r.pos).max().map_or(0, |m| m + 1));
     if arg0 == "union" || arg0 == "all" { union_stats(&routes, gen_from); }
+    if arg0 == "types" || arg0 == "q5" { /* sem rota */ }
     if arg0 == "union" { return; }
     let g = Gguf::open(&model).expect("gguf");
+    if arg0 == "types" {
+        for il in 0..41 { match tys(&g, il) { Some((a, b, sh)) => println!("blk.{il}: gate/up {a:?} down {b:?} shexp_q8 {sh}"), None => println!("blk.{il}: sem experts / formato fora do pacote") } }
+        return;
+    }
     let dev = Device::new().unwrap();
     let (free, _) = dev.mem_info().unwrap();
     assert!(free >> 20 > 640 + 1536 + 64, "VRAM livre {} MiB", free >> 20);
@@ -236,7 +299,20 @@ fn main() {
     let (v, s) = (Vmoe::new(std::env::var("VO_BPS").ok().and_then(|x| x.parse().ok()).unwrap_or(2u32) * dev.attr(16).unwrap() as u32).unwrap(), Stream::new().unwrap());
     if arg0 == "numerics" || arg0 == "all" {
         let vecs = read_vecs(&format!("{pre}.vec")).unwrap();
-        numerics(&g, &v, &s, &routes, &vecs, gen_from);
+        let mut ls: Vec<usize> = vecs.iter().map(|x| x.layer).collect(); ls.sort(); ls.dedup();
+        numerics(&g, &v, &s, &routes, &vecs, gen_from, &ls, false);
+    }
+    if arg0 == "q5" {
+        // camadas Q5_K (gate/up e/ou down) com rota e x sinteticos: 8 colunas, 8 experts distintos cada, pesos decrescentes
+        let ls: Vec<usize> = arg("--layers").map(|l| l.split(',').filter_map(|x| x.parse().ok()).collect())
+            .unwrap_or_else(|| (0..41).filter(|&il| tys(&g, il).is_some_and(|t| t.0 == GgmlType::Q5K || t.1 == GgmlType::Q5K)).collect());
+        println!("camadas com Q5_K: {ls:?}");
+        for &il in &ls {
+            let routes: Vec<Route> = (0..8u32).map(|c| { let mut ids = [0i32; 8]; let mut wts = [0f32; 8];
+                for k in 0..8 { ids[k] = ((c * 37 + k as u32 * 29 + il as u32 * 11) % 256) as i32; wts[k] = (0.3 - 0.03 * k as f32) * (1.0 + 0.1 * c as f32); }
+                Route { pos: c, layer: il as u32, ids, wts } }).collect();
+            numerics(&g, &v, &s, &routes, &[], 0, &[il], true);
+        }
     }
     if arg0 == "time" || arg0 == "all" {
         let want: Vec<usize> = arg("--layers").map(|l| l.split(',').filter_map(|x| x.parse().ok()).collect()).unwrap_or(vec![1, 5, 10, 14, 19, 24, 29, 34]);

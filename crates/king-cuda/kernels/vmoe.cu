@@ -55,7 +55,7 @@ __device__ __forceinline__ uint2 iq4s(u32 q4) {
 // ------------------------------------------------------------------------------------------------ x em int8 (smem)
 // x f32 [n_cols][ld] -> xq int8 [c][kb][XKB] + xs f32 [c][kb * 9 + ib]; K = 2048 (8 blocos de 256): thread t pega 8 floats.
 // Chamado por todas as threads do bloco (256).
-__device__ __forceinline__ void quant_x(const float* __restrict__ x, int m, signed char* xq, float* xs, int t) {
+template <bool XM = false> __device__ __forceinline__ void quant_x(const float* __restrict__ x, int m, signed char* xq, float* xs, int t, float* xm = nullptr) {
     float4 f[8][2];
 #pragma unroll
     for (int c = 0; c < 8; c++) if (c < m) { const float4* p = (const float4*)(x + c * 2048 + t * 8); f[c][0] = p[0]; f[c][1] = p[1]; }
@@ -66,13 +66,17 @@ __device__ __forceinline__ void quant_x(const float* __restrict__ x, int m, sign
         a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 1));
         a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 2));
         const float inv = a > 0.f ? 127.f / a : 0.f;
-        u32 w0 = 0, w1 = 0;
+        u32 w0 = 0, w1 = 0; int sum = 0;
         const float v[8] = {f[c][0].x, f[c][0].y, f[c][0].z, f[c][0].w, f[c][1].x, f[c][1].y, f[c][1].z, f[c][1].w};
 #pragma unroll
-        for (int i = 0; i < 4; i++) { w0 |= ((u32)__float2int_rn(v[i] * inv) & 0xffu) << (8 * i); w1 |= ((u32)__float2int_rn(v[4 + i] * inv) & 0xffu) << (8 * i); }
+        for (int i = 0; i < 4; i++) {
+            const int q0 = __float2int_rn(v[i] * inv), q1 = __float2int_rn(v[4 + i] * inv); sum += q0 + q1;
+            w0 |= ((u32)q0 & 0xffu) << (8 * i); w1 |= ((u32)q1 & 0xffu) << (8 * i);
+        }
         const int kb = t >> 5, ib = (t >> 2) & 7;
         *(uint2*)(xq + c * 8 * XKB + kb * XKB + ib * 32 + (t & 3) * 8) = make_uint2(w0, w1);
-        if ((t & 3) == 0) xs[c * 72 + kb * 9 + ib] = a * (1.f / 127.f);
+        if (XM) { sum += __shfl_xor_sync(0xffffffffu, sum, 1); sum += __shfl_xor_sync(0xffffffffu, sum, 2); }
+        if ((t & 3) == 0) { xs[c * 72 + kb * 9 + ib] = a * (1.f / 127.f); if (XM) xm[c * 72 + kb * 9 + ib] = a * (1.f / 127.f) * (float)sum; }
     }
 }
 
@@ -80,7 +84,7 @@ __device__ __forceinline__ void quant_x(const float* __restrict__ x, int m, sign
 struct SU { int id[64]; int rank[64]; int uni[MAXU]; int mask[MAXU]; float wt[MAXU][8]; int kmap[MAXU][8]; int nu, c0, c1; };
 
 // ids int [m][8], wts f32 [m][8]; threads 0..63 trabalham; o resto so participa das barreiras
-__device__ void build_union(SU& su, const int* __restrict__ ids, const float* __restrict__ wts, int m, int t) {
+template <class S, bool KM = true> __device__ void build_union(S& su, const int* __restrict__ ids, const float* __restrict__ wts, int m, int t) {
     if (t < 64) { su.id[t] = (t >> 3) < m ? ids[t] : -1; su.mask[t] = 0; }
     __syncthreads();
     bool leader = false; int id = -1;
@@ -96,7 +100,7 @@ __device__ void build_union(SU& su, const int* __restrict__ ids, const float* __
         int j = 0; while (su.id[j] != id) j++;           // primeira ocorrencia = o lider
         const int r = su.rank[j], c = t >> 3;
         atomicOr(&su.mask[r], 1 << c);
-        su.wt[r][c] = wts[t]; su.kmap[r][c] = t & 7;
+        su.wt[r][c] = wts[t]; if constexpr (KM) su.kmap[r][c] = t & 7;
     }
     __syncthreads();
     if (t == 0) su.nu = su.c0 + su.c1;
@@ -119,7 +123,7 @@ __device__ __forceinline__ void ld_iq4(UI4& u, const unsigned char* tile, int la
 }
 
 // acumula na lane (sem somar entre lanes) a conta da unidade contra as colunas da mascara
-__device__ __forceinline__ void dot_iq4(float (&acc)[8], const UI4& u, const signed char* xq, const float* xs, int kb, unsigned mask, int diag) {
+template <class T> __device__ __forceinline__ void dot_iq4(float (&acc)[8], const T& u, const signed char* xq, const float* xs, int kb, unsigned mask, int diag) {
     const float d = hlo(u.t.x); const u32 sh = u.t.x >> 16, sl = u.t.y;
     if (diag == 1) { u32 z = u.t.x ^ u.t.y; for (int k = 0; k < 8; k++) z ^= u.q[k].x ^ u.q[k].y ^ u.q[k].z ^ u.q[k].w; acc[0] += (float)z; return; }
 #pragma unroll
@@ -187,7 +191,7 @@ vo_gu(const unsigned char* __restrict__ gu, unsigned long long estride, const in
 
 // ================================================================================================================== down
 struct UQ4 { uint4 q[9]; };   // uma unidade Q4_K (144 B): cabecalho (d, dmin, 12 B de escalas) + 8 planos de qs
-__device__ __forceinline__ void ld_q4k(UQ4& u, const unsigned char* tile, int lane) {
+template <class T> __device__ __forceinline__ void ld_q4k(T& u, const unsigned char* tile, int lane) {
     const uint4* p = (const uint4*)tile + lane;
 #pragma unroll
     for (int k = 0; k < 9; k++) u.q[k] = ldw(p + 32 * k);
@@ -197,7 +201,7 @@ __device__ __forceinline__ void ld_q4k(UQ4& u, const unsigned char* tile, int la
 // h f32 [512] * wt -> int8 por bloco de 32 em xq/xs/xm da coluna c (smem do warp); lane = bloco * 2 + meia
 __device__ __forceinline__ void quant_h(const float* __restrict__ hp, float wt, signed char* xq, float* xs, float* xm, int lane) {
     const float4* p = (const float4*)(hp + (lane >> 1) * 32 + (lane & 1) * 16);
-    float4 f0 = p[0], f1 = p[1], f2 = p[2], f3 = p[3];
+    float4 f0 = __ldcg(p), f1 = __ldcg(p + 1), f2 = __ldcg(p + 2), f3 = __ldcg(p + 3);
     float v[16] = {f0.x, f0.y, f0.z, f0.w, f1.x, f1.y, f1.z, f1.w, f2.x, f2.y, f2.z, f2.w, f3.x, f3.y, f3.z, f3.w};
     float a = 0.f;
 #pragma unroll
@@ -217,31 +221,42 @@ __device__ __forceinline__ void quant_h(const float* __restrict__ hp, float wt, 
     if ((lane & 1) == 0) { const float sc = a * (1.f / 127.f); xs[kb * 9 + ib] = sc; xm[kb * 9 + ib] = sc * (float)sum; }
 }
 
-// conta da unidade Q4_K contra as colunas da mascara (xq/xs/xm do warp, por coluna: XQW / 18 / 18)
-__device__ __forceinline__ void dot_q4k(float (&acc)[8], const UQ4& u, const signed char* xq, const float* xs, const float* xm, int kb, unsigned mask, int diag) {
+// conta da unidade K-quant (Q4_K: planos 0 = cabecalho, 1..8 = qs; Q5_K: 0 = cabecalho, 1..2 = qh, 3..10 = qs) contra as colunas da mascara.
+// xq/xs/xm: base das colunas, com os passos xqc (bytes) e xsc (floats) por coluna; kb = bloco de 256 da unidade na linha.
+template <int F5, class T> __device__ __forceinline__ void dot_kq(float (&acc)[8], const T& u, const signed char* xq, const float* xs, const float* xm, int kb, unsigned mask, int xqc, int xsc, int diag) {
     const float d = hlo(u.q[0].x), dm = hhi(u.q[0].x);
-    if (diag == 1) { u32 z = 0; for (int k = 0; k < 9; k++) z ^= u.q[k].x ^ u.q[k].y ^ u.q[k].z ^ u.q[k].w; acc[0] += (float)z; return; }
+    if (diag == 1) { u32 z = 0; for (int k = 0; k < (F5 ? 11 : 9); k++) z ^= u.q[k].x ^ u.q[k].y ^ u.q[k].z ^ u.q[k].w; acc[0] += (float)z; return; }
     const u32 hw[3] = {u.q[0].y, u.q[0].z, u.q[0].w};
+    const u32 M = 0x0F0F0F0Fu;
 #pragma unroll
     for (int g = 0; g < 4; g++) {
         float s0, m0, s1, m1;
         scale_min(2 * g, hw, s0, m0); scale_min(2 * g + 1, hw, s1, m1);
         const float ds0 = d * s0, ds1 = d * s1, dm0 = dm * m0, dm1 = dm * m1;
-        const uint4 A = u.q[1 + 2 * g], B = u.q[2 + 2 * g];
+        const uint4 A = u.q[(F5 ? 3 : 1) + 2 * g], B = u.q[(F5 ? 4 : 2) + 2 * g];
+        u32 lw[8], hh[8];
+        const u32 a8[8] = {A.x, A.y, A.z, A.w, B.x, B.y, B.z, B.w};
+#pragma unroll
+        for (int w = 0; w < 8; w++) {
+            lw[w] = a8[w] & M; hh[w] = (a8[w] >> 4) & M;
+            if (F5) {
+                const u32 hq = w < 4 ? ((const u32*)&u.q[1])[w] : ((const u32*)&u.q[2])[w - 4];
+                lw[w] |= ((hq >> (2 * g)) & 0x01010101u) << 4; hh[w] |= ((hq >> (2 * g + 1)) & 0x01010101u) << 4;
+            }
+        }
 #pragma unroll
         for (int c = 0; c < 8; c++) if (mask & (1u << c)) {
-            const signed char* xb = xq + c * XQW + kb * XKB;
-            if (diag == 3) { acc[c] += (float)(A.x ^ A.y ^ A.z ^ A.w ^ B.x ^ B.y ^ B.z ^ B.w); continue; }
+            const signed char* xb = xq + c * xqc + kb * XKB;
+            if (diag == 3) { acc[c] += (float)(lw[0] ^ lw[1] ^ lw[2] ^ lw[3] ^ lw[4] ^ lw[5] ^ lw[6] ^ lw[7] ^ hh[0] ^ hh[7]); continue; }
             const uint4 l0 = *(const uint4*)(xb + 2 * g * 32), l1 = *(const uint4*)(xb + 2 * g * 32 + 16);
             const uint4 h0 = *(const uint4*)(xb + (2 * g + 1) * 32), h1 = *(const uint4*)(xb + (2 * g + 1) * 32 + 16);
-            const u32 M = 0x0F0F0F0Fu;
             int lo = 0, hi = 0;
-            lo = DPA(A.x & M, l0.x, lo); lo = DPA(A.y & M, l0.y, lo); lo = DPA(A.z & M, l0.z, lo); lo = DPA(A.w & M, l0.w, lo);
-            lo = DPA(B.x & M, l1.x, lo); lo = DPA(B.y & M, l1.y, lo); lo = DPA(B.z & M, l1.z, lo); lo = DPA(B.w & M, l1.w, lo);
-            hi = DPA((A.x >> 4) & M, h0.x, hi); hi = DPA((A.y >> 4) & M, h0.y, hi); hi = DPA((A.z >> 4) & M, h0.z, hi); hi = DPA((A.w >> 4) & M, h0.w, hi);
-            hi = DPA((B.x >> 4) & M, h1.x, hi); hi = DPA((B.y >> 4) & M, h1.y, hi); hi = DPA((B.z >> 4) & M, h1.z, hi); hi = DPA((B.w >> 4) & M, h1.w, hi);
-            const float* xsc = xs + c * 18 + kb * 9; const float* xmc = xm + c * 18 + kb * 9;
-            acc[c] += ds0 * xsc[2 * g] * (float)lo + ds1 * xsc[2 * g + 1] * (float)hi - dm0 * xmc[2 * g] - dm1 * xmc[2 * g + 1];
+            lo = DPA(lw[0], l0.x, lo); lo = DPA(lw[1], l0.y, lo); lo = DPA(lw[2], l0.z, lo); lo = DPA(lw[3], l0.w, lo);
+            lo = DPA(lw[4], l1.x, lo); lo = DPA(lw[5], l1.y, lo); lo = DPA(lw[6], l1.z, lo); lo = DPA(lw[7], l1.w, lo);
+            hi = DPA(hh[0], h0.x, hi); hi = DPA(hh[1], h0.y, hi); hi = DPA(hh[2], h0.z, hi); hi = DPA(hh[3], h0.w, hi);
+            hi = DPA(hh[4], h1.x, hi); hi = DPA(hh[5], h1.y, hi); hi = DPA(hh[6], h1.z, hi); hi = DPA(hh[7], h1.w, hi);
+            const float* xsc_ = xs + c * xsc + kb * 9; const float* xmc = xm + c * xsc + kb * 9;
+            acc[c] += ds0 * xsc_[2 * g] * (float)lo + ds1 * xsc_[2 * g + 1] * (float)hi - dm0 * xmc[2 * g] - dm1 * xmc[2 * g + 1];
         }
     }
 }
@@ -278,7 +293,7 @@ vo_dn(const unsigned char* __restrict__ dn, unsigned long long estride, const Ws
         float acc[8];
 #pragma unroll
         for (int c = 0; c < 8; c++) acc[c] = 0.f;
-        dot_q4k(acc, cur, xq, xs, xm, kb, mask, diag);
+        dot_kq<0>(acc, cur, xq, xs, xm, kb, mask, XQW, 18, diag);
 #pragma unroll
         for (int c = 0; c < 8; c++) if (mask & (1u << c)) {
             const float v = acc[c] + __shfl_xor_sync(0xffffffffu, acc[c], 1);
@@ -376,3 +391,196 @@ vo_sh_dn(const unsigned char* __restrict__ w, const float* __restrict__ h, int m
         if ((lane & 7) == 0) y[c * 2048 + tile * 4 + (lane >> 3)] = a;
     }
 }
+
+
+// ====================================================================================================================== fundido
+// UM lancamento por camada: gate/up + SwiGLU roteados, down roteado, gate/up e down do expert compartilhado. Persistente (2 blocos por
+// SM, todos residentes). Lista de rodadas de 8 itens (1 item por warp), na ordem
+//   S0 gate/up roteado (nu * 128 pares de tiles) | S1 gate/up compartilhado (512 pares de linhas) | S2 down roteado (nu * 128 tiles)
+//   | S3 down compartilhado (512 tiles de 4 linhas); itens grandes primeiro, o ultimo e o menor (cauda curta).
+// O bloco b faz as rodadas b, b + nb, ...; as 8 rodadas de um bloco sao do mesmo tipo (smem do x do gate/up e do h do down numa
+// uniao, com __syncthreads na troca). Dependencias por contadores globais em `sy`: sy[u] = pares gate/up prontos do expert u (128),
+// sy[64] = y zerado, sy[65] = pares do compartilhado (512), sy[66] = blocos terminados (o ultimo zera tudo).
+#define TQ5K 5632
+struct SMF {
+    int uni[MAXU]; int mask[MAXU]; float wt[MAXU][8]; u32 bm[8]; int pre[8]; int rk[256]; int nu, last;
+    union __align__(16) {
+        struct { signed char xq[8 * 8 * XKB]; float xs[8 * 72]; float xm[8 * 72]; } g;
+        struct { signed char xq[8 * 8 * XQW]; float xs[8 * 8 * 18]; float xm[8 * 8 * 18]; } d;   // h do down quantizado UMA vez por bloco: a coluna c pelo warp c
+    } a;
+};
+template <int NP> struct TileT { uint4 q[NP]; uint2 t; };
+
+__device__ __forceinline__ u32 ld_acq32(const u32* p) { u32 v; asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory"); return v; }
+// com saida por tempo (~0,3 s): um bug de dependencia vira resultado errado, nao um travamento do driver (TDR)
+__device__ __forceinline__ void wait_ge(const u32* p, u32 v) { const long long t0 = clock64(); while (ld_acq32(p) < v) { __nanosleep(16); if (clock64() - t0 > 500000000ll) break; } }
+__device__ __forceinline__ void pf_l2(const void* p) { asm volatile("prefetch.global.L2 [%0];" :: "l"(p)); }
+
+template <int NPL, int TL, class T> __device__ __forceinline__ void ld_t(T& u, const unsigned char* tile, int lane) {
+    const uint4* p = (const uint4*)tile + lane;
+#pragma unroll
+    for (int k = 0; k < NPL; k++) u.q[k] = ldw(p + 32 * k);
+    if (TL == 8) u.t = __ldcs((const uint2*)(tile + NPL * 512) + lane);
+    if (TL == 4) u.t.x = __ldcs((const u32*)(tile + NPL * 512) + lane);
+}
+template <class T> __device__ __forceinline__ UQ8 as_q8(const T& t) { UQ8 u; for (int k = 0; k < 4; k++) u.q[k] = t.q[k]; u.d = t.t.x; return u; }
+
+// uniao por mapa de bits dos 256 experts (ids reais, < 256): 4 barreiras, sem laco sobre os ids
+__device__ void build_union2(SMF& su, const int* __restrict__ ids, const float* __restrict__ wts, int m, int t) {
+    if (t < 8) su.bm[t] = 0;
+    if (t < 64) su.mask[t] = 0;
+    __syncthreads();
+    int id = -1;
+    if (t < 64 && (t >> 3) < m) { id = ids[t]; atomicOr(&su.bm[id >> 5], 1u << (id & 31)); }
+    __syncthreads();
+    if (t < 32) {
+        const int c = t < 8 ? __popc(su.bm[t]) : 0;
+        int inc = c;
+#pragma unroll
+        for (int o = 1; o < 8; o <<= 1) { const int v = __shfl_up_sync(0xffffffffu, inc, o); if (t >= o) inc += v; }
+        if (t < 8) su.pre[t] = inc - c;
+        if (t == 7) su.nu = inc;
+    }
+    __syncthreads();
+    { const u32 word = su.bm[t >> 5]; if ((word >> (t & 31)) & 1u) { const int r = su.pre[t >> 5] + __popc(word & ((1u << (t & 31)) - 1u)); su.rk[t] = r; su.uni[r] = t; } }
+    __syncthreads();
+    if (id >= 0) { const int r = su.rk[id]; atomicOr(&su.mask[r], 1 << (t >> 3)); su.wt[r][t >> 3] = wts[t]; }
+    __syncthreads();
+}
+
+template <int GF, int DF>
+__device__ __forceinline__ void moe_fused(const unsigned char* __restrict__ gu, unsigned long long gst, const unsigned char* __restrict__ dn, unsigned long long dst,
+        const unsigned char* __restrict__ shg, const unsigned char* __restrict__ shd, const int* __restrict__ ids, const float* __restrict__ wts,
+        const float* __restrict__ x, int m, float* h, float* shh, float* y, float* ysh, u32* sy, int pf, int diag) {
+    constexpr int NP = (GF || DF) ? 11 : 9;
+    constexpr int TGU = GF ? TQ5K : TIQ4, TDN = DF ? TQ5K : TQ4K;
+    __shared__ SMF sm;
+    const int t = threadIdx.x, lane = t & 31, wib = t >> 5, nb = gridDim.x;
+    build_union2(sm, ids, wts, m, t);
+    const int sg = pf >> 8; pf &= 255;
+    const int nu = sm.nu, nr0 = nu * 16, R = 2 * nr0 + 128;
+    auto kindof = [&](int r) { return r < nr0 ? 0 : r < nr0 + 64 ? 1 : r < 2 * nr0 + 64 ? 2 : 3; };
+    auto firstp = [&](int r, int& kind) -> const unsigned char* {
+        kind = kindof(r);
+        const int i = (kind == 0 ? r : kind == 1 ? r - nr0 : kind == 2 ? r - nr0 - 64 : r - 2 * nr0 - 64) * 8 + wib;
+        if (kind == 0) return gu + (unsigned long long)sm.uni[i >> 7] * gst + (unsigned long long)(i & 127) * TGU;
+        if (kind == 1) return shg + (unsigned long long)i * TQ80;
+        if (kind == 2) return dn + (unsigned long long)sm.uni[i >> 7] * dst + (unsigned long long)(i & 127) * TDN;
+        return shd + (unsigned long long)i * TQ80;
+    };
+    TileT<NP> cur, nxt;
+    auto ld_first = [&](TileT<NP>& tl, int r) {
+        int kind; const unsigned char* p = firstp(r, kind);
+        if (kind == 0) ld_t<GF ? 11 : 8, GF ? 0 : 8>(tl, p, lane);
+        else if (kind == 2) ld_t<DF ? 11 : 9, 0>(tl, p, lane);
+        else ld_t<4, 4>(tl, p, lane);
+    };
+    if ((int)blockIdx.x < R) ld_first(cur, blockIdx.x);
+    if (blockIdx.x == 0) {
+        for (int i = t; i < m * 2048; i += 256) y[i] = 0.f;
+        __syncthreads();
+        if (t == 0) { __threadfence(); atomicAdd(&sy[64], 1u); }
+    }
+    quant_x<GF == 1>(x, m, sm.a.g.xq, sm.a.g.xs, t, sm.a.g.xm);
+    __syncthreads();
+    const int row = lane >> 3, kb8 = lane & 7;
+    signed char* wxq = sm.a.d.xq; float* wxs = sm.a.d.xs; float* wxm = sm.a.d.xm;
+    bool dnph = false; int qu = -1;
+    for (int r = blockIdx.x; r < R; r += nb) {
+        const int rn = r + nb; const bool hn = rn < R;
+        const int kind = kindof(r);
+        const int i = (kind == 0 ? r : kind == 1 ? r - nr0 : kind == 2 ? r - nr0 - 64 : r - 2 * nr0 - 64) * 8 + wib;
+        if (pf && r + 2 * nb < R && lane < pf) { int kk; pf_l2(firstp(r + 2 * nb, kk) + lane * 128); }
+        if (kind >= 2 && !dnph) { __syncthreads(); dnph = true; qu = -1; }
+        if (kind == 0) {
+            const int u = i >> 7, p = i & 127; const unsigned mask = (unsigned)sm.mask[u];
+            const unsigned char* base = gu + (unsigned long long)sm.uni[u] * gst;
+            ld_t<GF ? 11 : 8, GF ? 0 : 8>(nxt, base + (unsigned long long)(128 + p) * TGU, lane);
+            float ag[8], au[8];
+#pragma unroll
+            for (int c = 0; c < 8; c++) { ag[c] = 0.f; au[c] = 0.f; }
+            if (GF) dot_kq<1>(ag, cur, sm.a.g.xq, sm.a.g.xs, sm.a.g.xm, kb8, mask, 8 * XKB, 72, diag); else dot_iq4(ag, cur, sm.a.g.xq, sm.a.g.xs, kb8, mask, diag);
+            if (hn) ld_first(cur, rn);
+            if (GF) dot_kq<1>(au, nxt, sm.a.g.xq, sm.a.g.xs, sm.a.g.xm, kb8, mask, 8 * XKB, 72, diag); else dot_iq4(au, nxt, sm.a.g.xq, sm.a.g.xs, kb8, mask, diag);
+#pragma unroll
+            for (int c = 0; c < 8; c++) if (mask & (1u << c)) {
+                float g = ag[c], v = au[c];
+                g += __shfl_xor_sync(0xffffffffu, g, 1); v += __shfl_xor_sync(0xffffffffu, v, 1);
+                g += __shfl_xor_sync(0xffffffffu, g, 2); v += __shfl_xor_sync(0xffffffffu, v, 2);
+                g += __shfl_xor_sync(0xffffffffu, g, 4); v += __shfl_xor_sync(0xffffffffu, v, 4);
+                if (kb8 == 0) h[(u * 8 + c) * 512 + p * 4 + row] = g / (1.f + __expf(-g)) * v;
+            }
+            if (sg == 0) { __threadfence(); __syncwarp(); if (lane == 0) atomicAdd(&sy[u], 1u); }
+            else if (sg == 1) { __syncthreads(); if (t == 0) { __threadfence(); atomicAdd(&sy[u], 8u); } }
+        } else if (kind == 1) {
+            ld_t<4, 4>(nxt, shg + (unsigned long long)(512 + i) * TQ80, lane);
+            float ag[8], au[8];
+#pragma unroll
+            for (int c = 0; c < 8; c++) { ag[c] = 0.f; au[c] = 0.f; }
+            dot_q80(ag, as_q8(cur), sm.a.g.xq, sm.a.g.xs, 8 * XKB, 72, lane, m);
+            if (hn) ld_first(cur, rn);
+            dot_q80(au, as_q8(nxt), sm.a.g.xq, sm.a.g.xs, 8 * XKB, 72, lane, m);
+#pragma unroll
+            for (int c = 0; c < 8; c++) if (c < m) {
+                float a = ag[c], b = au[c];
+#pragma unroll
+                for (int o = 1; o < 32; o <<= 1) { a += __shfl_xor_sync(0xffffffffu, a, o); b += __shfl_xor_sync(0xffffffffu, b, o); }
+                if (lane == 0) shh[c * 512 + i] = a / (1.f + __expf(-a)) * b;
+            }
+            if (sg == 0) { __threadfence(); __syncwarp(); if (lane == 0) atomicAdd(&sy[65], 1u); }
+            else if (sg == 1) { __syncthreads(); if (t == 0) { __threadfence(); atomicAdd(&sy[65], 8u); } }
+        } else if (kind == 2) {
+            if (hn) ld_first(nxt, rn);
+            const int u = i >> 7, p = i & 127; const unsigned mask = (unsigned)sm.mask[u];
+            if (sg != 2) { wait_ge(&sy[u], 128u); wait_ge(&sy[64], 1u); }
+            if (u != qu) {   // as rodadas do bloco sao do mesmo expert: o warp c quantiza a coluna c, os 8 warps usam
+                __syncthreads();
+                if (mask & (1u << wib)) quant_h(h + (u * 8 + wib) * 512, sm.wt[u][wib], wxq + wib * XQW, wxs + wib * 18, wxm + wib * 18, lane);
+                __syncthreads(); qu = u;
+            }
+            float acc[8];
+#pragma unroll
+            for (int c = 0; c < 8; c++) acc[c] = 0.f;
+            const int kb = lane & 1, rw = lane >> 1;
+            dot_kq<DF>(acc, cur, wxq, wxs, wxm, kb, mask, XQW, 18, diag);
+#pragma unroll
+            for (int c = 0; c < 8; c++) if (mask & (1u << c)) {
+                const float v = acc[c] + __shfl_xor_sync(0xffffffffu, acc[c], 1);
+                if (kb == 0) atomicAdd(&y[c * 2048 + p * 16 + rw], v);
+            }
+            if (hn) cur = nxt;
+        } else {
+            if (hn) ld_first(nxt, rn);
+            if (sg != 2) wait_ge(&sy[65], 512u);
+            if (qu != -2) {
+                __syncthreads();
+                if (wib < m) quant_h(shh + wib * 512, 1.f, wxq + wib * XQW, wxs + wib * 18, wxm + wib * 18, lane);
+                __syncthreads(); qu = -2;
+            }
+            float acc[8];
+#pragma unroll
+            for (int c = 0; c < 8; c++) acc[c] = 0.f;
+            dot_q80(acc, as_q8(cur), wxq, wxs, XQW, 18, lane & 7, m);
+#pragma unroll
+            for (int c = 0; c < 8; c++) if (c < m) {
+                float a = acc[c];
+                a += __shfl_xor_sync(0xffffffffu, a, 1); a += __shfl_xor_sync(0xffffffffu, a, 2); a += __shfl_xor_sync(0xffffffffu, a, 4);
+                if ((lane & 7) == 0) ysh[c * 2048 + i * 4 + (lane >> 3)] = a;
+            }
+            if (hn) cur = nxt;
+        }
+    }
+    __syncthreads();
+    if (t == 0) { __threadfence(); sm.last = atomicAdd(&sy[66], 1u) == gridDim.x - 1; }
+    __syncthreads();
+    if (sm.last) { for (int j = t; j < 67; j += 256) sy[j] = 0; }
+}
+
+#define VO_MOE(NAME, GF, DF) extern "C" __global__ void __launch_bounds__(256, 2) NAME(const unsigned char* __restrict__ gu, unsigned long long gst, \
+    const unsigned char* __restrict__ dn, unsigned long long dst, const unsigned char* __restrict__ shg, const unsigned char* __restrict__ shd, \
+    const int* __restrict__ ids, const float* __restrict__ wts, const float* __restrict__ x, int m, float* h, float* shh, float* y, float* ysh, u32* sy, int pf, int diag) \
+    { moe_fused<GF, DF>(gu, gst, dn, dst, shg, shd, ids, wts, x, m, h, shh, y, ysh, sy, pf, diag); }
+VO_MOE(vo_moe_00, 0, 0)
+VO_MOE(vo_moe_10, 1, 0)
+VO_MOE(vo_moe_01, 0, 1)
+VO_MOE(vo_moe_11, 1, 1)

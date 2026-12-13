@@ -99,8 +99,7 @@ so decodifica 93,6. m=2: total 47,1; so cargas 19,8 + 11,6; sem LDS 46,4; so dec
 
 - Le o repack existente: gate+up por expert = 1024 linhas x 2048 IQ4_XS = 256 tiles x 4352 B
   (`estride` 1.114.112 B); down Q4_K 2048 x 512 = 128 tiles x 4608 B (`estride` 589.824 B);
-  compartilhado Q8_0 gate+up 1024 x 2048 e down 2048 x 512. Camadas Q5_K (2 gate/up, 1 down) NAO tem
-  caminho.
+  compartilhado Q8_0 gate+up 1024 x 2048 e down 2048 x 512. Q5_K: so o bloco 40 (MTP) tem; ver rodada 2.
 - Workspace por camada: `Ws` 4616 B (aloque 8192), `h` f32 [64][8][512] = 1 MiB, `y` f32 [m][2048]
   (zerado pelo bloco 0 de `vo_gu`), `pbuf` [8][m][2048] so no modo 2 fases.
 - Assinaturas: `vo_gu(gu, estride, ids[m][8], wts[m][8], x[m][2048], m, Ws*, h, y, diag)`,
@@ -119,3 +118,82 @@ target/release/examples/vmoe_bench numerics --model GGUF --route logs/v0a/new --
 VO_BPS=2 target/release/examples/vmoe_bench time --model GGUF --route logs/v0a/new --gen 50
 ```
 GPU sempre via `KING_GPU_LOCK=E:/DEV/King/logs/gpu.lock sh tools/gpulock.sh ...`.
+
+
+## Rodada 2
+
+Meta do coordenador: MoE com o compartilhado a <= 3,3 ms em 40 camadas em m=8 (m=2/4 proporcional).
+**Nao atingida: melhor medido 3,98 ms/40 em m=8 (rodada 1, separado: 4,48 + compartilhado, ~6,0 ms/40 na mesma
+rodada de medida).** O ganho veio de fundir tudo num lancamento; a conta em si continua em ~1,7x o piso.
+
+### O que foi feito
+
+- **Kernel fundido persistente** `vo_moe_{gq5}{dq5}` (`vmoe.cu`): um lancamento com 2 x SMs blocos faz roteado
+  gate/up, compartilhado gate/up, roteado down e compartilhado down. A lista e de "rodadas" de 8 itens (um por
+  warp), distribuidas round-robin entre blocos, na ordem gu roteado, gu compartilhado, dn roteado, dn
+  compartilhado. O down espera por contadores em `sy` (itens gu prontos por slot da uniao; alvo 128) com
+  `ld.acquire`; a escrita e `atomicAdd` em `y`; o ultimo bloco zera os contadores (auto-reinicia, `sy` e zerado
+  uma vez). Uniao construida no proprio kernel (bitmap de 256 bits + scan por warp). O h quantizado do down e feito
+  uma vez por bloco e expert (warp c quantiza a coluna c), nao por item (a versao por item custava ~25 us a mais).
+  Espera com timeout (~0,3 s): um bug de dependencia da resultado errado, nao TDR.
+- **Q5_K**: `dot_kq<F5>` generaliza o Q4_K (5o bit de `qh`, planos 1/2; qs nos planos 3..10). Fato do modelo: so o
+  bloco 40 (o bloco MTP) e Q5_K em gate/up e down (e seu shexp nao e Q8_0); as camadas 0..39 sao todas
+  IQ4_XS/Q4_K/Q8_0. Testado em sintetico na camada 40 (`vmoe_bench q5`, unioes 8/16/29/49); so a combinacao Q5K/Q5K
+  foi testada, as mistas (`10`, `01`) existem mas nao tem camada real.
+- **Estudo do S6 (por leitura de `s6.cu`; NAO medi o MoE do S6 em GB/s, nem nsys nem `QR_S6_PROF`)**: o S6 usa o
+  mesmo decode IQ4 por prmt (`iq4_lut`), as mesmas cargas `__ldcs` lane-por-unidade; emite gate E up do item juntos
+  (2 tiles em voo por lane) e calcula o gate enquanto o up chega; o proximo item vem por `prefetch.global.L2`, nao
+  por registrador. Com T=1 a conta e leve (1 coluna), por isso o decode e barato frente a memoria. Testei o
+  prefetch L2 no meu kernel (`pf`): piora (+10 a 14 us em m=8).
+
+### Numerica (tres referencias)
+
+Camadas 2, 33, 39 (m = 1,2,4,8; fundido, fundido sg1, separado, 2 fases concordam):
+kernel vs referencia int8 (mesmo arredondamento de x e h do kernel, pesos f64) = **1e-7..2e-7 relativo** (ordem
+de soma em f32); picos de 1e-5..9e-4 em m=4/8 sao viradas de arredondamento int8 (`__expf` f32 vs silu f64), iguais
+em todos os kernels (media <= 1,2e-4). Kernel vs f64 com x em f32 = 4e-3..1,6e-2 max, ~1e-2 medio, **igual a coluna
+q8-vs-f64**: o erro total e todo da quantizacao int8 de x e h; o kernel nao soma erro. Camada 40 (Q5_K):
+1,7..2,6e-7 vs int8, 9..11e-3 vs f64. Compartilhado: mesma historia (1,9..2,3e-7 vs int8).
+
+### Tempos (us por camada; 8 camadas; ruido da maquina 10-30%, compare dentro da mesma rodada)
+
+Rodada de medida final (roteado + compartilhado; piso inclui os 3,34 MB do compartilhado):
+
+| m | uniao | separado (roteado + comp.) | fundido | so cargas (fundido) | piso | fundido x piso | GB/s | ms/40 fundido | ms/40 separado |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | 8,0 | 33,5 + 16,2 | 37,8 | 27,1 | 19,2 | 1,97 | 449 | 1,51 | 1,99 |
+| 2 | 12,0 | 52,5 + 21,8 | 52,7 | 36,6 | 26,9 | 1,96 | 451 | 2,11 | 2,97 |
+| 4 | 19,5 | 76,7 + 27,6 | 71,7 | 54,5 | 41,4 | 1,73 | 510 | 2,87 | 4,17 |
+| 8 | 27,9 | 112,4 + 37,5 | 99,8 | 77,2 | 57,5 | 1,73 | 511 | 3,98 | 6,00 |
+
+(Uma rodada anterior, com a variante que re-quantizava h por item, deu 123,6 us em m=8: a quantizacao unica por
+bloco tirou ~24 us.) Em m=8 o roteado puro quieto da rodada 1 era 4,48 ms/40 sem o compartilhado (~112 us/camada
+com ele ruidoso); a meta pedia ~72 us/camada so de roteado e eu estou em ~100 us com o compartilhado, ~85 us
+estimados sem ele.
+
+### O que foi refutado e onde vai o tempo
+
+- Fences/contadores/dependencias: **custo zero** (por item vs por rodada vs sem dependencia: 99,5 / 99,8 / 98,1 us).
+- Prefetch L2: piora. Fundir gu+dn e o compartilhado: ganho real (~14% a 30% por camada, quase todo do custo
+  fixo de lancamento e cauda, ~5-10 us por kernel; o compartilhado separado custava 16 us para 3,8 us de piso).
+- O fundido so com cargas (77 us em m=8, 1,34x piso) ja e quase todo o orcamento; decodificar sem cargas dá ~92 us:
+  **o decode IQ4/Q4_K nao se sobrepoe as cargas** (INT pipe do GA10x, 64 lanes/clk/SM, compartilhado por prmt/lop3/dp4a;
+  ~12 instrucoes por 8 pesos = ~18 us de issue INT puro, independente de m). Em m=1 o piso 19 us e dominado por
+  custo fixo (~38 us medidos).
+- A uniao real e maior que a do T=1 (m=8: 27,9 vs 8): o orcamento de "<=1,33x o piso" so e atingivel se o decode
+  couber nas sombras das cargas. Ideias nao feitas: pular os 2 prmt finais do IQ4 permutando x na quantizacao
+  (~17% do ALU de decode), quantizar h no produtor (fase gu), ring cp.async em smem (smem esta apertada, 47 KB x
+  2 blocos), `launch_bounds(256,3)`.
+
+### Para a V2 integrar o kernel fundido
+
+`vo_moe_{gq5}{dq5}(gu, gst, dn, dst, shg, shd, ids, wts, x, m, h, shh, y, ysh, sy, pf, diag)` (wrapper
+`Vmoe::moe`, `vmoe.rs`). `ids` = ids reais de expert (< 256) `[m][8]` com `wts` `[m][8]`, `gst`/`dst` = bytes por
+expert (gu 1.114.112 / dn 589.824; Q5_K 1.441.792 / 720.896); `shg`/`shd` = Q8_0 do compartilhado; `x` f32
+`[m][2048]` (ja normalizado); workspace: `h` f32 `[64][8][512]` (>= 1 MiB), `shh` f32 `[8][512]`, saidas `y`
+(roteado) e `ysh` (compartilhado) f32 `[m][2048]` (o kernel zera `y`; `ysh` e escrita direta), `sy` >= 72 u32
+zerados uma vez (o kernel se reinicia). Grade 2 x SMs blocos x 256 threads, **todos precisam estar co-residentes**
+(smem estatica ~47 KB), `pf` = 0 (low byte = linhas de prefetch L2, bits 8-9 = modo de sinal; use 0 ou 1, iguais).
+Bloco gate/up e down com formato misto: instancia `00` (IQ4/Q4_K, camadas 0..39) e `11` (bloco MTP).
+
+Reproduzir: `vmoe_bench types | q5 | numerics | time` (mesmos argumentos acima; `VO_BPS` = blocos por SM).

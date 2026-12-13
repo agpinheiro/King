@@ -14,7 +14,10 @@ const SMEM_MAX: usize = 99 * 1024;
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct Hc { pub rin: u64, pub rout: u64, pub y: u64, pub y2: u64, pub sg: u64, pub inj_prev: u64, pub g: u64, pub xn: u64, pub xq: u64, pub xds: u64, pub li: u64,
-    pub dw: u64, pub uw: u64, pub a: u64, pub aq: u64, pub ads: u64, pub inj: u64, pub ny: i32, pub ys: i32 }
+    pub dw: u64, pub uw: u64, pub a: u64, pub aq: u64, pub ads: u64, pub inj: u64, pub ny: i32, pub ys: i32,
+    /// != 0: `uw` tem as linhas na ordem do `FHc` do decode (`fast.rs::fhc_up`: a linha `e * 4 + s` guarda a original `s * 2048 + e`),
+    /// entao o HC fundido le o hc_up que ja esta na VRAM. 0: ordem plana do GGUF. A saida e a mesma bit a bit.
+    pub up_perm: u64 }
 /// Grade do HC fundido: 2 blocos por SM da 3090, todos co-residentes (barreira de grade); smem por bloco.
 pub const HC_BLOCKS: u32 = 164;
 const HC_SMEM: u32 = 4 * 6720 + 8 * 2176 + 32;

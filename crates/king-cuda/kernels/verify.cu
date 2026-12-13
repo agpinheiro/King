@@ -51,3 +51,12 @@ extern "C" __global__ void v2_moe_comb(const float* y, const float* ysh, const f
     const size_t i = (size_t)blockIdx.y * N_EMBD + blockIdx.x * 256 + threadIdx.x;
     ffn[i] = y[i] + (1.0f / (1.0f + expf(-sgate[blockIdx.y]))) * ysh[i];
 }
+
+// Soma dos `ks` planos parciais do K-split da V0b (plano j em part + j*8*rows): y[c][r] = sum_j part[j][c][r]. grade ceil(rows*m/256) x 256.
+extern "C" __global__ void v2_ksum(const float* part, float* y, int rows, int ks, int m) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    if (i >= rows * m) return;
+    float a = 0.f;
+    for (int j = 0; j < ks; j++) a += part[(size_t)j * 8 * rows + i];
+    y[i] = a;
+}

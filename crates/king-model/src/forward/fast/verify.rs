@@ -49,12 +49,18 @@ pub(super) struct VerK {
     acc: Cell<u64>, pend: Cell<u64>,
     /// CUDA graph por largura (2 ..= 8): as camadas, a cabeca e a cola `v1_head_in`; posicao e tamanhos no dispositivo.
     graphs: RefCell<HashMap<usize, king_cuda::Graph>>,
+    /// V0b nos densos do misturador (`QR_V_DENSE=0` volta ao MMQ): x quantizado (int8 + float2), parciais de K-split e a soma deles
+    dq: DevBuf, dqds: DevBuf, dpart: DevBuf, ksum: Function, dnp: RefCell<HashMap<(usize, usize, usize), DPlan>>,
 }
+
+/// Plano V0b de um grupo de matrizes com o mesmo x: quantizacao de `k` colunas e, por segmento com K-split, (y, linhas, fatias, parciais).
+pub(super) struct DPlan { p: crate::vdense::Plan, k: usize, post: Vec<(u64, usize, usize, u64)> }
 
 impl VerK {
     fn new(s: &Stream, qsa_ctx: Option<usize>) -> Res<Self> {
         let m = Module::load(king_cuda::cubin::VERIFY).map_err(e)?;
         let f = |n: &str| m.function(n).map_err(e);
+        let ksum = f("v2_ksum")?;
         let rt_done = DevBuf::new(64).map_err(e)?;
         s.memset(&rt_done, 0).map_err(e)?;
         let mo_sy = DevBuf::new(crate::vmoe::SYNC_BYTES.next_multiple_of(16)).map_err(e)?;
@@ -65,7 +71,8 @@ impl VerK {
                   v0e: crate::v0e::V0e::new().map_err(e)?, rt_lg: DevBuf::new(8 * 260 * 4).map_err(e)?, rt_sg: DevBuf::new(64).map_err(e)?, rt_done,
                   gdn_pend: f("v1_gdn_pend")?, ple_pend: f("v1_ple_pend")?, stash: f("v1_stash_a")?, head_in: f("v1_head_in")?, _m: m,
                   ws: Ws::open(NCMAX, qsa_ctx)?, scr: GdnState::new(s).map_err(e)?,
-                  on: Cell::new(false), last: Cell::new(false), acc: Cell::new(0), pend: Cell::new(0), graphs: Default::default() })
+                  on: Cell::new(false), last: Cell::new(false), acc: Cell::new(0), pend: Cell::new(0), graphs: Default::default(),
+                  dq: DevBuf::new(8 * 4096).map_err(e)?, dqds: DevBuf::new(8 * 128 * 8).map_err(e)?, dpart: DevBuf::new(8 << 20).map_err(e)?, ksum, dnp: Default::default() })
     }
     pub(super) fn on(&self) -> bool { self.on.get() }
 
@@ -87,6 +94,44 @@ impl VerK {
         unsafe { s.launch(self.comb, Launch { grid: (8, t as u32, 1), block: (256, 1, 1), smem: 0 }, &mut [arg!(y), arg!(ys), arg!(sg), arg!(f)]).map_err(e) }
     }
     pub(super) fn sgate(&self) -> u64 { self.rt_sg.ptr }
+
+    /// Prepara (fora da captura) o grupo `grp` da camada `il` para `t` colunas: matrizes `ms` (mesmo x, K = `k`) com saida em `ys` (f32 [t][rows]).
+    /// Falso se algum tipo/K nao serve para a V0b.
+    pub(super) fn dprep(&self, grp: usize, il: usize, t: usize, ms: &[(&FMat, u64)], k: usize) -> Res<bool> {
+        use crate::vdense::Seg;
+        if self.dnp.borrow().contains_key(&(t, il, grp)) { return Ok(true); }
+        if !ms.iter().all(|(m, _)| m.cols == k && matches!(m.ty, GgmlType::Q8_0 | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K)) { return Ok(false); }
+        let seg = |m: &FMat, y: u64| Seg { w: m.buf.ptr, ty: m.ty, rows: m.rows, k, x: self.dq.ptr, xds: self.dqds.ptr, xs: k, y, ys: m.rows };
+        let mut segs: Vec<Seg> = ms.iter().map(|&(m, y)| seg(m, y)).collect();
+        let ks = self.vd.plan(&segs, t, 0).map_err(e)?.ks;
+        let (mut post, mut off) = (Vec::new(), 0u64);
+        for (i, &(m, y)) in ms.iter().enumerate() {
+            if ks[i] > 1 {
+                let part = self.dpart.ptr + off;
+                off += (ks[i] * 8 * m.rows * 4) as u64;
+                if off > self.dpart.bytes as u64 { return Err("dense: parciais do K-split nao cabem".into()); }
+                segs[i].y = part;
+                post.push((y, m.rows, ks[i], part));
+            }
+        }
+        let p = self.vd.plan(&segs, t, 0).map_err(e)?;
+        self.dnp.borrow_mut().insert((t, il, grp), DPlan { p, k, post });
+        Ok(true)
+    }
+
+    /// Roda o grupo preparado por `dprep` sobre `x` (f32 [t][xs]); falso se nao ha plano (cai no MMQ).
+    pub(super) fn dense(&self, s: &Stream, grp: usize, il: usize, t: usize, x: u64, xs: usize) -> Res<bool> {
+        let dnp = self.dnp.borrow();
+        let Some(d) = dnp.get(&(t, il, grp)) else { return Ok(false) };
+        self.vd.quant(s, x, xs, self.dq.ptr, d.k, self.dqds.ptr, d.k, t).map_err(e)?;
+        self.vd.run(s, &d.p).map_err(e)?;
+        for &(y, rows, ks, part) in &d.post {
+            let (mut p, mut yy, mut r, mut k, mut m) = (part, y, rows as i32, ks as i32, t as i32);
+            // SAFETY: v2_ksum(const float*, float*, int rows, int ks, int m): grade ceil(rows m / 256) x 256.
+            unsafe { s.launch(self.ksum, Launch { grid: ((rows * t).div_ceil(256) as u32, 1, 1), block: (256, 1, 1), smem: 0 }, &mut [arg!(p), arg!(yy), arg!(r), arg!(k), arg!(m)]).map_err(e)?; }
+        }
+        Ok(true)
+    }
 
     /// Camada de atencao `il`: a entrada do misturador de cada coluna (`a` f32 [t][2048]) para o acumulador da coluna.
     pub(super) fn stash_a(&self, s: &Stream, il: usize, a: u64, t: usize) -> Res<()> {
@@ -159,6 +204,7 @@ impl Model<'_> {
             s.copy_htod(&vk.ple_stage, emb).map_err(e)?;
             w.prof_start();
             if qsa { self.pf_prep_ix(fw, w, n)?; }
+            self.pf_prep_dense(fw, w, n)?;
             let body = || -> Res<()> {
                 for il in 0..N_LAYER {
                     if il == self.ple_il {

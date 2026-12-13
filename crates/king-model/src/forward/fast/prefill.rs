@@ -583,8 +583,10 @@ impl<'g> Model<'g> {
         let (bo, by) = (w.bb.ptr, Ws::at(&w.bb, tt * 4096));
         match &lw.mixer {
             FMixer::Gdn { qkvz, ba, out, w: gw } => {
-                self.pmm(fw, w, qkvz, w.a.ptr, N_EMBD, w.big.ptr, t, 0)?;
-                self.pmm(fw, w, ba, w.a.ptr, N_EMBD, w.ba.ptr, t, 0)?;
+                if !self.vdense(fw, 0, il, t, w.a.ptr, N_EMBD)? {
+                    self.pmm(fw, w, qkvz, w.a.ptr, N_EMBD, w.big.ptr, t, 0)?;
+                    self.pmm(fw, w, ba, w.a.ptr, N_EMBD, w.ba.ptr, t, 0)?;
+                }
                 self.tick(w, 1)?;
                 let st = self.gdn[il].as_ref().unwrap();
                 if let Some(vk) = fw.vk.get().filter(|v| v.on()) {
@@ -596,12 +598,12 @@ impl<'g> Model<'g> {
                     gdn_chunk_t(&self.gdn_k, s, gw, st, Ws::at(&w.big, tt * 12288), bo, w.big.ptr, w.ba.ptr, by, t, w.xn.ptr, w.logits_r.ptr).map_err(e)?;
                 } else { gdn_decode_t(&self.gdn_k, s, gw, st, Ws::at(&w.big, tt * 12288), bo, w.big.ptr, w.ba.ptr, by, t).map_err(e)?; }
                 self.tick(w, 2)?;
-                self.pmm(fw, w, out, by, 4096, w.y.ptr, t, 0)?;
+                if !self.vdense(fw, 1, il, t, by, 4096)? { self.pmm(fw, w, out, by, 4096, w.y.ptr, t, 0)?; }
                 self.tick(w, 1)?;
             }
             FMixer::Attn { qkv, o, qn, kn } => {
                 let kv = self.kv[il].as_ref().unwrap();
-                self.pmm(fw, w, qkv, w.a.ptr, N_EMBD, w.big.ptr, t, 0)?;
+                if !self.vdense(fw, 0, il, t, w.a.ptr, N_EMBD)? { self.pmm(fw, w, qkv, w.a.ptr, N_EMBD, w.big.ptr, t, 0)?; }
                 self.tick(w, 1)?;
                 let (qnb, qrb) = (Ws::at(&w.big, tt * 12288), Ws::at(&w.big, tt * 16384));
                 self.attn.prep_t(s, w.big.ptr, qn, kn, w.pos.ptr, kv, qnb, qrb, w.kn.ptr, t, rp).map_err(e)?;
@@ -630,7 +632,7 @@ impl<'g> Model<'g> {
                     }
                 }
                 self.tick(w, 3)?;
-                self.pmm(fw, w, o, by, 4096, w.y.ptr, t, 0)?;
+                if !self.vdense(fw, 1, il, t, by, 4096)? { self.pmm(fw, w, o, by, 4096, w.y.ptr, t, 0)?; }
                 self.tick(w, 1)?;
             }
         }
@@ -817,7 +819,30 @@ impl<'g> Model<'g> {
     }
 }
 
+fn vdense_mix() -> bool { std::env::var("QR_V_DENSE").map_or(true, |x| x != "0") }
+
 impl Model<'_> {
+    /// Densos do misturador pela V0b (so na verificacao fora do S6): falso se desligado ou sem plano (volta ao MMQ).
+    fn vdense(&self, fw: &FastW, grp: usize, il: usize, t: usize, x: u64, xs: usize) -> Res<bool> {
+        match fw.vk.get().filter(|v| v.on() && vdense_mix()) { Some(vk) => vk.dense(&self.s, grp, il, t, x, xs), None => Ok(false) }
+    }
+    /// Planos da V0b dos densos do misturador (grupo 0: qkvz + ba ou qkv sobre `a`; grupo 1: saida sobre o resultado do misturador) para `t` colunas.
+    pub(super) fn pf_prep_dense(&self, fw: &FastW, w: &Ws, t: usize) -> Res<()> {
+        let Some(vk) = fw.vk.get().filter(|_| vdense_mix()) else { return Ok(()) };
+        for (il, lw) in fw.layers.iter().enumerate() {
+            match &lw.mixer {
+                FMixer::Gdn { qkvz, ba, out, .. } => {
+                    vk.dprep(0, il, t, &[(qkvz, w.big.ptr), (ba, w.ba.ptr)], N_EMBD)?;
+                    vk.dprep(1, il, t, &[(out, w.y.ptr)], 4096)?;
+                }
+                FMixer::Attn { qkv, o, .. } => {
+                    vk.dprep(0, il, t, &[(qkv, w.big.ptr)], N_EMBD)?;
+                    vk.dprep(1, il, t, &[(o, w.y.ptr)], 4096)?;
+                }
+            }
+        }
+        Ok(())
+    }
     /// Planos da V0b (projecao do indexer) das camadas de atencao para `t` colunas; criados fora da captura do graph (alocam e sincronizam).
     pub(super) fn pf_prep_ix(&self, fw: &FastW, w: &Ws, t: usize) -> Res<()> {
         let (Some(vk), Some(_), Some(k6)) = (fw.vk.get(), w.ix.as_ref(), fw.s6.get()) else { return Ok(()) };

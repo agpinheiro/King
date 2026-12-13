@@ -222,6 +222,7 @@ fn timeit(gg: &Gguf, s: &Stream, v: &Vdense, with_quant: bool) {
             let xb = &ws.x[&g.k];
             let gr = capture(s, || { for ps in &plans {
                 if with_quant { v.quant(s, xb.f.ptr, g.k, xb.q.ptr, g.k, xb.d.ptr, g.k, m).unwrap(); }
+                for p in ps { v.run(s, p).unwrap(); } } });
             out.push(time_graph(s, &gr) / ls.len() as f64);
             nl += plans[0].iter().map(Vdense::launches).sum::<usize>() + usize::from(with_quant && g.mats.iter().any(|n| !direct(ls[0].w[n].ty)));
         }

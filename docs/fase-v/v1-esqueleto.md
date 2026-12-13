@@ -84,15 +84,16 @@ pode mudar os kernels sem quebrar a V1 enquanto as assinaturas valerem.
 
 `king --vcheck 2,4,8 -n 2000` com `QR_VPATH=1` (o T = 1 de referencia e o S6; a coluna j da verificacao contra o passo T = 1 j):
 
-| caso | T | argmax igual | trocas | trocas com gap >= 0,05 | `\|dif\|` top-8 media |
+| caso (T = 2 / 4 / 8) | posicoes | argmax igual | trocas | trocas com gap >= 0,05 | `\|dif\|` top-8, media |
 |---|---|---|---|---|---|
-| curto | 2 / 4 / 8 | 98,3 / 98,2 / 98,6 % | 34 / 36 / 27 | 27 / 32 / 24 | 0,30 / 0,33 / 0,31 |
-| curto, `QR_VREJ=1` | 2 / 4 / 8 | 98,6 / ~98,5 / 98,5 % | 28 / - / 29 | 24 / - / 24 | 0,30 / - / 0,33 |
-| curto, `QR_VREJ=2` | 2 / 4 / 8 | 98,6 / - / - % | 28 / - / - | 24 / - / - | 0,30 |
-| 29k | 2 / 4 / 8 | 97,3 / 97,5 / 97,2 % | 53 / 50 / 56 | n/d (ver logs) | 0,44 / 0,44 / 0,45 |
-| 29k, `QR_VREJ=1/2` (-n 1000) | 2 / 4 / 8 | 97,5 / 97,5-97,7 / 97,4 % | | | 0,42 |
+| curto | ~2000 | 98,3 / 98,2 / 98,6 % | 34 / 36 / 27 | 27 / 32 / 24 | 0,30 / 0,33 / 0,31 |
+| curto, `QR_VREJ=1` | ~2000 | 98,6 / 98,5 / 98,5 % | 28 / 29 / 29 | 24 / 24 / 24 | 0,30 / 0,32 / 0,33 |
+| curto, `QR_VREJ=2` | ~2000 | 98,6 / 98,6 / 98,6 % | 28 / 28 / 28 | 24 / 24 / 24 | 0,30 / 0,30 / 0,30 |
+| 29k | ~2000 | 97,3 / 97,5 / 97,2 % | 53 / 50 / 56 | 47 / 45 / 49 | 0,44 / 0,44 / 0,45 |
+| 29k, `QR_VREJ=1` (-n 1000) | ~1000 | 97,5 / 97,7 / 97,4 % | 25 / 23 / 26 | 25 / 21 / 26 | 0,42 / 0,42 / 0,42 |
+| 29k, `QR_VREJ=2` (-n 1000) | ~1000 | 97,5 / 97,5 / 97,5 % | 25 / 25 / 25 | 25 / 25 / 25 | 0,42 / 0,42 / 0,42 |
 
-(valores dos logs `logs/v_*.txt` da worktree; ids diferentes do T = 1 contados por posicao.) **O criterio "zero trocas com gap >= 0,05"
+(logs `logs/v_*.txt` da worktree, nao versionados; ids diferentes do T = 1 contados por posicao.) **O criterio "zero trocas com gap >= 0,05"
 NAO passa**: ha ~1,2 % (curto) e ~2,5 % (29k) de posicoes com troca fora do empate. O que isso e e o que nao e:
 - o erro e **uniforme em T** (T = 2 igual a T = 8) e igual com e sem rejeicao (`QR_VREJ`): nao e estado do GDN/KV/QSA corrompido pelo
   commit/rollback, e a diferenca numerica entre as contas do prefill (MMQ, `gdn_decode_t`, `pf_fa`) e as do S6 (acumulacao em

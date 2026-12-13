@@ -31,6 +31,8 @@ const FA_WARPS: usize = 2;
 const FA_SMEM: usize = FA_WARPS * 2 * 16 * 264 * 2;
 /// Atencao do prefill com tensor cores (`pf_fa`)? `QR_PF_FA=0` volta ao `pf_attn` escalar.
 /// PLE (key/value) e projecao do indexer como GEMM f32 (`pf_sgemm_bf16`)? `QR_PF_GEMM=0` volta aos matvec por token.
+/// Scores do indexer QSA com uma lane por pool (`pf_ix_score_t`, bit a bit igual)? `QR_PF_IXS=0` volta ao `pf_ix_score`.
+fn ixs_on() -> bool { std::env::var("QR_PF_IXS").map_or(true, |v| v != "0") }
 fn gemm_on() -> bool { std::env::var("QR_PF_GEMM").map_or(true, |v| v != "0") }
 fn fa_on() -> bool { std::env::var("QR_PF_FA").map_or(true, |v| v != "0") }
 /// `pf_fa` com um token so (listas do QSA, par misto, token impar) na conta transposta (`fa_one`, 32 mma por tile)?
@@ -50,7 +52,7 @@ const LEND_MIN: usize = 2048;
 const NCAT: usize = 10;
 const CATS: [&str; NCAT] = ["hc (mix/norm/post)", "densos (gemv_t)", "GDN recorrencia", "atencao", "indexer QSA", "roteador", "experts", "shared", "PLE", "cabeca/logits"];
 
-pub(super) struct PfK { _m: Module, proj: Function, qk: Function, pool: Function, ring: Function, score: Function, select: Function, attn: Function, fa: Function,
+pub(super) struct PfK { _m: Module, proj: Function, qk: Function, pool: Function, ring: Function, score: Function, score_t: Function, select: Function, attn: Function, fa: Function,
     vis_put: Function, group: Function, gather: Function, scatter: Function, sgemm: Function, sgemm_bf: Function, mq: Option<Mmq>,
     /// As duas entradas de bloco do host (`PfIn`), guardadas entre prefills: fixar a memoria custa caro.
     inb: Cell<Option<Box<[PfIn; 2]>>> }
@@ -79,7 +81,7 @@ impl PfK {
         let attn = f("pf_attn")?;
         attn.set_max_dynamic_smem(ATTN_SMEM as u32).map_err(e)?;
         let mq = if mmq_on() { Some(Mmq::new(nsm).map_err(e)?) } else { None };
-        Ok(Self { mq, inb: Cell::new(None), vis_put: f("pf_vis_put")?, fa: f("pf_fa")?, sgemm: f("pf_sgemm_nt")?, sgemm_bf: f("pf_sgemm_bf16")?, group: f("pf_moe_group")?, gather: f("pf_moe_gather")?, scatter: f("pf_moe_scatter")?, proj: f("pf_ix_proj")?, qk: f("pf_ix_qk")?, pool: f("pf_ix_pool")?, ring: f("pf_ix_ring")?, score: f("pf_ix_score")?, select: f("pf_ix_select")?, attn, _m: m })
+        Ok(Self { mq, inb: Cell::new(None), vis_put: f("pf_vis_put")?, fa: f("pf_fa")?, sgemm: f("pf_sgemm_nt")?, sgemm_bf: f("pf_sgemm_bf16")?, group: f("pf_moe_group")?, gather: f("pf_moe_gather")?, scatter: f("pf_moe_scatter")?, proj: f("pf_ix_proj")?, qk: f("pf_ix_qk")?, pool: f("pf_ix_pool")?, ring: f("pf_ix_ring")?, score: f("pf_ix_score")?, score_t: f("pf_ix_score_t")?, select: f("pf_ix_select")?, attn, _m: m })
     }
 }
 
@@ -738,8 +740,12 @@ impl<'g> Model<'g> {
             let maxnv = (pos0 + g0 + tg) >> 2;
             // SAFETY: idem.
             unsafe {
-                let (mut e0, mut e1, mut e2, mut e3, mut e4) = (Ws::at(qi, g0 * 512), st, Ws::at(&w.pos, g0), sc.ptr, *scs as i32);
-                s.launch(k.score, Launch { grid: (maxnv.div_ceil(64) as u32, tg as u32, 1), block: (256, 1, 1), smem: 0 }, &mut [arg!(e0), arg!(e1), arg!(e2), arg!(e3), arg!(e4)]).map_err(e)?;
+                let (mut e0, mut e1, mut e2, mut e3, mut e4, mut e5) = (Ws::at(qi, g0 * 512), st, Ws::at(&w.pos, g0), sc.ptr, *scs as i32, tg as i32);
+                if ixs_on() {
+                    s.launch(k.score_t, Launch { grid: (maxnv.div_ceil(128) as u32, tg.div_ceil(8) as u32, 1), block: (128, 1, 1), smem: 0 }, &mut [arg!(e0), arg!(e1), arg!(e2), arg!(e3), arg!(e4), arg!(e5)]).map_err(e)?;
+                } else {
+                    s.launch(k.score, Launch { grid: (maxnv.div_ceil(64) as u32, tg as u32, 1), block: (256, 1, 1), smem: 0 }, &mut [arg!(e0), arg!(e1), arg!(e2), arg!(e3), arg!(e4)]).map_err(e)?;
+                }
                 let (mut f0, mut f1, mut f2, mut f3, mut f4) = (sc.ptr, *scs as i32, Ws::at(&w.pos, g0), Ws::at(cl, g0 * CLMAX), Ws::at(ncl, g0));
                 s.launch(k.select, Launch { grid: (tg as u32, 1, 1), block: (512, 1, 1), smem: 0 }, &mut [arg!(f0), arg!(f1), arg!(f2), arg!(f3), arg!(f4)]).map_err(e)?;
             }
@@ -854,6 +860,38 @@ mod tests {
                 assert!(cs > 0.99999 && mx < 1e-2 * scale, "pf_fa ({name}) kvm {kvm}: cos {cs} max {mx}");
             }
         }
+    }
+
+    /// `pf_ix_score_t` (uma lane por pool) bit a bit igual ao `pf_ix_score` (um warp por pool). Sem modelo.
+    #[test]
+    fn pf_ix_score_t_matches() {
+        let _d = Device::new().unwrap();
+        let s = Stream::new().unwrap();
+        let m = Module::load(king_cuda::cubin::PREFILL).unwrap();
+        let (a, b) = (m.function("pf_ix_score").unwrap(), m.function("pf_ix_score_t").unwrap());
+        let mut r = Rng(0x9e37_79b9);
+        let (tg, pos0, scs) = (21usize, 5000usize, 1600usize);
+        let qi: Vec<f32> = (0..tg * 512).map(|_| r.f() * 2.0).collect();
+        let pos: Vec<u32> = (0..tg).map(|i| (pos0 + i * 3) as u32).collect();
+        // anel: 512 floats de estado, depois os pools em f16 [j][128]
+        let npool = 1500usize;
+        let mut ring = vec![0u32; 512 + npool * 64];
+        for w in ring[512..].iter_mut() { *w = (half_bits(r.f()) as u32) | ((half_bits(r.f()) as u32) << 16); }
+        let (dq, dpos, dring) = (upload(&s, &qi).unwrap(), upload(&s, &pos).unwrap(), upload(&s, &ring).unwrap());
+        let maxnv = (pos0 + 3 * tg + 1) >> 2;
+        let outs: Vec<Vec<u32>> = [0, 1].iter().map(|&v| {
+            let sc = DevBuf::new(tg * scs * 4).unwrap();
+            s.copy_htod(&sc, &vec![0u32; tg * scs]).unwrap();
+            let (mut e0, mut e1, mut e2, mut e3, mut e4, mut e5) = (dq.ptr, dring.ptr, dpos.ptr, sc.ptr, scs as i32, tg as i32);
+            unsafe {
+                if v == 0 { s.launch(a, Launch { grid: (maxnv.div_ceil(64) as u32, tg as u32, 1), block: (256, 1, 1), smem: 0 }, &mut [arg!(e0), arg!(e1), arg!(e2), arg!(e3), arg!(e4)]).unwrap(); }
+                else { s.launch(b, Launch { grid: (maxnv.div_ceil(128) as u32, tg.div_ceil(8) as u32, 1), block: (128, 1, 1), smem: 0 }, &mut [arg!(e0), arg!(e1), arg!(e2), arg!(e3), arg!(e4), arg!(e5)]).unwrap(); }
+            }
+            download(&s, &sc, tg * scs).unwrap().into_iter().map(|f| f.to_bits()).collect()
+        }).collect();
+        let diff = outs[0].iter().zip(&outs[1]).filter(|(x, y)| x != y).count();
+        assert!(outs[0].iter().any(|&x| x != 0));
+        assert_eq!(diff, 0, "{diff} chaves diferentes de {}", outs[0].len());
     }
 
     /// f32 -> bits de f16 (arredondamento ao mais proximo; so valores normais pequenos, como no teste).

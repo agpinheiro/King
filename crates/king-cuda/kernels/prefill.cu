@@ -112,6 +112,51 @@ extern "C" __global__ void pf_ix_score(const float* qi, const float* ring, const
     }
 }
 
+// O mesmo pf_ix_score com uma lane por pool em vez de um warp por pool: a soma de 128 termos por cabeca (4 termos por lane,
+// depois a arvore de xor 16, 8, 4, 2, 1 do wsum) sai dos registradores, sem os 20 shuffles por par (pool, token), e cada
+// pool e lido uma vez para IXG tokens. Mesmas somas na mesma ordem: as chaves saem bit a bit iguais (teste no prefill.rs).
+// grid (ceil(maxnv / 128), ceil(tg / IXG)), 128 threads; qi, posp e SC apontam o primeiro token do grupo (tg tokens).
+#define IXG 8
+extern "C" __global__ void __launch_bounds__(128) pf_ix_score_t(const float* qi, const float* ring, const unsigned* posp, u32* SC, int scs, int tg) {
+    __shared__ __align__(16) float qs[IXG * 512];
+    const int j = blockIdx.x * 128 + threadIdx.x, t0 = blockIdx.y * IXG, ng = min(IXG, tg - t0);
+    for (int i = threadIdx.x; i < ng * 128; i += 128) ((float4*)qs)[i] = ((const float4*)(qi + (size_t)t0 * 512))[i];
+    __syncthreads();
+    if (j >= (((int)posp[t0 + ng - 1] + 1) >> 2)) return;
+    const uint4* kp = (const uint4*)((const __half*)(ring + 512) + (size_t)j * 128);
+    float k[128];
+#pragma unroll
+    for (int i = 0; i < 16; i++) {
+        const uint4 u = __ldcg(kp + i);
+        k[8 * i] = hlo(u.x); k[8 * i + 1] = hhi(u.x); k[8 * i + 2] = hlo(u.y); k[8 * i + 3] = hhi(u.y);
+        k[8 * i + 4] = hlo(u.z); k[8 * i + 5] = hhi(u.z); k[8 * i + 6] = hlo(u.w); k[8 * i + 7] = hhi(u.w);
+    }
+    for (int g = 0; g < ng; g++) {
+        const int nv = ((int)posp[t0 + g] + 1) >> 2;
+        if (nv <= IXK || j >= nv) continue;
+        float sc = 0.f;
+#pragma unroll
+        for (int h = 0; h < 4; h++) {
+            float p[32];
+#pragma unroll
+            for (int l = 0; l < 32; l++) {
+                const float4 q = *(const float4*)(qs + g * 512 + h * 128 + 4 * l);
+                p[l] = k[4 * l] * q.x + k[4 * l + 1] * q.y + k[4 * l + 2] * q.z + k[4 * l + 3] * q.w;
+            }
+#pragma unroll
+            for (int l = 0; l < 16; l++) p[l] += p[l + 16];
+#pragma unroll
+            for (int l = 0; l < 8; l++) p[l] += p[l + 8];
+#pragma unroll
+            for (int l = 0; l < 4; l++) p[l] += p[l + 4];
+            p[0] += p[2]; p[1] += p[3];
+            p[0] += p[1];
+            sc += fmaxf(p[0], 0.f);
+        }
+        SC[(size_t)(t0 + g) * scs + j] = __float_as_uint(sc * 0.08838834764831845f) & 0x7fffffffu;
+    }
+}
+
 #define NT 512
 #define NWP 16
 __device__ __forceinline__ int blk_scan_ex(int v, bool up, int* tmp, int wid, int lane) {

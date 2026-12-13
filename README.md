@@ -6,8 +6,8 @@
 
 # King
 
-**Qwen4-35B-A3B decode at ~197 tokens/s on a single RTX 3090; with speculative decoding, 230–245 t/s writing
-code and 300–360 t/s editing.**
+**Qwen4-35B-A3B decode at ~197 tokens/s on a single RTX 3090; with speculative decoding, 190–255 t/s writing
+code and ~475 t/s editing.**
 A runner of its own in Rust + CUDA, with no C++ runtime in the middle and no binding crate.
 
 </div>
@@ -125,20 +125,20 @@ Long context (median ms/token, King Engine × graph):
 | graph | 10.57 | 14.65 | 17.72 | — | — |
 
 Batched prefill (int8 MMQ and tensor-core flash-attention ported from llama.cpp, chunked GDN ported from QEngine;
-t/s, KV q4_0, 2026-12-08, interleaved A/B; details in [`docs/prefill-chunks.md`](docs/prefill-chunks.md)):
+t/s, KV q4_0, 2026-12-13, `king --pfbench`, average of two runs; details in [`docs/prefill-chunks.md`](docs/prefill-chunks.md)
+and [`docs/fase-v/p-prefill.md`](docs/fase-v/p-prefill.md)):
 
-| prompt | King, block 2048 | King, block 1024 | King before (`140d075`) | llama.cpp (`llama-bench -lm none`, 2026-12-06) |
-|---|---|---|---|---|
-| 512 | 3643 | 3653 | 3352 | 3958 |
-| 4096 | **4658** | 4358 | 3803 | 3927 |
-| 16k | **4452** | 4099 | 3606 | — |
-| 32k | **4193** | 3929 | 3466 | 3391 |
-| session: 16k in the cache + 8k new | **4124** | 3830 | 3374¹ | — |
+| prompt | King, block 4096 | King, block 2048 | King, block 1024 | King on 2026-12-08 (block 2048) | llama.cpp (`llama-bench -lm none`, 2026-12-06) |
+|---|---|---|---|---|---|
+| 512 | 3837 | 3816 | 3837 | 3643 | 3958 |
+| 4096 | **5460** | 5344 | 4865 | 4658 | 3927 |
+| 16k | **5324** | 5142 | 4663 | 4452 | — |
+| 32k | **5153** | 4942 | 4503 | 4193 | 3391 |
+| session: 16k in the cache + 8k new | **5021** | 4899 | 4445 | 4124 | — |
 
-`king-server` uses the 2048 block when its workspace (644 MiB versus 332) still leaves 1.5 GiB free after
-loading; otherwise it stays at 1024 (see [Long context](#long-context)).
-
-¹ new binary with `QR_PF_GDN=0 QR_PF_HCE=0 QR_PF_HCQ=0` (the arithmetic of `140d075`, which has no `--pfprefix`).
+`king-server` uses the 4096 block when VRAM allows, lending the workspace the King Engine's per-column copies if
+needed, and otherwise falls to 2048 or 1024 (see [Long context](#long-context)). With DFlash2 loaded, a 29k prompt goes in
+at ~5,000 t/s.
 
 A 96k-token prompt goes in in 70 s, and the recall of the first page stays correct. With `king-server` at
 ctx 262144 (KV q4_0, everything on), 249,334 tokens of *War and Peace* go in in 166.6 s (1497 t/s), decode at that
@@ -150,20 +150,26 @@ mean KLD is 0.009, the same floor llama.cpp has between its own batched run and 
 
 ### Speculative decoding
 
-King verifies up to 8 draft tokens in a single King Engine call and accepts the longest prefix equal to what the
-normal step would give: the output is the same, token by token, in greedy and in sampling (same seed). There are two drafters:
+King verifies up to 8 draft tokens in a single call and accepts the longest prefix equal to what the normal step would
+give. Up to 4 columns (3 from 8k of context, 2 from 16k) the verification runs in the King Engine and the output is the same,
+token by token, in greedy and in sampling (same seed). Wider verifications run outside it, on multi-column kernels in one
+CUDA graph per width ([`docs/fase-v/`](docs/fase-v/)): faster, but with int8 arithmetic of their own, so the token can change
+on a near-tie of the argmax (`QR_VERIFY_EXACT=1` keeps everything identical to the normal step). There are two drafters:
 context search (lookup, host only) and the [DFlash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) drafter
 (5 layers in int8 and a short-list head, ~1.0 ms per draft; [details](docs/dflash2-aceitacao.md)). At each
 step the policy chooses the source, the size of the DFlash2 draft (3, 5 or 7 tokens, by recent acceptance) and
 how many tokens to verify (0 to 7) by the drafter's confidence in each token. It applies at any position, with KV f16 or q4_0.
 
-`king --spec` (2026-12-08, KV q4_0, ctx 32768, greedy, 800 tokens; tokens identical to the normal step in all three):
+`king --spec` (2026-12-13, KV q4_0, ctx 32768, greedy, 800 tokens, average of two runs; the text leaves the normal step's
+at a near-tie, between tokens 32 and 292):
 
 | prompt | context | normal step | speculative |
 |---|---|---|---|
-| new code (Python) | 3.3k | 186.2 t/s | **246.1 t/s** (1.32×) |
-| new code (Rust) | 11.6k | 184.7 t/s | 198.0 t/s (1.07×) |
-| short chat | 26 tokens | 201.9 t/s | **227.0 t/s** (1.12×) |
+| new code (Python) | 3.3k | 178.7 t/s | **251.8 t/s** (1.41×) |
+| new code (Rust) | 11.6k | 171.5 t/s | 192.6 t/s (1.12×) |
+| short chat | 26 tokens | 197.4 t/s¹ | **218.6 t/s** (1.11×) |
+
+¹ one run; in the other the normal step had a stall (77.8 t/s).
 
 Real session on `king-server` (2026-12-07, KV q4_0, ctx 131072, T 0.8, reasoning off, the context growing from one
 request to the next):
@@ -176,21 +182,26 @@ request to the next):
 | text | 24k | 760 | 160 | DFlash2 accepts 70 %; ties with the normal step |
 | short chat | < 2.4k | 2,407 | 199 | almost all below position 2048, where there was no speculation with q4_0 yet (now there is: table above) |
 
-Test prompts at ~29k of context (`tools/spec/srv.sh`, 1500 tokens, greedy; the normal step does ~181 t/s there):
+Test prompts at ~29k of context (`tools/spec/srv.sh`, 1500 tokens, greedy, 2026-12-13; the normal step does ~177 t/s there):
 
 | task | t/s |
 |---|---|
-| edit a file that is in the context | 340–360 |
-| new code, reasoning off / high | 224 / 218 |
-| explanation, reasoning off / high | 192 / 212 |
+| edit a file that is in the context | **475** (340–360 on 2026-12-08) |
+| new code, reasoning off / high | **253** / 231 (224 / 218) |
+| explanation, reasoning off / high | 192 / 210 (192 / 212) |
 
 On code DFlash2 gets almost every draft right; with drafts of up to 7 tokens, what limits it now is the cost of
-verification. Cost of a verification of T columns, in ms (`king --vcheck`):
+verification. Cost of a verification of T columns, in ms (`king --vcheck`, KV q4_0; * = outside the King Engine):
 
 | | T = 1 | V(2) | V(3) | V(4) | V(6) | V(8) |
 |---|---|---|---|---|---|---|
-| deep context (q4_0, 32k) | 5.40 | 8.94 | 10.75 | 12.50 | 16.11 | 19.34 |
-| short context (4k) | 4.80 | 8.01 | 9.34 | 10.45 | 13.20 | 15.56 |
+| deep context (29k), 2026-12-13 | 5.41 | 9.00 | 11.15* | 11.09* | 15.39* | **13.32*** |
+| deep context, 2026-12-08 (all in the King Engine) | 5.40 | 8.94 | 10.75 | 12.50 | 16.11 | 19.34 |
+| short context, 2026-12-13 | 4.84 | 8.63 | 9.58 | 10.79 | 14.46* | **13.29*** |
+| short context, 2026-12-08 (all in the King Engine) | 4.80 | 8.01 | 9.34 | 10.45 | 13.20 | 15.56 |
+
+Outside the King Engine, the argmax swaps on 2–3 % of the positions against the normal step with short context and on
+4–6 % at 29k, mostly on near-ties; with a logit gap of 0.5 or more, under 1 % and ~2 %.
 
 The history of the phases and profiles is in [`docs/mtp-plan.md`](docs/mtp-plan.md). The studies of the competitors are in
 [`docs/qengine-estudo.md`](docs/qengine-estudo.md) and [`docs/llamampere-estudo.md`](docs/llamampere-estudo.md).
@@ -453,8 +464,8 @@ priority: flag > environment variable > file.
   equal to what T = 1 would give (each column draws with the uniform that T = 1 would use and the penalty over the history
   with the drafts). From T = 5 columns (T = 4 from 8k of context, T = 3 from 16k) the verification runs outside the King
   Engine, on multi-column kernels (`QR_VPATH`): its int8 arithmetic is not the T = 1 step's, so the token may differ from the one
-  without speculation, mostly on near-ties of the argmax (measured: ~1 % of positions swap with a logit gap of 0.5 or more,
-  the same as between King's other int8 paths); `QR_VERIFY_EXACT=1` keeps greedy and
+  without speculation, mostly on near-ties of the argmax (measured: swaps with a logit gap of 0.5 or more on under 1 % of
+  the positions with short context and ~2 % at 29k); `QR_VERIFY_EXACT=1` keeps greedy and
   sampling identical to T = 1. Stopping in the middle of the block (stop, `stop`, `max_tokens`,
   reasoning budget) closes the verification at the stop token. With KV q4_0 it only applies above position 2048.
 - The policy chooses, at each step, among lookup, DFlash2 and T = 1 by the cost measured online (V(1) and V(T)). For
@@ -580,10 +591,13 @@ t/s. Only steps 1 and 2 give the real number.
   draft) and speculative sampling identical to T = 1 with the same seed
 - [x] Speculation below position 2048 with KV q4_0 (short chat from 1.02–1.09× to 1.12–1.35× over T = 1)
 - [x] DFlash2 drafts of 3, 5 or 7 tokens by recent acceptance (+1 to +6 % on code, +4 to +7 % on new text)
-- [ ] Faster prefill: 4.4–4.9k t/s at 4k today, QEngine reaches ~10k (experts, dense q8_0/q5_K and attention are the
-  rest; [`docs/prefill-chunks.md`](docs/prefill-chunks.md))
-- [ ] Cheaper verification: deep V(4) at 12.50 ms; the ~1.7 ms step on entering column mode is measured and
-  decomposed ([`docs/mtp-plan.md`](docs/mtp-plan.md), Phases 1–1g)
+- [x] Prefill with block 4096 and faster indexer, attention and experts: 5.2–5.5k t/s at 4k–32k (+17 to +23 %)
+- [x] Verification of 3 to 8 columns outside the King Engine (multi-column kernels, one CUDA graph per width): V(8) from
+  19.3 to 13.3 ms at 29k; editing +35 %, new code +13 % ([`docs/fase-v/`](docs/fase-v/))
+- [ ] Faster prefill: QEngine reaches ~10k t/s (experts, dense q8_0/q5_K and attention are the rest;
+  [`docs/prefill-chunks.md`](docs/prefill-chunks.md))
+- [ ] Cheaper verification: V(8) at 13.3 ms; the fused MoE (4.5 ms) and ~1 ms of kernel transitions are the rest
+  ([`docs/fase-v/v2-integracao.md`](docs/fase-v/v2-integracao.md))
 
 The model's own MTP head is not used: in phases 0 and 0b of the plan verification was still too expensive for it to
 pay off. The drafters are lookup and DFlash2; the measurements are in [`docs/mtp-plan.md`](docs/mtp-plan.md).

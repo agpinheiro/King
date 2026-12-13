@@ -13,6 +13,7 @@ pub(super) mod s6;
 pub(super) mod prefill;
 pub(super) mod samp;
 pub(super) mod hook;
+pub(super) mod verify;
 
 /// Matriz repacked: `rows x cols` (ou `n` experts de `rows x cols` consecutivos).
 struct FMat { buf: DevBuf, ty: GgmlType, rows: usize, cols: usize }
@@ -77,6 +78,8 @@ pub(super) struct FastW {
     mk: u8, ke: Option<s6::Layout>, s6: std::cell::OnceCell<s6::S6>,
     /// Kernels do prefill em lote (`prefill.rs`), carregados no primeiro uso.
     pf: std::cell::OnceCell<prefill::PfK>,
+    /// Verificacao fora do S6 (`QR_VPATH=1`, `verify.rs`): workspace e estado de rascunho, no primeiro uso.
+    vk: std::cell::OnceCell<verify::VerK>,
     /// Kernels do sampling na GPU (`samp.rs`), carregados no primeiro uso.
     samp: std::cell::OnceCell<crate::sampler::GpuSampler>,
 }
@@ -235,7 +238,7 @@ impl<'g> Model<'g> {
             pi: DevBuf::new(ARGMAX_G as usize * 4).map_err(e)?, cnt,
             graphs: RefCell::new(None), pending: Cell::new(false), last_id: Cell::new(0), seen: Cell::new(None),
             pseq: Cell::new(0), ple_pre: Cell::new(std::env::var("QR_PLE_PRE").is_ok_and(|v| v == "1")),
-            mk, ke, s6: std::cell::OnceCell::new(), pf: std::cell::OnceCell::new(), samp: std::cell::OnceCell::new(),
+            mk, ke, s6: std::cell::OnceCell::new(), pf: std::cell::OnceCell::new(), vk: std::cell::OnceCell::new(), samp: std::cell::OnceCell::new(),
         })
     }
 

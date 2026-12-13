@@ -73,7 +73,7 @@ fn pin_as<T: Copy>(b: &mut PinnedBuf) -> &mut [T] {
 /// Monta o bloco seguinte no host enquanto a GPU roda o atual? `QR_PF_AHEAD=0` monta depois do sync, com a GPU parada.
 fn ahead_on() -> bool { std::env::var("QR_PF_AHEAD").map_or(true, |v| v != "0") }
 impl PfK {
-    fn new(nsm: usize) -> Res<Self> {
+    pub(super) fn new(nsm: usize) -> Res<Self> {
         let m = Module::load(king_cuda::cubin::PREFILL).map_err(e)?;
         let f = |n: &str| m.function(n).map_err(e);
         let attn = f("pf_attn")?;
@@ -101,7 +101,7 @@ fn moe_g(npair: usize) -> usize {
 /// bb = saida do delta | entrada do ssm_out (ou pregate | gated), depois gate;up dos experts, e o ple_embd.
 /// GDN em chunks: o rascunho (`gdn::chunk_scratch`) mora em xn (T, A) e logits_r (b, gamma), livres entre o
 /// hc_pre e o hc_post_norm (cabe com T >= 64: 8 KiB e 392 B por token de T arredondado para 64).
-struct Ws {
+pub(super) struct Ws {
     t: usize,
     r: DevBuf, xn: DevBuf, li: DevBuf, lo: DevBuf, inj: DevBuf, a: DevBuf,
     /// Escala da norma [T][4] que o post_norm grava no lugar do xn quando o hc_up fundido refaz o xn do R (`hck`).
@@ -465,7 +465,7 @@ impl<'g> Model<'g> {
     }
 
     /// QR_PF_PROF=1: sincroniza e soma o tempo desde o ultimo `tick` na categoria `cat`.
-    fn tick(&self, w: &Ws, cat: usize) -> Res<()> {
+    pub(super) fn tick(&self, w: &Ws, cat: usize) -> Res<()> {
         if let Some(p) = &w.prof {
             self.s.sync().map_err(e)?;
             let mut p = p.borrow_mut();
@@ -477,7 +477,7 @@ impl<'g> Model<'g> {
     }
 
     /// `y[n*ldy + m] = sum_k W[m][k] x[n*ldx + k]` (m < rows, n < t, k < cols) em f32: `pf_sgemm_nt` (W F32) ou `pf_sgemm_bf16`.
-    fn sgemm(&self, bf: bool, wp: u64, ldw: usize, rows: usize, x: u64, ldx: usize, t: usize, cols: usize, y: u64, ldy: usize) -> Res<()> {
+    pub(super) fn sgemm(&self, bf: bool, wp: u64, ldw: usize, rows: usize, x: u64, ldx: usize, t: usize, cols: usize, y: u64, ldy: usize) -> Res<()> {
         let k = self.fast.as_ref().unwrap().pf.get().unwrap();
         if cols % 16 != 0 || ldx % 4 != 0 || ldw % 4 != 0 { return Err("sgemm: cols % 16, ldx % 4 e ldw % 4".into()); }
         let l = Launch { grid: (rows.div_ceil(64) as u32, t.div_ceil(64) as u32, 1), block: (256, 1, 1), smem: 0 };
@@ -573,10 +573,11 @@ impl<'g> Model<'g> {
 
     /// `rp`: posicoes do rope da coluna 0 (`RP_BYTES`, com imagens) ou 0.
     #[allow(clippy::too_many_arguments)]
-    fn pf_layer(&self, fw: &FastW, w: &Ws, il: usize, t: usize, pos0: usize, qsa: bool, rp: u64) -> Res<()> {
+    pub(super) fn pf_layer(&self, fw: &FastW, w: &Ws, il: usize, t: usize, pos0: usize, qsa: bool, rp: u64) -> Res<()> {
         let (s, lw, tt) = (&self.s, &fw.layers[il], w.t);
         self.pmix(fw, w, &lw.hc[0], t, il != 0 && il != self.ple_il, w.a.ptr, self.hcq(fw, w, &lw.hc[0].down) != 0)?;
         if let (Some(h), true) = (self.hook.as_ref(), il >= 20 && il <= 36 && il % 4 == 0) { h.rows(s, w.a.ptr, t, pos0, (il - 20) / 4)?; }   // gancho do DFlash2
+        if il % 4 == 3 && let Some(vk) = fw.vk.get().filter(|v| v.on()) { vk.stash_a(s, il, w.a.ptr, t)?; }   // verificacao fora do S6 (verify.rs)
         let (bo, by) = (w.bb.ptr, Ws::at(&w.bb, tt * 4096));
         match &lw.mixer {
             FMixer::Gdn { qkvz, ba, out, w: gw } => {
@@ -584,7 +585,10 @@ impl<'g> Model<'g> {
                 self.pmm(fw, w, ba, w.a.ptr, N_EMBD, w.ba.ptr, t, 0)?;
                 self.tick(w, 1)?;
                 let st = self.gdn[il].as_ref().unwrap();
-                if t >= gdn_chunk_min() {
+                if let Some(vk) = fw.vk.get().filter(|v| v.on()) {
+                    // verificacao fora do S6: o estado fica depois da coluna 0 e as outras vao para `pend` (verify.rs)
+                    vk.gdn(&self.gdn_k, s, il, gw, st, Ws::at(&w.big, tt * 12288), bo, w.big.ptr, w.ba.ptr, by, t)?;
+                } else if t >= gdn_chunk_min() {
                     let (a, b) = crate::gdn::chunk_scratch(t);
                     assert!(a <= w.xn.bytes && b <= w.logits_r.bytes);
                     gdn_chunk_t(&self.gdn_k, s, gw, st, Ws::at(&w.big, tt * 12288), bo, w.big.ptr, w.ba.ptr, by, t, w.xn.ptr, w.logits_r.ptr).map_err(e)?;
@@ -746,6 +750,30 @@ impl<'g> Model<'g> {
             g0 += tg;
         }
         Ok((cl.ptr, ncl.ptr))
+    }
+}
+
+/// Interface para a verificacao fora do S6 (`verify.rs`): o workspace de poucas colunas e o que ela precisa dele.
+impl Ws {
+    pub(super) fn open(t: usize, qsa_ctx: Option<usize>) -> Res<Self> { Self::new(t, qsa_ctx, None) }
+    /// R das colunas ([t][R_LEN]), posicoes (u32), PLE (entrada [t][2048], key/value/g em `big`), entrada da cabeca [t][2048].
+    pub(super) fn r(&self) -> u64 { self.r.ptr }
+    pub(super) fn pos(&self) -> &DevBuf { &self.pos }
+    pub(super) fn ple_in(&self) -> &DevBuf { &self.bb }
+    /// key [t][8192], value [t][2048] e o scratch `g` [t][4][2] da PLE, em `big`
+    pub(super) fn ple_scr(&self) -> (u64, u64, u64) { (self.big.ptr, Self::at(&self.big, self.t * 8192), Self::at(&self.big, self.t * 18432)) }
+    pub(super) fn head_in(&self) -> u64 { self.c.ptr }
+    /// QR_PF_PROF=1: o relogio das categorias recomeca (depois de um sync) / as somas desde a ultima leitura, zeradas.
+    pub(super) fn prof_start(&self) { if let Some(p) = &self.prof { p.borrow_mut().1 = Instant::now(); } }
+    pub(super) fn prof_take(&self) -> Option<Vec<(&'static str, f64)>> {
+        self.prof.as_ref().map(|p| { let mut p = p.borrow_mut(); let v = CATS.iter().copied().zip(p.0.iter().copied()).collect(); p.0 = [0.0; NCAT]; v })
+    }
+}
+
+impl Model<'_> {
+    /// A mistura da cabeca de `t` colunas: a entrada da cabeca em `w.c` (como no fim de cada bloco do prefill).
+    pub(super) fn pf_head(&self, fw: &FastW, w: &Ws, t: usize) -> Res<()> {
+        self.pmix(fw, w, &fw.head_hc, t, true, w.c.ptr, self.hcq(fw, w, &fw.head_hc.down) != 0)
     }
 }
 

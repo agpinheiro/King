@@ -66,19 +66,20 @@ index 7db0cdf..e888991 100644
  			class="group size-8 rounded-full p-0 max-md:size-9 hover:bg-destructive/10!"
 diff --git a/ui/apps/chat/src/lib/components/app/voice/KingVoiceMode.svelte b/ui/apps/chat/src/lib/components/app/voice/KingVoiceMode.svelte
 new file mode 100644
-index 0000000..56b788d
+index 0000000..f811d53
 --- /dev/null
 +++ b/ui/apps/chat/src/lib/components/app/voice/KingVoiceMode.svelte
-@@ -0,0 +1,699 @@
+@@ -0,0 +1,813 @@
 +<script lang="ts">
 +	/**
 +	 * King Engine voice conversation: hands-free, over the whole screen. The microphone
 +	 * stays open; a turn ends after a pause, is transcribed by the server
 +	 * (`/v1/audio/transcriptions`) and sent as a chat message with reasoning off. The
-+	 * reply is spoken sentence by sentence as it streams (`/v1/audio/speech`). The
-+	 * microphone hears the reply too, so while it plays (and a moment after) it is not
-+	 * listened to: a tap on the orb stops the reply. With "Interromper falando" on,
-+	 * speaking over it stops it instead (barge-in), for a headset or a quiet speaker.
++	 * reply is spoken in blocks of whole sentences as it streams (`/v1/audio/speech`). A tap
++	 * on the orb stops the reply. With "Interromper falando" on (the default), speech over
++	 * the reply lowers its volume and is transcribed: the reply's own words coming back
++	 * through the speakers are an echo and the volume comes back; "para" or "chega" stop
++	 * the reply; anything else stops it and is the next question.
 +	 */
 +	import {
 +		describeMicrophoneError,
@@ -92,7 +93,7 @@ index 0000000..56b788d
 +	import { VoiceService } from '#lib/services/index.ts';
 +	import { chatStore, conversationsStore } from '#lib/stores/index.ts';
 +	import { kingVoice } from '#lib/stores/king-voice.svelte.ts';
-+	import { pcmDb, SentenceSplitter } from '#lib/utils/king-voice.ts';
++	import { isEcho, isStop, pcmDb, SentenceSplitter } from '#lib/utils/king-voice.ts';
 +	import { onDestroy, onMount, untrack } from 'svelte';
 +
 +	type Phase = 'starting' | 'listening' | 'hearing' | 'transcribing' | 'thinking' | 'speaking';
@@ -108,11 +109,17 @@ index 0000000..56b788d
 +	/** A turn with less speech than this is a noise, not words. */
 +	const MIN_SPEECH = 6;
 +	const MAX_CHUNKS = (30 * 1000) / CHUNK_MS;
-+	/** Over a reply, speech must be this far above the room (speech is 9 dB), and this long, to cut in. */
-+	const BARGE_DB = 17;
-+	const BARGE = 8;
++	/** Over a reply, speech must be this far above the room (speech is 9 dB), and this long, to be heard. */
++	const BARGE_DB = 14;
++	const BARGE = 6;
++	/** Each echo heard over a reply makes the next one need this much more. */
++	const BARGE_STEP_DB = 4;
++	/** The reply's volume while what is heard over it is checked. */
++	const DUCK = 0.3;
 +	/** After the reply, the room still echoes it this long: no turn starts. */
-+	const TAIL_MS = 600;
++	const TAIL_MS = 400;
++	/** A turn that starts this soon after the reply may still be its echo: it is checked. */
++	const ECHO_MS = 3000;
 +	const VOICE_KEY = 'king-voice-voice';
 +	const STYLE_KEY = 'king-voice-style';
 +	const SPEED_KEY = 'king-voice-speed';
@@ -150,7 +157,9 @@ index 0000000..56b788d
 +	let voice = $state(localStorage.getItem(VOICE_KEY) ?? '');
 +	let style = $state(localStorage.getItem(STYLE_KEY) ?? '');
 +	let speed = $state(Number(localStorage.getItem(SPEED_KEY)) || 1);
-+	let barge = $state(localStorage.getItem(BARGE_KEY) === '1');
++	let barge = $state(localStorage.getItem(BARGE_KEY) !== '0');
++	/** Speech over the reply is being recorded or transcribed. */
++	let overhearing = $state(false);
 +	let canvas: HTMLCanvasElement | undefined = $state();
 +
 +	const prefs = conversationsStore.preferences;
@@ -166,12 +175,23 @@ index 0000000..56b788d
 +	let silenceRun = 0;
 +	let speechChunks = 0;
 +	let bargeRun = 0;
++	/** How far above the room speech over this reply must be. */
++	let bargeDb = BARGE_DB;
++	/** Speech over the reply being recorded, or null. */
++	let over: Int16Array[] | null = null;
++	let overSpeech = 0;
++	/** Everything the reply has said, to know its echo. */
++	let spoken = '';
++	/** When the reply stopped playing (performance.now()), and when the current turn started. */
++	let replyEnd = 0;
++	let turnStart = 0;
 +	let micLevel = 0;
 +	/** Until then (performance.now()) the microphone is not listened to: the reply's echo. */
 +	let deafUntil = 0;
 +
 +	let ctx: AudioContext | null = null;
 +	let analyser: AnalyserNode | null = null;
++	let duck: GainNode | null = null;
 +	let sources: AudioBufferSourceNode[] = [];
 +	let playEnd = 0;
 +	let queue: string[] = [];
@@ -190,6 +210,8 @@ index 0000000..56b788d
 +		analyser = ctx.createAnalyser();
 +		analyser.fftSize = 512;
 +		analyser.connect(ctx.destination);
++		duck = ctx.createGain();
++		duck.connect(analyser);
 +		frame = requestAnimationFrame(draw);
 +
 +		// the browser hands out the microphone only to a secure page: https, or localhost on this machine
@@ -233,8 +255,29 @@ index 0000000..56b788d
 +	function onPcm(chunk: Int16Array) {
 +		const replying = phase === 'thinking' || phase === 'speaking';
 +
-+		// the speakers reach the microphone: what it hears over the reply is the reply itself
-+		if ((replying && !barge) || (phase === 'listening' && performance.now() < deafUntil)) {
++		// speech over the reply is recorded to its end, even past the end of the reply
++		if (over) {
++			const db = muted ? -100 : pcmDb(chunk);
++
++			over.push(chunk);
++			micLevel = Math.max(0, Math.min(1, (db + 60) / 45));
++
++			if (detector.push(db, CHUNK_MS)) {
++				silenceRun = 0;
++				overSpeech++;
++			} else silenceRun++;
++
++			if (silenceRun >= END_SILENCE || over.length >= MAX_CHUNKS) void endOverhear();
++
++			return;
++		}
++
++		// the speakers reach the microphone: right after the reply, and over it with barge-in
++		// off (or while what was heard over it is transcribed), it hears the reply itself
++		if (
++			(replying && (!barge || overhearing)) ||
++			(phase === 'listening' && performance.now() < deafUntil)
++		) {
 +			micLevel = 0;
 +
 +			return;
@@ -267,19 +310,73 @@ index 0000000..56b788d
 +
 +			if (speechRun >= START) startTurn(speechRun);
 +		} else if (replying) {
-+			const loud = speech && db > detector.floorDb + BARGE_DB;
++			const loud = speech && db > detector.floorDb + bargeDb;
 +
 +			bargeRun = loud ? bargeRun + 1 : 0;
 +
-+			if (bargeRun >= BARGE) {
-+				interrupt();
-+				startTurn(bargeRun);
-+			}
++			if (bargeRun >= BARGE) startOverhear();
 +		}
++	}
++
++	/** Speech over the reply: the reply goes quiet while it is heard and checked. */
++	function startOverhear() {
++		over = [...ring];
++		ring = [];
++		overSpeech = bargeRun;
++		silenceRun = 0;
++		bargeRun = 0;
++		overhearing = true;
++		setDuck(DUCK);
++	}
++
++	async function endOverhear() {
++		const chunks = over!;
++
++		over = null;
++
++		if (overSpeech < MIN_SPEECH) return unduck();
++
++		let text = '';
++
++		try {
++			text = (await transcribe(chunks)).trim();
++		} catch (e) {
++			error = e instanceof Error ? e.message : String(e);
++		}
++
++		if (closed) return;
++
++		// a new turn already started while this was transcribed
++		if (phase === 'hearing' || phase === 'transcribing') return unduck();
++
++		if (!text || isEcho(text, spoken)) {
++			// the reply heard through the speakers: the next one must be louder to count
++			if (text) bargeDb += BARGE_STEP_DB;
++
++			return unduck();
++		}
++
++		heard = text;
++		error = '';
++		interrupt();
++		overhearing = false;
++
++		if (isStop(text)) toListening();
++		else void send(text);
++	}
++
++	function unduck() {
++		overhearing = false;
++		setDuck(1);
++	}
++
++	function setDuck(gain: number) {
++		if (ctx && duck) duck.gain.setTargetAtTime(gain, ctx.currentTime, 0.05);
 +	}
 +
 +	function startTurn(run: number) {
 +		phase = 'hearing';
++		turnStart = performance.now();
 +		utter = [...ring];
 +		ring = [];
 +		silenceRun = 0;
@@ -302,23 +399,13 @@ index 0000000..56b788d
 +
 +		phase = 'transcribing';
 +
-+		const pcm = new Int16Array(chunks.reduce((n, c) => n + c.length, 0));
-+
-+		let at = 0;
-+
-+		for (const c of chunks) {
-+			pcm.set(c, at);
-+			at += c.length;
-+		}
-+
 +		try {
-+			const text = (
-+				await transcribeClip(VoiceService.serverContext().context, encodeWav(pcm, RATE))
-+			).trim();
++			const text = (await transcribe(chunks)).trim();
 +
 +			if (closed || phase !== 'transcribing') return;
 +
-+			if (!text) {
++			// right after the reply, the room may still be saying it
++			if (!text || (turnStart - replyEnd < ECHO_MS && isEcho(text, spoken))) {
 +				phase = 'listening';
 +
 +				return;
@@ -333,11 +420,27 @@ index 0000000..56b788d
 +		}
 +	}
 +
++	async function transcribe(chunks: Int16Array[]): Promise<string> {
++		const pcm = new Int16Array(chunks.reduce((n, c) => n + c.length, 0));
++
++		let at = 0;
++
++		for (const c of chunks) {
++			pcm.set(c, at);
++			at += c.length;
++		}
++
++		return transcribeClip(VoiceService.serverContext().context, encodeWav(pcm, RATE));
++	}
++
 +	async function send(text: string) {
 +		const my = ++turn;
 +
 +		phase = 'thinking';
 +		saying = '';
++		spoken = '';
++		bargeDb = BARGE_DB;
++		setDuck(1);
 +		splitter = new SentenceSplitter();
 +		queue = [];
 +		abort = new AbortController();
@@ -375,6 +478,7 @@ index 0000000..56b788d
 +	function enqueue(pieces: string[]) {
 +		if (pieces.length === 0) return;
 +
++		spoken += ' ' + pieces.join(' ');
 +		queue.push(...pieces);
 +		void pump();
 +	}
@@ -459,7 +563,7 @@ index 0000000..56b788d
 +	}
 +
 +	function play(buffer: AudioBuffer, piece: string) {
-+		if (!ctx || !analyser) return;
++		if (!ctx || !duck) return;
 +
 +		if (ctx.state === 'suspended') void ctx.resume();
 +
@@ -467,7 +571,7 @@ index 0000000..56b788d
 +		const start = Math.max(ctx.currentTime + 0.03, playEnd);
 +
 +		src.buffer = buffer;
-+		src.connect(analyser);
++		src.connect(duck);
 +		src.start(start);
 +		playEnd = start + buffer.duration;
 +		sources.push(src);
@@ -493,6 +597,7 @@ index 0000000..56b788d
 +
 +	function toListening() {
 +		phase = 'listening';
++		replyEnd = performance.now();
 +		saying = '';
 +		speechRun = 0;
 +		ring = [];
@@ -536,6 +641,11 @@ index 0000000..56b788d
 +			utter = [];
 +			phase = 'listening';
 +		}
++
++		if (muted && over) {
++			over = null;
++			unduck();
++		}
 +	}
 +
 +	function pickVoice(e: Event) {
@@ -551,6 +661,8 @@ index 0000000..56b788d
 +	function toggleBarge(e: Event) {
 +		barge = (e.target as HTMLInputElement).checked;
 +		bargeRun = 0;
++		over = null;
++		unduck();
 +		localStorage.setItem(BARGE_KEY, barge ? '1' : '0');
 +	}
 +
@@ -590,7 +702,7 @@ index 0000000..56b788d
 +			for (const v of samples) sum += (v - 128) * (v - 128);
 +
 +			target = Math.min(1, (Math.sqrt(sum / samples.length) / 128) * 4);
-+		} else if (phase === 'hearing' || phase === 'listening') target = micLevel;
++		} else if (phase === 'hearing' || phase === 'listening' || overhearing) target = micLevel;
 +		else target = 0.15 + 0.1 * Math.sin(t / 300);
 +
 +		level += (target - level) * 0.2;
@@ -704,7 +816,7 @@ index 0000000..56b788d
 +
 +			<label
 +				class="flex items-center gap-2"
-+				title="Com fone de ouvido: falar por cima interrompe a resposta. Pelo alto-falante, o microfone ouve a própria resposta."
++				title="Falar por cima baixa a voz e confere o que você disse: se for o eco da própria resposta, ela segue; se for você, ela para."
 +			>
 +				<input checked={barge} class="accent-primary" onchange={toggleBarge} type="checkbox" />
 +
@@ -724,7 +836,9 @@ index 0000000..56b788d
 +			<canvas bind:this={canvas} class="size-72 max-w-[80vw]"></canvas>
 +		</button>
 +
-+		<p class="text-lg font-medium" role="status">{muted ? 'Microfone mudo' : LABEL[phase]}</p>
++		<p class="text-lg font-medium" role="status">
++			{muted ? 'Microfone mudo' : overhearing ? LABEL.hearing : LABEL[phase]}
++		</p>
 +
 +		<div class="min-h-24 max-w-2xl space-y-2 text-center">
 +			{#if heard}
@@ -873,19 +987,22 @@ index 0000000..c294446
 +export const kingVoice = new KingVoiceStore();
 diff --git a/ui/apps/chat/src/lib/utils/king-voice.ts b/ui/apps/chat/src/lib/utils/king-voice.ts
 new file mode 100644
-index 0000000..d420e5c
+index 0000000..5f99984
 --- /dev/null
 +++ b/ui/apps/chat/src/lib/utils/king-voice.ts
-@@ -0,0 +1,99 @@
+@@ -0,0 +1,159 @@
 +/**
 + * King Engine voice conversation: the text of a streaming reply turned into pieces to speak.
 + * Pure helpers, so they are tested without a microphone or a server.
 + */
 +
-+/** A first piece this long or longer may end at a comma: the voice starts sooner. */
-+export const KING_VOICE_FIRST_MIN = 24;
-+/** A piece with no punctuation is cut at a space past this length. */
-+export const KING_VOICE_PIECE_MAX = 220;
++/**
++ * Complete sentences are held until there are this many characters of them: the server
++ * speaks a block with one continuous intonation, and a short reply goes in one piece.
++ */
++export const KING_VOICE_BLOCK_MIN = 400;
++/** A block never passes this length; text with no punctuation is cut at a space here. */
++export const KING_VOICE_PIECE_MAX = 1500;
 +
 +/**
 + * Markdown as it is heard: reasoning that reached the text (`<think>` or the agentic
@@ -912,7 +1029,6 @@ index 0000000..d420e5c
 + * and returns the pieces that are complete; `final` flushes the rest.
 + */
 +export class SentenceSplitter {
-+	private count = 0;
 +	private done = 0;
 +
 +	push(text: string, final = false): string[] {
@@ -929,6 +1045,8 @@ index 0000000..d420e5c
 +			const piece = rest
 +				.slice(0, cut)
 +				.replace(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g, '')
++				// a line with no closing punctuation (a heading, a list item) still ends with a pause
++				.replace(/([\p{L}\p{N}])[ \t]*\n/gu, '$1.\n')
 +				.replace(/\s+/g, ' ')
 +				.trim();
 +
@@ -936,25 +1054,25 @@ index 0000000..d420e5c
 +
 +			if (/[\p{L}\p{N}]/u.test(piece)) {
 +				out.push(piece);
-+				this.count++;
 +			}
 +		}
 +
 +		return out;
 +	}
 +
-+	/** Length of the next complete piece of `rest`, 0 when there is none yet. */
++	/** Length of the next complete block of `rest`, 0 when there is none yet. */
 +	private cut(rest: string, final: boolean): number {
-+		// a sentence end followed by a space or a line break, or a line break alone
-+		const end = /[.!?…;:](?=\s)|\n/.exec(rest);
++		if (final && rest.length <= KING_VOICE_PIECE_MAX) return rest.length;
 +
-+		if (end) return end.index + end[0].length;
++		// the last sentence end (followed by a space or a line break, or a line break alone) that fits
++		const ends = /[.!?…;:](?=\s)|\n/g;
 +
-+		if (this.count === 0) {
-+			const comma = rest.indexOf(', ', KING_VOICE_FIRST_MIN);
++		let last = 0;
 +
-+			if (comma >= 0) return comma + 1;
-+		}
++		for (let m = ends.exec(rest); m && m.index < KING_VOICE_PIECE_MAX; m = ends.exec(rest))
++			last = m.index + m[0].length;
++
++		if (last >= KING_VOICE_BLOCK_MIN || (final && last > 0)) return last;
 +
 +		if (rest.length > KING_VOICE_PIECE_MAX) {
 +			const space = rest.lastIndexOf(' ', KING_VOICE_PIECE_MAX);
@@ -975,6 +1093,62 @@ index 0000000..d420e5c
 +	const rms = Math.sqrt(sum / Math.max(1, pcm.length)) / 32768;
 +
 +	return rms > 0 ? Math.max(-100, 20 * Math.log10(rms)) : -100;
++}
++
++/** The words of a text, lower case and without accents, for comparing what was heard. */
++export function words(text: string): string[] {
++	return text
++		.normalize('NFD')
++		.replace(/\p{M}/gu, '')
++		.toLowerCase()
++		.split(/[^\p{L}\p{N}]+/u)
++		.filter(Boolean);
++}
++
++/**
++ * Whether what the microphone heard over a reply is the reply itself, out of the speakers:
++ * most of its words (of three letters or more) are words the reply said.
++ */
++export function isEcho(heard: string, reply: string): boolean {
++	const said = new Set(words(reply));
++	const long = words(heard).filter((w) => w.length >= 3);
++
++	if (long.length === 0 || said.size === 0) return false;
++
++	return long.filter((w) => said.has(w)).length >= 0.6 * long.length;
++}
++
++const STOP = new Set([
++	'para',
++	'pare',
++	'parar',
++	'chega',
++	'espera',
++	'espere',
++	'stop',
++	'silencio',
++	'cala'
++]);
++const FILLER = new Set([
++	'a',
++	'ai',
++	'boca',
++	'bom',
++	'e',
++	'favor',
++	'ja',
++	'king',
++	'ok',
++	'pode',
++	'por',
++	'ta'
++]);
++
++/** Whether the words only ask the voice to stop ("para", "chega, por favor"), not a new question. */
++export function isStop(heard: string): boolean {
++	const w = words(heard).filter((x) => !FILLER.has(x));
++
++	return w.length > 0 && w.every((x) => STOP.has(x));
 +}
 diff --git a/ui/apps/chat/src/routes/+layout.svelte b/ui/apps/chat/src/routes/+layout.svelte
 index 7ed35e0..ca2db35 100644
@@ -1009,11 +1183,19 @@ index 7ed35e0..ca2db35 100644
  	{/if}
 diff --git a/ui/apps/chat/tests/unit/king-voice.test.ts b/ui/apps/chat/tests/unit/king-voice.test.ts
 new file mode 100644
-index 0000000..08d983c
+index 0000000..95650c2
 --- /dev/null
 +++ b/ui/apps/chat/tests/unit/king-voice.test.ts
-@@ -0,0 +1,80 @@
-+import { pcmDb, SentenceSplitter, speakable } from '../../src/lib/utils/king-voice';
+@@ -0,0 +1,116 @@
++import {
++	isEcho,
++	isStop,
++	KING_VOICE_BLOCK_MIN,
++	KING_VOICE_PIECE_MAX,
++	pcmDb,
++	SentenceSplitter,
++	speakable
++} from '../../src/lib/utils/king-voice';
 +import { describe, expect, it } from 'vitest';
 +
 +describe('speakable', () => {
@@ -1036,53 +1218,81 @@ index 0000000..08d983c
 +});
 +
 +describe('SentenceSplitter', () => {
-+	it('gives sentences as the reply streams, the rest at the end', () => {
++	it('holds a short reply and gives it whole at the end', () => {
 +		const s = new SentenceSplitter();
 +
-+		expect(s.push('Olá')).toEqual([]);
-+		expect(s.push('Olá! Tudo')).toEqual(['Olá!']);
-+		expect(s.push('Olá! Tudo bem? Eu')).toEqual(['Tudo bem?']);
-+		expect(s.push('Olá! Tudo bem? Eu sou o King', true)).toEqual(['Eu sou o King']);
++		expect(s.push('Olá! Tudo')).toEqual([]);
++		expect(s.push('Olá! Tudo bem? Eu')).toEqual([]);
++		expect(s.push('Olá! Tudo bem? Eu sou o King', true)).toEqual(['Olá! Tudo bem? Eu sou o King']);
 +	});
 +
-+	it('cuts the first piece at a comma when it is long enough', () => {
++	it('gives a long reply in blocks of whole sentences', () => {
 +		const s = new SentenceSplitter();
++		const sentence = 'Esta frase tem umas quarenta e poucas letras. ';
++		const text = sentence.repeat(12);
++		const first = s.push(text + 'E esta ainda');
 +
-+		expect(s.push('Claro, ')).toEqual([]);
-+		expect(s.push('Claro, a capital da França é Paris, uma cidade ')).toEqual([
-+			'Claro, a capital da França é Paris,'
++		expect(first.length).toBe(1);
++		expect(first[0].length).toBeGreaterThanOrEqual(KING_VOICE_BLOCK_MIN);
++		expect(first[0].endsWith('letras.')).toBe(true);
++		expect(s.push(text + 'E esta ainda segue.', true)).toEqual(['E esta ainda segue.']);
++	});
++
++	it('ends a line with no punctuation with a pause', () => {
++		expect(new SentenceSplitter().push('## Passos\n- abrir\n- fechar', true)).toEqual([
++			'Passos. abrir. fechar'
 +		]);
-+		// only the first piece ends at a comma
-+		expect(s.push('Claro, a capital da França é Paris, uma cidade linda, cheia de ')).toEqual([]);
 +	});
 +
 +	it('cuts a long piece with no punctuation at a space, and skips pieces with no words', () => {
 +		const s = new SentenceSplitter();
-+		const long = 'palavra '.repeat(40);
++		const long = 'palavra '.repeat(200);
 +		const pieces = s.push(long);
 +
 +		expect(pieces.length).toBe(1);
-+		expect(pieces[0].length).toBeLessThanOrEqual(220);
-+		const rest = s.push(long + '```\ncodigo\n```\n- . \nFim.', true);
-+
-+		expect(rest.length).toBe(2);
-+		expect(rest[1]).toBe('Fim.');
++		expect(pieces[0].length).toBeLessThanOrEqual(KING_VOICE_PIECE_MAX);
++		expect(new SentenceSplitter().push('```\ncodigo\n```\n- . \n', true)).toEqual([]);
 +	});
 +
 +	it('does not cut decimals', () => {
-+		const s = new SentenceSplitter();
-+
-+		expect(s.push('Custa 3.5 reais. ', false)).toEqual(['Custa 3.5 reais.']);
++		expect(new SentenceSplitter().push('Custa 3.5 reais.', true)).toEqual(['Custa 3.5 reais.']);
 +	});
 +
 +	it('drops emoji and never sends half of one', () => {
-+		const s = new SentenceSplitter();
-+
-+		expect(s.push('Pronto! \u{1f60a} Mais uma 1\ufe0f\u20e3 coisa. ', false)).toEqual([
-+			'Pronto!',
-+			'Mais uma 1 coisa.'
-+		]);
++		expect(
++			new SentenceSplitter().push('Pronto! \u{1f60a} Mais uma 1\ufe0f\u20e3 coisa.', true)
++		).toEqual(['Pronto! Mais uma 1 coisa.']);
 +		expect(new SentenceSplitter().push('\udc4d Oi \ud83d', true)).toEqual(['Oi']);
++	});
++});
++
++describe('isEcho', () => {
++	const reply =
++		'A fotossíntese é o processo em que as plantas usam a luz do sol para produzir açúcar.';
++
++	it('knows the reply coming back through the microphone', () => {
++		expect(isEcho('as plantas usam a luz do sol', reply)).toBe(true);
++		expect(isEcho('A FOTOSSINTESE e o processo', reply)).toBe(true);
++	});
++
++	it('knows the user speaking over it', () => {
++		expect(isEcho('não, quero saber sobre a respiração', reply)).toBe(false);
++		expect(isEcho('e as plantas carnívoras, como comem?', reply)).toBe(false);
++		expect(isEcho('oi', reply)).toBe(false);
++		expect(isEcho('qualquer coisa', '')).toBe(false);
++	});
++});
++
++describe('isStop', () => {
++	it('tells a request to stop from a question', () => {
++		expect(isStop('Para!')).toBe(true);
++		expect(isStop('chega, por favor')).toBe(true);
++		expect(isStop('Ok, pode parar.')).toBe(true);
++		expect(isStop('Silêncio')).toBe(true);
++		expect(isStop('cala a boca')).toBe(true);
++		expect(isStop('para que serve isso?')).toBe(false);
++		expect(isStop('espera, e o Rust?')).toBe(false);
++		expect(isStop('')).toBe(false);
 +	});
 +});
 +

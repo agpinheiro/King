@@ -263,7 +263,9 @@ extern "C" __global__ void muse_softcap(float* x, int n, float scale, float cap)
 // nele), kp >= p0 do scratch do chunk kf/vf [NKV][T][128] (do muse_qkv). Vale para o token em p se p - cells < kp <= p
 // (SWA: cells = janela; global: cells >= contexto). Saida: out = o * sigmoid(gate), pre (se nao nulo) = o; [T][4096].
 // gate = soma de `gn` parciais gate[i*gst + ...] (split-K do mmq).
-// grid (NKV, ceil(T / FB_W)), FB_W * 32 threads.
+// grid (NKV, ceil(T / FB_W), nsplit), FB_W * 32 threads. nsplit > 1 (poucos tokens: o verify tem 8 blocos para 82 SMs): o
+// bloco z faz a fatia z dos tiles de chaves e grava o parcial (o normalizado, m, l) em po [z][T][NH][128] / pml
+// [z][T][NH][2]; o `muse_fa_merge` junta e aplica o gate.
 #define FB_W 4
 #define FB_TC 16
 #define FB_KS 136  // stride (halves) das linhas de K/V: 272 B, ldmatrix sem conflito de banco
@@ -286,7 +288,8 @@ __device__ __forceinline__ void cp16(void* s, const void* g) {
 
 extern "C" __global__ void __launch_bounds__(FB_W * 32) muse_fa(const float* q, const __half* kf, const __half* vf, int T, const __half* kc,
                                                                const __half* vc, unsigned cells, int p0, float scale, const float* gate,
-                                                               int gn, unsigned gst, float* out, float* pre) {
+                                                               int gn, unsigned gst, float* out, float* pre, int nsplit, float* po,
+                                                               float* pml) {
     __shared__ __align__(16) __half Ks[FB_TC * FB_KS], Vs[FB_TC * FB_KS];
     const int kvh = blockIdx.x, w = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, c = lane & 3;
     const int tb0 = blockIdx.y * FB_W, t = tb0 + w, tl = min(tb0 + FB_W, T) - 1;
@@ -310,7 +313,9 @@ extern "C" __global__ void __launch_bounds__(FB_W * 32) muse_fa(const float* q, 
     for (int i = 0; i < 16; i++) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.f;
     float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f};
     const int lr = lane & 7, lj = lane >> 3;   // ldmatrix: linha e matriz que esta lane enderessa
-    for (int c0 = lo; c0 <= hi; c0 += FB_TC) {
+    const int ntile = (hi - lo) / FB_TC + 1, z = blockIdx.z;
+    const int c0b = lo + FB_TC * (int)((long long)ntile * z / nsplit), c0e = lo + FB_TC * (int)((long long)ntile * (z + 1) / nsplit);
+    for (int c0 = c0b; c0 < c0e; c0 += FB_TC) {
         // tile: 16 linhas x (K, V) x 16 pedacos de 16 B; chaves alem de hi repetem hi (valores validos, mascarados)
 #pragma unroll
         for (int it = 0; it < 2 * FB_TC * 16 / (FB_W * 32); it++) {
@@ -370,7 +375,18 @@ extern "C" __global__ void __launch_bounds__(FB_W * 32) muse_fa(const float* q, 
     }
     if (!live) return;
 #pragma unroll
-    for (int r = 0; r < 2; r++) { l[r] += __shfl_xor_sync(0xffffffffu, l[r], 1); l[r] += __shfl_xor_sync(0xffffffffu, l[r], 2); l[r] = 1.f / l[r]; }
+    for (int r = 0; r < 2; r++) {
+        l[r] += __shfl_xor_sync(0xffffffffu, l[r], 1); l[r] += __shfl_xor_sync(0xffffffffu, l[r], 2);
+        if (nsplit > 1) {   // parcial: sem chave visivel na fatia, l = 0 e m = -inf
+            const size_t hrow = ((size_t)z * T + t) * NH + kvh * GQA + g + 8 * r;
+            if (c == 0) *(float2*)(pml + 2 * hrow) = make_float2(m[r], l[r]);
+            const float il = l[r] > 0.f ? 1.f / l[r] : 0.f;
+#pragma unroll
+            for (int i = 0; i < 16; i++) *(float2*)(po + hrow * HD + 8 * i + 2 * c) = make_float2(o[i][2 * r] * il, o[i][2 * r + 1] * il);
+        }
+        l[r] = 1.f / l[r];
+    }
+    if (nsplit > 1) return;
 #pragma unroll
     for (int r = 0; r < 2; r++) {
         const size_t row = (size_t)t * NH * HD + (kvh * GQA + g + 8 * r) * HD + 2 * c;
@@ -386,6 +402,30 @@ extern "C" __global__ void __launch_bounds__(FB_W * 32) muse_fa(const float* q, 
     }
 }
 
+// Junta os nsplit parciais do muse_fa: o = sum w_z l_z o_z / sum w_z l_z, w_z = exp(m_z - max m), depois o gate como no
+// muse_fa. grid (T, NH), 128 threads (uma dimensao cada).
+extern "C" __global__ void __launch_bounds__(HD) muse_fa_merge(const float* po, const float* pml, int nsplit, int T, const float* gate, int gn,
+                                                              unsigned gst, float* out, float* pre) {
+    const int t = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
+    float M = -INFINITY;
+    for (int z = 0; z < nsplit; z++) {
+        const float2 ml = *(const float2*)(pml + 2 * (((size_t)z * T + t) * NH + h));
+        if (ml.y > 0.f) M = fmaxf(M, ml.x);
+    }
+    float num = 0.f, den = 0.f;
+    for (int z = 0; z < nsplit; z++) {
+        const size_t hrow = ((size_t)z * T + t) * NH + h;
+        const float2 ml = *(const float2*)(pml + 2 * hrow);
+        if (ml.y > 0.f) { const float w = __expf(ml.x - M) * ml.y; num += w * po[hrow * HD + d]; den += w; }
+    }
+    const size_t k = ((size_t)t * NH + h) * HD + d;
+    float gv = 0.f;
+    for (int z = 0; z < gn; z++) gv += gate[(size_t)z * gst + k];
+    const float a = num / den;
+    if (pre) pre[k] = a;
+    out[k] = a / (1.f + __expf(-gv));
+}
+
 // K/V do chunk (scratch [NKV][T][128]) para o cache: token y na celula (p0 + y) % cells. grid (T, NKV), 32 threads (16
 // pedacos de 16 B de K, 16 de V). Depois do muse_fa (num anel SWA o chunk sobrescreve celulas que ele ainda le).
 extern "C" __global__ void __launch_bounds__(32) muse_kv_put(const __half* kf, const __half* vf, int T, unsigned p0, __half* kc, __half* vc,
@@ -395,4 +435,37 @@ extern "C" __global__ void __launch_bounds__(32) muse_kv_put(const __half* kf, c
     const uint4* src = (const uint4*)((v ? vf : kf) + ((size_t)h * T + y) * HD) + ch;
     uint4* dst = (uint4*)((v ? vc : kc) + ((size_t)h * cells + (p0 + y) % cells) * HD) + ch;
     *dst = *src;
+}
+
+// ---------------------------------------------------------------- verificacao especulativa (F4)
+// Copia as T linhas de x [T][NE] para a fatia j de feats [T][nf][NE] (as features que o drafter le). Grid T.
+extern "C" __global__ void muse_feat(const float* x, int j, int nf, float* feats) {
+    const float4* s = (const float4*)(x + (size_t)blockIdx.x * NE);
+    float4* d = (float4*)(feats + ((size_t)blockIdx.x * nf + j) * NE);
+    for (int i = threadIdx.x; i < NE / 4; i += blockDim.x) d[i] = s[i];
+}
+
+// argmax de cada linha de x [rows][n] (bloco = linha; empate -> menor indice, como o argmax_f32).
+extern "C" __global__ void __launch_bounds__(1024) muse_argmax_rows(const float* x, int n, int* out) {
+    __shared__ float sv[32];
+    __shared__ int si[32];
+    x += (size_t)blockIdx.x * n;
+    float bv = -INFINITY;
+    int bi = 0x7fffffff;
+    for (int i = threadIdx.x; i < n; i += blockDim.x)
+        if (x[i] > bv || (x[i] == bv && i < bi)) { bv = x[i]; bi = i; }
+    for (int pass = 0; pass < 2; pass++) {
+        for (int m = 16; m; m >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, m);
+            const int oi = __shfl_xor_sync(0xffffffffu, bi, m);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if (pass) break;
+        if ((threadIdx.x & 31) == 0) { sv[threadIdx.x >> 5] = bv; si[threadIdx.x >> 5] = bi; }
+        __syncthreads();
+        if (threadIdx.x >= 32) return;
+        const bool in = threadIdx.x < (blockDim.x >> 5);
+        bv = in ? sv[threadIdx.x] : -INFINITY; bi = in ? si[threadIdx.x] : 0x7fffffff;
+    }
+    if (threadIdx.x == 0) out[blockIdx.x] = bi;
 }

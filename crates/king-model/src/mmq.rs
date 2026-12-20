@@ -54,7 +54,38 @@ pub fn pick_split(tiles: usize, nit: usize, cap: usize, nsm: usize) -> usize {
     (1..=nit.min(16).min(cap.max(1))).min_by(|&a, &b| cost(a).partial_cmp(&cost(b)).unwrap()).unwrap_or(1)
 }
 
-pub struct Mmq { _m: Module, f: HashMap<String, Function>, quant: [Function; 2], reduce: Function, group: Function, gather: Function, nsm: usize }
+/// Colunas do `mm_few` (3 grupos de 8).
+pub const FEW_MAX_COLS: usize = 24;
+const FEW_NCOLS: usize = 8;
+const FEW_Y_INT4: usize = 4 * 32 + 16;
+
+fn few_tys() -> [GgmlType; 5] { [GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K, GgmlType::IQ3S, GgmlType::IQ4XS] }
+pub fn few_supported(ty: GgmlType) -> bool { few_tys().contains(&ty) }
+/// (grupos de colunas, tiles de 16 linhas por bloco) do `mm_few`: 32 linhas (2 blocos por SM) com 2 grupos de colunas quando ha
+/// linhas para encher a placa, menos no Q6_K (duas pecas nao cabem na SM).
+fn few_cfg(ty: GgmlType, rows: usize, ncols: usize, nsm: usize) -> (usize, usize) {
+    let ncg = ncols.div_ceil(FEW_NCOLS);
+    (ncg, if ncg == 2 && ty != GgmlType::Q6K && rows >= nsm * 2 * 16 { 2 } else { 1 })
+}
+/// Unidades de 256 por estagio do anel (a linha de K tem de ser multipla): 1 no Q6_K, com 3 grupos e no tile de 32 linhas.
+fn few_nu(ty: GgmlType, ncg: usize, nmt: usize) -> usize { if ty == GgmlType::Q6K || ncg > 2 || nmt > 1 { 1 } else { 2 } }
+/// Pedacos de 16 B de uma unidade na smem (os do layout + 1 para a cauda), e o stride da linha do anel (impar, em pedacos).
+fn few_ns(ty: GgmlType) -> usize { match ty { GgmlType::Q4K => 9, GgmlType::Q5K => 11, GgmlType::Q6K => 14, GgmlType::IQ3S => 7, _ => 9 } }
+fn few_smem(ty: GgmlType, ncg: usize, nmt: usize) -> usize {
+    let nchs = few_nu(ty, ncg, nmt) * few_ns(ty);
+    4 * if ty == GgmlType::Q6K { 3 } else { 2 } * nmt * 16 * 16 * (nchs | 1)
+}
+/// Bytes do y de `mm_few` (`quant_few`): `ncols` colunas arredondadas a 8, 288 B por coluna e unidade de 256 valores.
+pub fn few_y_bytes(k: usize, ncols: usize) -> usize { k / 256 * ncols.div_ceil(FEW_NCOLS) * FEW_Y_INT4 * 16 }
+/// Regra para o chamador: `mm_few` em vez do `mm` (1..=24 colunas; K com pelo menos 8 unidades de 256, multiplo do estagio do
+/// anel). Medido na 3090 nas formas do Muse (`mmq_few_bench`): vence o `mm` em todo o intervalo, 1,4x a 3x; 1 coluna e do GEMV.
+pub fn use_few(ty: GgmlType, rows: usize, cols: usize, ncols: usize, nsm: usize) -> bool {
+    if !few_supported(ty) || !(1..=FEW_MAX_COLS).contains(&ncols) { return false; }
+    let (ncg, nmt) = few_cfg(ty, rows, ncols, nsm);
+    cols % 256 == 0 && cols >= 8 * 256 && (cols / 256) % few_nu(ty, ncg, nmt) == 0
+}
+
+pub struct Mmq { _m: Module, f: HashMap<String, Function>, few: HashMap<String, Function>, few_quant: [Function; 2], quant: [Function; 2], reduce: Function, group: Function, gather: Function, nsm: usize }
 
 impl Mmq {
     /// `nsm`: SMs do dispositivo (`Device::attr(ATTR_SM_COUNT)`), para o split-K.
@@ -73,7 +104,18 @@ impl Mmq {
                 }
             }
         }
-        Ok(Self { quant: [m.function("mmq_quant_d4")?, m.function("mmq_quant_ds4")?], reduce: m.function("mmq_reduce")?, group: m.function("mmq_moe_group")?, gather: m.function("mmq_gather_y")?, f, _m: m, nsm })
+        let mut few = HashMap::new();
+        for ty in few_tys() {
+            for (ncg, nmt) in [(1, 1), (2, 1), (3, 1), (2, 2)] {
+                if ty == GgmlType::Q6K && nmt == 2 { continue; }
+                let n = format!("few_{}_c{ncg}t{nmt}", kname(ty).unwrap());
+                let func = m.function(&n)?;
+                func.set_max_dynamic_smem(few_smem(ty, ncg, nmt) as u32)?;
+                few.insert(n, func);
+            }
+        }
+        let few_quant = [m.function("few_quant_d4")?, m.function("few_quant_ds4")?];
+        Ok(Self { few, few_quant, quant: [m.function("mmq_quant_d4")?, m.function("mmq_quant_ds4")?], reduce: m.function("mmq_reduce")?, group: m.function("mmq_moe_group")?, gather: m.function("mmq_gather_y")?, f, _m: m, nsm })
     }
 
     /// Quantiza `ncols` colunas de `k` valores para `y` (layout do `ty` que vai consumir). Coluna c le `x + src*ldx`, com
@@ -87,6 +129,44 @@ impl Mmq {
         let cfg = Launch { grid: (ncols as u32, k.div_ceil(512) as u32, 1), block: (128, 1, 1), smem: 0 };
         // SAFETY: mmq_quant_*(const float*, int, const int*, int, const int*, int, int, int, int, void*).
         unsafe { s.launch(self.quant[ds4(ty) as usize], cfg, &mut [arg!(x), arg!(ldx), arg!(gc), arg!(gsh), arg!(ng), arg!(gw), arg!(sw), arg!(kk), arg!(yc), arg!(y)]) }
+    }
+
+    /// `use_few` com os SMs deste dispositivo.
+    pub fn few_ok(&self, ty: GgmlType, rows: usize, cols: usize, ncols: usize) -> bool { use_few(ty, rows, cols, ncols, self.nsm) }
+
+    /// Quantiza `ncols` (1..=24) colunas de `k` valores para o `y` do `mm_few` (`few_y_bytes`), no layout dos fragmentos da MMA;
+    /// colunas ate o multiplo de 8 saem zeradas. Coluna c le `x + c*ldx`; `sw` != 0: o valor e silu(x[i]) * x[i + sw].
+    pub fn quant_few(&self, s: &Stream, ty: GgmlType, x: u64, ldx: usize, k: usize, ncols: usize, y: u64, sw: usize) -> king_cuda::Result<()> {
+        assert!(few_supported(ty) && (1..=FEW_MAX_COLS).contains(&ncols) && k % 256 == 0, "quant_few: {ty:?} k {k} ncols {ncols}");
+        let (mut x, mut ldx, mut sw, mut nc, mut kk, mut y) = (x, ldx as i32, sw as i32, ncols as i32, k as i32, y);
+        let cfg = Launch { grid: (ncols.next_multiple_of(FEW_NCOLS) as u32, k.div_ceil(512) as u32, 1), block: (128, 1, 1), smem: 0 };
+        // SAFETY: few_quant_*(const float*, int ldx, int sw, int ncols, int K, int4*).
+        unsafe { s.launch(self.few_quant[ds4(ty) as usize], cfg, &mut [arg!(x), arg!(ldx), arg!(sw), arg!(nc), arg!(kk), arg!(y)]) }
+    }
+
+    /// Matmul de poucas colunas (`mul_mat_q_few` do llama.cpp): `y` de `quant_few`, `ncols` <= 24, sem split-K nem tmp.
+    /// `dst[col*ldd + linha]`. K = `cols` tem de passar em `use_few` (multiplo do estagio do anel).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mm_few(&self, s: &Stream, ty: GgmlType, w: u64, rows: usize, cols: usize, y: u64, ncols: usize, dst: u64, ldd: usize) -> king_cuda::Result<()> {
+        self.mm_few_batch(s, ty, w, 0, 1, rows, cols, y, ncols, dst, ldd)
+    }
+
+    /// `nmat` matmuls numa launch (como `mm_batch`): a matriz z em `w + z*mat_bytes`, o y dela (`few_y_bytes(cols, ncols)`) logo
+    /// depois do da z-1, a saida em `dst + z*ncols*ldd`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mm_few_batch(&self, s: &Stream, ty: GgmlType, w: u64, mat_bytes: usize, nmat: usize, rows: usize, cols: usize, y: u64, ncols: usize,
+                        dst: u64, ldd: usize) -> king_cuda::Result<()> {
+        let bad = |msg: String| king_cuda::Error { code: -1, msg };
+        if !few_supported(ty) || !(1..=FEW_MAX_COLS).contains(&ncols) || cols % 256 != 0 { return Err(bad(format!("mm_few: {ty:?} cols {cols} ncols {ncols}"))); }
+        let (ncg, nmt) = few_cfg(ty, rows, ncols, self.nsm);
+        let nu = cols / 256;
+        if nu % few_nu(ty, ncg, nmt) != 0 || (nmat > 1 && mat_bytes == 0) { return Err(bad(format!("mm_few: {nu} unidades por linha, estagio de {}", few_nu(ty, ncg, nmt)))); }
+        let name = format!("few_{}_c{ncg}t{nmt}", kname(ty).unwrap());
+        let func = *self.few.get(&name).ok_or_else(|| bad(format!("mmq: sem {name}")))?;
+        let cfg = Launch { grid: (rows.div_ceil(nmt * 16) as u32, 1, nmat as u32), block: (32, 4, 1), smem: few_smem(ty, ncg, nmt) as u32 };
+        let (mut w, mut mb, mut y, mut dst, mut nu, mut rr, mut nc, mut ldd) = (w, mat_bytes as i64, y, dst, nu as i32, rows as i32, ncols as i32, ldd as i32);
+        // SAFETY: few_<ty>_c<ncg>t<nmt>(const char* w, long long mat_bytes, const int4* y, float* dst, int nu, int rows, int ncols, int ldd).
+        unsafe { s.launch(func, cfg, &mut [arg!(w), arg!(mb), arg!(y), arg!(dst), arg!(nu), arg!(rr), arg!(nc), arg!(ldd)]) }
     }
 
     /// `y` por coluna das colunas compactas dos pares a partir do `y` por token (`quant` de `t` colunas, `k` valores): a coluna
@@ -325,6 +405,64 @@ mod tests {
         let e = rel(&sum, &reference(ty, &srcs[0], rows, cols, &xs[0]));
         eprintln!("mm_parts: {np} parciais, rel {e:.2e}");
         assert!(e < 2e-2, "mm_parts: rel {e}");
+    }
+
+    /// `mm_few` (`mul_mat_q_few`) contra a referencia em f64, por tipo: 1, 2, 5, 8, 9, 16, 17 e 24 colunas, K de 4096 e 6656 (26
+    /// unidades por linha) e 19968 (78), linhas fora de multiplo de 32; o tile de 32 linhas (2 grupos de colunas, linhas de sobra
+    /// para a placa) e o lote de 3 matrizes numa launch.
+    #[test]
+    fn mm_few_matches_reference() {
+        let d = Device::new().unwrap();
+        let s = Stream::new().unwrap();
+        let nsm = d.attr(king_cuda::ATTR_SM_COUNT).unwrap() as usize;
+        let mq = Mmq::new(nsm).unwrap();
+        let mut r = Rng(31337);
+        for ty in [GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K, GgmlType::IQ3S, GgmlType::IQ4XS] {
+            // (linhas, K, colunas): as linhas de sobra (>= nsm*32) usam o tile de 32 com 9..=16 colunas
+            let mut cases = vec![(77usize, 6656usize, vec![1usize, 2, 5, 8, 9, 16, 17, 24]), (45, 4096, vec![1, 5, 16, 24]), (50, 19968, vec![2, 8, 16])];
+            if ty != GgmlType::Q6K { cases.push((nsm * 32 + 19, 4096, vec![9, 16])); }
+            for (rows, cols, ncs) in cases {
+                let src = rand_mat(ty, rows, cols, &mut r);
+                let w = upload(&s, &repack(ty, &src, rows, cols).unwrap()).unwrap();
+                for nc in ncs {
+                    let x: Vec<Vec<f32>> = (0..nc).map(|_| (0..cols).map(|_| r.f()).collect()).collect();
+                    let want = reference(ty, &src, rows, cols, &x);
+                    let xb = upload(&s, &x.concat()).unwrap();
+                    let y = DevBuf::new(few_y_bytes(cols, nc)).unwrap();
+                    let dst = DevBuf::new(nc * rows * 4).unwrap();
+                    s.memset(&dst, 0xff).unwrap();
+                    mq.quant_few(&s, ty, xb.ptr, cols, cols, nc, y.ptr, 0).unwrap();
+                    mq.mm_few(&s, ty, w.ptr, rows, cols, y.ptr, nc, dst.ptr, rows).unwrap();
+                    let e = rel(&download(&s, &dst, nc * rows).unwrap(), &want);
+                    eprintln!("{ty:?} few {rows}x{cols} ncols {nc}: rel {e:.2e}");
+                    assert!(e < 2e-2, "{ty:?} few {rows}x{cols} ncols {nc}: rel {e}");
+                }
+            }
+            // lote de 3 matrizes (o down do Muse em 3 fatias de K), cada uma com o seu y; o swiglu na quantizacao da z = 2
+            let (rows, cols, nc) = (45usize, 6656usize, 12usize);
+            let srcs: Vec<Vec<u8>> = (0..3).map(|_| rand_mat(ty, rows, cols, &mut r)).collect();
+            let mb = packed_len(ty, rows, cols);
+            let w = upload(&s, &srcs.iter().flat_map(|m| repack(ty, m, rows, cols).unwrap()).collect::<Vec<u8>>()).unwrap();
+            let ys = few_y_bytes(cols, nc);
+            let y = DevBuf::new(3 * ys).unwrap();
+            let mut xs = Vec::new();
+            for z in 0..3 {
+                // z = 2: [gate | up] de 2*cols por coluna, silu(gate) * up
+                let raw: Vec<Vec<f32>> = (0..nc).map(|_| (0..if z == 2 { 2 * cols } else { cols }).map(|_| r.f()).collect()).collect();
+                let xb = upload(&s, &raw.concat()).unwrap();
+                mq.quant_few(&s, ty, xb.ptr, if z == 2 { 2 * cols } else { cols }, cols, nc, y.ptr + (z * ys) as u64, if z == 2 { cols } else { 0 }).unwrap();
+                s.sync().unwrap();
+                xs.push(if z == 2 { raw.iter().map(|c| (0..cols).map(|i| c[i] / (1.0 + (-c[i]).exp()) * c[cols + i]).collect()).collect() } else { raw });
+            }
+            let dst = DevBuf::new(3 * nc * rows * 4).unwrap();
+            mq.mm_few_batch(&s, ty, w.ptr, mb, 3, rows, cols, y.ptr, nc, dst.ptr, rows).unwrap();
+            let got = download(&s, &dst, 3 * nc * rows).unwrap();
+            for z in 0..3 {
+                let e = rel(&got[z * nc * rows..(z + 1) * nc * rows], &reference(ty, &srcs[z], rows, cols, &xs[z]));
+                eprintln!("{ty:?} few_batch matriz {z}: rel {e:.2e}");
+                assert!(e < 2e-2, "{ty:?} few_batch {z}: rel {e}");
+            }
+        }
     }
 
     /// `mm_hc` (hc_up com o hc_pre no fim) contra o `mm` que grava o gate (perm4) e o hc_pre na CPU, com tiles de coluna

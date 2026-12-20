@@ -111,3 +111,37 @@ whatever `build_moe_ffn` emits for this config; list them with `dir step_0 /b`.
 
 Everything about `golden.exe` with the real model is unrun (GPU was occupied by llama-server): tensor counts, sizes, whether every cb name above
 is really emitted, whether the callback sees view nodes (`hc_inject`) as expected. Only build, `--help`, missing-model and bad-GGUF paths were exercised.
+
+## dflash mode (Muse Glimmer 1.5 + DFlash2 drafter, phase F4)
+
+Server-equivalent speculative loop through the public C API (same order as `tools/server` + `common/speculative.cpp`
+`draft_dflash2`: target decode -> inject features of every batch row into the drafter KV -> noise block
+`[id_last, MASK x n_max]` at positions pos0.. -> `seq_rm(ctx_dft, pos0, end)` -> verify batch on the target -> inject all
+verified rows -> `seq_rm` of the rejected rows on both contexts). Greedy, `p_min = 0`, host feature path (the server's device
+path copies the same tensors). Also runs plain greedy first and records whether both sequences agree.
+
+```
+set PATH=<llama.cpp>\build\bin\Release;%PATH%
+golden.exe dflash -m Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf --draft dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf ^
+   -f muse64.txt -o ..\..\golden\muse-df -n 64 --n-max 15 > ..\..\logs\golden-dflash.log 2>&1
+```
+
+(`--draft` defaults to `$KING_DRAFT`; `--stop-eog` stops at an end-of-generation id, default keeps going like the other modes.)
+Output `<out>/`:
+
+* `meta.json`: `prompt_ids` (with BOS), `n_prompt`, `mask_token_id`, `target_layers`, per round `{pos0, id_last, draft[15], p[15]
+  (softmax at the walk's argmax, temp 1), pred_idx[15] (argmax index into the 16 candidates per step), n_accepted, emitted}`,
+  `generated_spec`, `generated_greedy`, `spec_equals_greedy`, `first_mismatch`.
+* `round_0/feats.npy` f32 [n_prompt][5][6656]: the target's `t_layer_inp[lid]` for lid 2,14,26,38,50, i.e. the residual stream
+  entering layer lid = cb `l_out`, il = lid-1 (1, 13, 25, 37, 49) of `muse-glimmer.cpp` (`res->t_layer_inp[il] = inpL`, line 81;
+  `inpL` is the previous layer's `l_out`). Concatenated in `target_layers` order = the `fc` input (33280).
+* `round_0/inject/` (prompt injection), `round_0/block/` (first noise-block decode), `round_1/inject/` (injection of the 16 rows of
+  the first verify batch) and `round_1/block/`: every named graph tensor of the drafter (`<name>-<il>.npy`, f32, shape = ne reversed;
+  duplicate names get `#n`; ggml auto names `node_N`, `(view)` names and the KV cache views are skipped).
+  inject: `inp_g_embeddings`, `Kcur_injected-il`, `Vcur_injected-il` (post k-norm and RoPE; `inp_target_features` is a graph input
+  leaf, the eval callback never sees it: use `feats.npy`). block: `inp_noise_embd`, `noise_norm-il`, `attn_conv_in-il`, `Qcur/Kcur/Vcur-il`
+  (post norm and RoPE), `kqv_out-il` (attention output BEFORE `wo`; the post-`wo` tensor is anonymous, see `attn_conv_out-il`),
+  `attn_conv_out-il`, `ffn_inp-il`, `ffn_norm-il`, `ffn_conv_in-il`, `ffn_up/gate/swiglu/out-il`, `ffn_conv_out-il`, `l_out-il`,
+  `result_norm`, `result_output` (f32 [16][202048]), `dflash2_lattice` ([16][6656]; row 0 zero, row i = 16 candidate ids as f32, then
+  the 16x16 scores of the walk, zero padded).
+* Dumped decodes split the graph at every named node, so they are not bit-identical to the unsplit production kernels.

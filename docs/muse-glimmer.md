@@ -52,6 +52,9 @@ golden.exe greedy -m <muse.gguf> -f muse-greedy.txt -o ..\..\golden\muse-greedy4
 
 Decode: `cargo run --release -p king-model --example muse_bench -- <muse.gguf> [tokens] [ctx]`.
 
+Especulativo: `muse_spec <muse.gguf> <dflash.gguf> <ids>... [-n 512] [-k 15]`, com os 4 prompts do bench do
+llama-server já com o chat template e tokenizados (`llama-tokenize --ids`) em `logs/muse-prompts/muse-*.ids`.
+
 `KING_MUSE_MODEL=<muse.gguf> KING_MUSE_DRAFT=<dflash.gguf> cargo test -p king-gguf -p king-tok`: hparams e tabela de
 tensores contra o gguf-py; tokenizer contra `llama-tokenize --ids --no-bos` (`tests/fixtures/muse/`), com duas
 divergências do llama.cpp documentadas em `crates/king-tok/tests/muse.rs`.
@@ -89,6 +92,32 @@ divergências do llama.cpp documentadas em `crates/king-tok/tests/muse.rs`.
   - Onde falta: o gate/up (Q4_K, 48 camadas) leva 3,51 ms por chunk contra 3,31 do llama.cpp no mesmo kernel; o
     layout em planos de 16 B lê o dobro de setores por tile. `muse_post` 181 µs por chamada (lê as parciais) contra
     44 do `rms_norm` dele; ~10 ms por chunk de lacunas entre launches (o llama.cpp grava o chunk num graph).
-- [ ] F4 DFlash2 parametrizado (dimensões do Muse), verificação de 16 linhas, `spec.rs`.
+- [x] F4 DFlash2 (`src/muse_df.rs`, `kernels/muse_df.cu`), verificação de 16 linhas (`Muse::verify` / `commit`) e o laço
+  guloso (`src/muse_spec.rs`). Mesmos prompts e parâmetros do llama-server (512 tokens, temp 0, n-max 15):
+
+  | prompt | King | llama.cpp | aceitação King / llama |
+  |---|---:|---:|---:|
+  | conversa | 65,2 | 70,7 | 11% / 12% |
+  | JSON | 152,1 | 154,3 | 34% / 33% |
+  | prosa | 50,3 | 56,7 | 7% / 7% |
+  | código | 116,1 | 118,5 | 25% / 23% |
+
+  A rodada custa ~40,5 ms (verify 34 + propose ~6,5); a do llama.cpp, 37–40. Contra o `golden/muse-df` (o driver do
+  server refeito pela API em `tools/golden dflash`): as 11 rodadas aceitam o mesmo que o llama.cpp (2, 7, 4, 13, 2, 1,
+  1, 4, 4, 14, …) e os 64 tokens saem iguais aos dele; contra o nosso decode guloso, a única diferença é um empate
+  (margem 0,048). Testes: `muse::tests::verify_*`, `muse_df::`, `muse_spec::` (`KING_MUSE_DRAFT` e `KING_GOLDEN`).
+  - Verify: o `prefill_chunk` com o K/V do bloco no scratch por camada até o `commit(n)` (no anel SWA as linhas
+    rejeitadas apagariam células que ainda valem), logits de todas as linhas e argmax por linha. As features do drafter
+    (entradas das camadas 2, 14, 26, 38, 50) saem no próprio forward (`set_hook`, `muse_feat`).
+  - `mm_few` no `mmq` (`mul_mat_q_few` do llama.cpp sobre o layout repacked, até 24 colunas): 570–620 GB/s a 16
+    colunas nas matrizes grandes contra ~240 do mmq de prefill; verify de 16 linhas 68 → 34 ms, propose 17 → ~6 ms.
+    `QR_MUSE_FEW=0` volta ao mmq. Microbench: `mmq_few_bench`.
+  - `muse_fa` com as chaves divididas entre blocos em chunks de até 16 tokens (`muse_fa_merge` junta; o verify tinha 8
+    blocos para 82 SMs): 64 → 11 µs por camada, mais 6 do merge.
+  - Drafter: a família do `dflash/` do Qwen com as dimensões do Muse; RoPE NEOX (o alvo usa NORM), máscara só de janela
+    (não causal), logits do seletor crus (sem logit_scale nem softcap), embeddings e cabeça do alvo. BF16 do conv_proj e
+    do seletor por `mdf_bf16` (K em fatias de 512, 4 linhas por warp).
+  - Onde falta: os `mm_few` pequenos (o, qkv, gate de 4096–6656 linhas: 1–1,3 ondas, 250–400 GB/s), `muse_post` e
+    os `few_quant` por matmul (~2 ms por rodada), ~2 ms de lacunas entre launches (o verify fora de graph).
 - [ ] F5 `king-server` escolhe o caminho por `general.architecture`; template e parser `<atem:...>`.
 - [ ] F6 megakernel para o denso, depois de F2–F5 medidos.

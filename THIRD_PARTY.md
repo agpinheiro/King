@@ -4,6 +4,8 @@
 
 `crates/king-cuda/kernels/mmq.cu` is ported from llama.cpp (`ggml/src/ggml-cuda/`: `mmq.cuh`,
 `mmq-load-tiles.cuh`, `mmq-vec-dot.cuh`, `mma.cuh`, `vecdotq.cuh`, `quantize.cu`; upstream commit 8b8de44c2).
+The same file also holds a port of `mmq-few.cu` (`mul_mat_q_few`, the few-column int8 MMA kernel and `quantize_mmq_few_q8_1`;
+NVIDIA path only), whose cp.async ring copies each 16 byte piece of a unit from King's repacked layout.
 The tile loaders were changed to read King's repacked weight layout; the int8 tensor-core math, the shared-memory
 tile layouts and the activation quantization are those of llama.cpp.
 

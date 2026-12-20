@@ -43,7 +43,7 @@ pub fn test_model() -> Option<String> {
 }
 
 /// Matriz repacked `rows x cols` no dispositivo.
-struct Mat { buf: DevBuf, ty: GgmlType, rows: usize }
+pub(crate) struct Mat { pub(crate) buf: DevBuf, pub(crate) ty: GgmlType, pub(crate) rows: usize }
 
 struct Layer {
     attn_norm: DevBuf, qkv: Mat, gate: Mat, qn: DevBuf, kn: DevBuf, o: Mat, post_attn: DevBuf,
@@ -55,7 +55,7 @@ struct Layer {
 }
 
 struct K { embed: Function, norm: Function, post: Function, qkv: Function, attn: Function, attn_out: Function, softcap: Function, argmax: Function,
-           fa: Function, kv_put: Function }
+           fa: Function, fa_merge: Function, kv_put: Function, feat: Function, argmax_rows: Function }
 
 /// Ativacoes de um token. `pre` = saida da atencao antes do gate (so para comparar com o golden).
 pub struct Acts {
@@ -75,22 +75,47 @@ pub struct Muse {
     _m: Module, _fm: Module,
     k: K,
     layers: Vec<Layer>,
-    embd: DevBuf, out_norm: DevBuf, output: Mat,
+    /// token_embd (IQ4_XS) e output (Q4_K): o drafter DFlash2 (`muse_df`) usa os do alvo.
+    pub(crate) embd: DevBuf, out_norm: DevBuf, pub(crate) output: Mat,
     pub act: Acts,
     graph: Option<Graph>,
     mmq: Mmq,
+    nsm: usize,
+    /// `muse_fa` com as chaves divididas entre blocos em chunks de ate FA_SPLIT_T tokens (o verify). Desligar so compara.
+    pub fa_split: bool,
     /// Ativacoes do prefill (alocadas no primeiro `prefill`) e o tamanho do chunk.
     pub pf: Option<Pf>,
     pub chunk: usize,
+    /// Camadas cuja saida vai para `Pf::feats` (as features do drafter; `set_hook`).
+    hook: Vec<usize>,
+    /// Verificacao sem o K/V gravado: (p0, T) do ultimo `verify`, ate o `commit`.
+    pending: Option<(usize, usize)>,
+    /// Logits [VMAX][vocab] e argmax por linha do `verify`.
+    vlog: Option<(DevBuf, DevBuf)>,
 }
 
+/// Logits que o `prefill_chunk` calcula.
+#[derive(Clone, Copy, PartialEq)]
+enum Head { None, Last, All }
+
+/// Linhas maximas de um `verify` (ancora + 15 do bloco do DFlash2).
+pub const VMAX: usize = 16;
+
 /// Ativacoes de um chunk de ate `n` tokens, linhas por token. `y0`/`y1`: x quantizado do mmq (dois para o caso de o
-/// qkv e o gate pedirem layouts diferentes); `tmp`: parciais do split-K; `kf`/`vf`: K e V f16 do chunk [NKV][n][128].
+/// qkv e o gate pedirem layouts diferentes); `tmp`: parciais do split-K; `kf`/`vf`: K e V f16 do chunk por camada
+/// [camada][NKV][T][128] (a gravacao no cache pode esperar o `commit`); `feats`: as saidas das camadas do `hook`,
+/// f32 [T][hook.len()][NE].
 pub struct Pf {
     n: usize,
     tok: DevBuf, pub x: DevBuf, pub xn: DevBuf, pub qkv: DevBuf, pub gate: DevBuf, pub q: DevBuf, pub pre: DevBuf, pub att: DevBuf,
     pub a: DevBuf, pub gu: DevBuf, pub f: DevBuf, kf: DevBuf, vf: DevBuf, y0: DevBuf, y1: DevBuf, tmp: DevBuf,
+    pub feats: Option<DevBuf>,
+    /// parciais do `muse_fa` com as chaves divididas (ate FA_SPLIT_T tokens): o [FA_ZMAX][T][NH][128], (m, l) [FA_ZMAX][T][NH]
+    fa_o: DevBuf, fa_ml: DevBuf,
 }
+/// Ate quantos tokens o `muse_fa` divide as chaves entre blocos, e em quantas fatias no maximo.
+const FA_SPLIT_T: usize = VMAX;
+const FA_ZMAX: usize = 32;
 /// Floats do buffer de split-K do prefill, por token.
 const PF_TMP: usize = 12 * NE;
 
@@ -211,7 +236,7 @@ impl Muse {
         let f = |n: &str| m.function(n).map_err(e);
         let k = K { embed: f("muse_embed")?, norm: f("muse_norm")?, post: f("muse_post")?, qkv: f("muse_qkv")?, attn: f("muse_attn")?,
                     attn_out: f("muse_attn_out")?, softcap: f("muse_softcap")?, argmax: fm.function("argmax_f32").map_err(e)?,
-                    fa: f("muse_fa")?, kv_put: f("muse_kv_put")? };
+                    fa: f("muse_fa")?, fa_merge: f("muse_fa_merge")?, kv_put: f("muse_kv_put")?, feat: f("muse_feat")?, argmax_rows: f("muse_argmax_rows")? };
         let nsp = ctx.max(win).div_ceil(ACH);
         let b = |n: usize| DevBuf::new(n * 4).map_err(e);
         let act = Acts {
@@ -222,10 +247,11 @@ impl Muse {
             tok: b(1)?, pos: b(1)?, amax: b(1)?,
         };
         s.sync().map_err(e)?;
-        let mmq = Mmq::new(dev.attr(king_cuda::ATTR_SM_COUNT).map_err(e)? as usize).map_err(e)?;
+        let nsm = dev.attr(king_cuda::ATTR_SM_COUNT).map_err(e)? as usize;
+        let mmq = Mmq::new(nsm).map_err(e)?;
         let chunk = std::env::var("QR_MUSE_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(512usize).clamp(1, win);
         Ok(Self { hp, ctx, vocab, s, fast: Fast::new().map_err(e)?, _m: m, _fm: fm, k, layers, embd, out_norm, output, act, graph: None,
-                  mmq, pf: None, chunk })
+                  mmq, nsm, fa_split: true, pf: None, chunk, hook: vec![], pending: None, vlog: None })
     }
 
     /// Prefill de `toks` nas posicoes `p0..`, em chunks de ate `self.chunk` tokens (o mmq nos pesos, `muse_fa` na atencao).
@@ -235,26 +261,101 @@ impl Muse {
         if toks.is_empty() { return Err("muse: prefill sem tokens".into()); }
         if p0 + toks.len() > self.ctx { return Err(format!("muse: prefill ate a posicao {} passa do contexto {}", p0 + toks.len(), self.ctx)); }
         if let Some(&t) = toks.iter().find(|&&t| t as usize >= self.vocab) { return Err(format!("muse: token {t} fora do vocabulario {}", self.vocab)); }
-        let n = self.chunk.min(toks.len());
-        if self.pf.as_ref().is_none_or(|p| p.n < n) {
-            self.pf = None;
-            let nf = self.hp.n_ff as usize;
-            let b = |k: usize| DevBuf::new(k * 4).map_err(e);
-            let yb = mmq::y_bytes(nf, n);   // o y das KS fatias do down, uma atras da outra
-            self.pf = Some(Pf {
-                n, tok: b(n)?, x: b(n * NE)?, xn: b(n * NE)?, qkv: b(n * QKV)?, gate: b(n * NH * HD)?, q: b(n * NH * HD)?, pre: b(n * NH * HD)?,
-                att: b(n * NH * HD)?, a: b(n * NE)?, gu: b(n * 2 * nf)?, f: b(KS * n * NE)?, kf: b(NKV * n * HD / 2)?, vf: b(NKV * n * HD / 2)?,
-                y0: DevBuf::new(yb).map_err(e)?, y1: DevBuf::new(yb).map_err(e)?, tmp: b(n * PF_TMP)?,
-            });
-        }
+        self.check_pending()?;
+        self.ensure_pf(self.chunk.min(toks.len()))?;
         for (i, ch) in toks.chunks(self.chunk).enumerate() {
-            self.prefill_chunk(ch, p0 + i * self.chunk, i * self.chunk + ch.len() == toks.len(), &mut tap)?;
+            let last = i * self.chunk + ch.len() == toks.len();
+            self.prefill_chunk(ch, p0 + i * self.chunk, if last { Head::Last } else { Head::None }, false, &mut tap)?;
         }
         self.read_amax()
     }
 
-    /// Um chunk de T tokens nas posicoes p0..p0+T; `last`: e o ultimo, calcula os logits do seu ultimo token.
-    fn prefill_chunk(&self, toks: &[u32], p0: usize, last: bool, tap: &mut Option<&mut dyn FnMut(usize, &Muse) -> Res<()>>) -> Res<()> {
+    /// Liga a captura das features do drafter: a entrada das camadas `target_layers` (a saida da camada anterior), em
+    /// `Pf::feats` a cada `prefill` / `verify`, f32 [T][len][NE]. Vazio desliga.
+    pub fn set_hook(&mut self, target_layers: &[usize]) -> Res<()> {
+        if let Some(&l) = target_layers.iter().find(|&&l| l == 0 || l > self.layers.len()) {
+            return Err(format!("muse: camada de gancho {l} fora de 1..={}", self.layers.len()));
+        }
+        self.hook = target_layers.iter().map(|&l| l - 1).collect();
+        self.pf = None;
+        Ok(())
+    }
+
+    /// Ponteiro das features do ultimo chunk (`set_hook`), f32 [T][n_hook][NE].
+    pub fn feats(&self) -> Option<u64> { self.pf.as_ref().and_then(|p| p.feats.as_ref()).map(|b| b.ptr) }
+
+    fn ensure_pf(&mut self, n: usize) -> Res<()> {
+        if self.pf.as_ref().is_some_and(|p| p.n >= n) { return Ok(()); }
+        self.pf = None;
+        let (nf, nl) = (self.hp.n_ff as usize, self.layers.len());
+        let b = |k: usize| DevBuf::new(k * 4).map_err(e);
+        // o y das KS fatias do down, uma atras da outra (no mm_few, ate FEW_MAX_COLS linhas, o layout e outro)
+        let yb = mmq::y_bytes(nf, n).max(KS * mmq::few_y_bytes(nf / KS, n.min(mmq::FEW_MAX_COLS)));
+        let feats = if self.hook.is_empty() { None } else { Some(b(n * self.hook.len() * NE)?) };
+        self.pf = Some(Pf {
+            n, tok: b(n)?, x: b(n * NE)?, xn: b(n * NE)?, qkv: b(n * QKV)?, gate: b(n * NH * HD)?, q: b(n * NH * HD)?, pre: b(n * NH * HD)?,
+            att: b(n * NH * HD)?, a: b(n * NE)?, gu: b(n * 2 * nf)?, f: b(KS * n * NE)?,
+            kf: b(nl * NKV * n * HD / 2)?, vf: b(nl * NKV * n * HD / 2)?,
+            y0: DevBuf::new(yb).map_err(e)?, y1: DevBuf::new(yb).map_err(e)?, tmp: b(n * PF_TMP)?, feats,
+            fa_o: b(FA_ZMAX * FA_SPLIT_T * NH * HD)?, fa_ml: b(FA_ZMAX * FA_SPLIT_T * NH * 2)?,
+        });
+        Ok(())
+    }
+
+    fn check_pending(&self) -> Res<()> {
+        match self.pending {
+            Some((p0, t)) => Err(format!("muse: verificacao em {p0} (+{t}) sem commit")),
+            None => Ok(()),
+        }
+    }
+
+    /// Verificacao de um bloco do especulativo: `toks` (ate [`VMAX`]) nas posicoes p0.. contra o cache das posicoes
+    /// < p0, sem gravar o K/V do bloco (no anel da SWA as linhas rejeitadas apagariam celulas que ainda valem). Devolve
+    /// o argmax de cada linha; os logits (com logit_scale e softcap) ficam em [`Muse::verify_logits`]. Antes de outra
+    /// chamada que mexa no cache, `commit(n)` grava as n primeiras linhas (as aceitas).
+    pub fn verify(&mut self, toks: &[u32], p0: usize) -> Res<Vec<u32>> {
+        self.check_pending()?;
+        let t = toks.len();
+        if t == 0 || t > VMAX { return Err(format!("muse: verify de {t} linhas (1..={VMAX})")); }
+        if p0 + t > self.ctx { return Err(format!("muse: verify ate a posicao {} passa do contexto {}", p0 + t, self.ctx)); }
+        if let Some(&x) = toks.iter().find(|&&x| x as usize >= self.vocab) { return Err(format!("muse: token {x} fora do vocabulario {}", self.vocab)); }
+        self.ensure_pf(t)?;
+        if self.vlog.is_none() {
+            self.vlog = Some((DevBuf::new(VMAX * self.vocab * 4).map_err(e)?, DevBuf::new(VMAX * 4).map_err(e)?));
+        }
+        self.prefill_chunk(toks, p0, Head::All, true, &mut None)?;
+        self.pending = Some((p0, t));
+        let mut ids = vec![0i32; t];
+        self.s.copy_dtoh_raw(&mut ids, self.vlog.as_ref().unwrap().1.ptr).map_err(e)?;
+        self.s.sync().map_err(e)?;
+        Ok(ids.into_iter().map(|x| x as u32).collect())
+    }
+
+    /// Logits do ultimo `verify`, [T][vocab] no dispositivo.
+    pub fn verify_logits(&self) -> Option<u64> { self.vlog.as_ref().map(|v| v.0.ptr) }
+
+    /// Grava no cache o K/V das `n` primeiras linhas do ultimo `verify` (0 = descarta todas).
+    pub fn commit(&mut self, n: usize) -> Res<()> {
+        let (p0, t) = self.pending.take().ok_or("muse: commit sem verify")?;
+        if n > t { return Err(format!("muse: commit de {n} linhas, o verify teve {t}")); }
+        if n > 0 { self.kv_put_all(p0, t, n)?; }
+        Ok(())
+    }
+
+    /// K/V das `n` primeiras das `t` linhas do chunk (scratch por camada) no cache, posicoes p0..p0+n.
+    fn kv_put_all(&self, p0: usize, t: usize, n: usize) -> Res<()> {
+        let pf = self.pf.as_ref().unwrap();
+        for (il, l) in self.layers.iter().enumerate() {
+            let off = (il * NKV * t * HD * 2) as u64;
+            let (mut kf, mut vf, mut t_, mut p0_, mut kc, mut vc, mut cells) = (pf.kf.ptr + off, pf.vf.ptr + off, t as i32, p0 as u32, l.kc.ptr, l.vc.ptr, l.cells as u32);
+            self.go(self.k.kv_put, (n as u32, NKV as u32), 32, &mut [arg!(kf), arg!(vf), arg!(t_), arg!(p0_), arg!(kc), arg!(vc), arg!(cells)])?;
+        }
+        Ok(())
+    }
+
+    /// Um chunk de T tokens nas posicoes p0..p0+T; `head`: logits de nenhuma linha, da ultima (em `act.logits`, argmax em
+    /// `act.amax`) ou de todas (em `vlog`); `defer`: o K/V do chunk fica no scratch ate o `commit`.
+    fn prefill_chunk(&self, toks: &[u32], p0: usize, head: Head, defer: bool, tap: &mut Option<&mut dyn FnMut(usize, &Muse) -> Res<()>>) -> Res<()> {
         let pf = self.pf.as_ref().unwrap();
         let tn = toks.len();
         let nf = self.hp.n_ff as usize;
@@ -270,41 +371,96 @@ impl Muse {
         // split-K sem reduce: as parciais ([S][T][linhas], em tmp ou tmp2) vao somadas no kernel seguinte
         let (tmp, tmp2) = ((pf.tmp.ptr, tn * PF_TMP / 2), (pf.tmp.ptr + (tn * PF_TMP / 2 * 4) as u64, tn * PF_TMP / 2));
         // y = x quantizado (k valores por linha de ldx) para o layout de `ty`, em `y`
-        let quant = |ty: GgmlType, x: u64, ldx: usize, k: usize, sw: usize, y: u64| self.mmq.quant(&self.s, ty, x, ldx, k, tn, tn, y, None, sw).map_err(e);
-        let mm = |w: &Mat, cols: usize, y: &DevBuf, dst: &DevBuf, tmp: (u64, usize)| {
+        // poucas linhas (verify, chunk curto): mm_few (`mul_mat_q_few`), sem split-K, com o y no layout dele
+        let few_on = std::env::var("QR_MUSE_FEW").map_or(true, |v| v != "0");
+        let few = |w: &Mat, cols: usize| few_on && self.mmq.few_ok(w.ty, w.rows, cols, tn);
+        let quant = |w: &Mat, x: u64, ldx: usize, k: usize, sw: usize, y: u64| if few(w, k) {
+            self.mmq.quant_few(&self.s, w.ty, x, ldx, k, tn, y, sw).map_err(e)
+        } else {
+            self.mmq.quant(&self.s, w.ty, x, ldx, k, tn, tn, y, None, sw).map_err(e)
+        };
+        // devolve (parciais, quantas): no mm_few a saida pronta em dst
+        let mm = |w: &Mat, cols: usize, y: &DevBuf, dst: &DevBuf, tmp: (u64, usize)| if few(w, cols) {
+            self.mmq.mm_few(&self.s, w.ty, w.buf.ptr, w.rows, cols, y.ptr, tn, dst.ptr, w.rows).map_err(e).map(|_| (dst.ptr, 1))
+        } else {
             self.mmq.mm_parts(&self.s, w.ty, w.buf.ptr, w.rows, cols, y.ptr, tn, dst.ptr, w.rows, tmp, 8).map_err(e)
         };
         let scale = 1.0 / (HD as f32).sqrt();
         for (il, l) in self.layers.iter().enumerate() {
-            quant(l.qkv.ty, pf.xn.ptr, NE, NE, 0, pf.y0.ptr)?;
+            quant(&l.qkv, pf.xn.ptr, NE, NE, 0, pf.y0.ptr)?;
             let (mut qkv, np) = mm(&l.qkv, NE, &pf.y0, &pf.qkv, tmp)?;
-            let yg = if mmq::ds4(l.gate.ty) == mmq::ds4(l.qkv.ty) { &pf.y0 } else { quant(l.gate.ty, pf.xn.ptr, NE, NE, 0, pf.y1.ptr)?; &pf.y1 };
+            let same = mmq::ds4(l.gate.ty) == mmq::ds4(l.qkv.ty) && few(&l.gate, NE) == few(&l.qkv, NE);
+            let yg = if same { &pf.y0 } else { quant(&l.gate, pf.xn.ptr, NE, NE, 0, pf.y1.ptr)?; &pf.y1 };
             let (mut gate, gn) = mm(&l.gate, NE, yg, &pf.gate, tmp2)?;
             let (mut qn, mut kn, mut p0_, mut rope, mut base) = (l.qn.ptr, l.kn.ptr, p0 as u32, l.swa as i32, self.hp.rope_freq_base_swa);
-            let (mut kf, mut vf, mut tcells, mut q, mut pst, mut np_) = (pf.kf.ptr, pf.vf.ptr, tn as u32, pf.q.ptr, (tn * QKV) as u32, np as i32);
+            let kvo = (il * NKV * tn * HD * 2) as u64;
+            let (mut kf, mut vf, mut tcells, mut q, mut pst, mut np_) = (pf.kf.ptr + kvo, pf.vf.ptr + kvo, tn as u32, pf.q.ptr, (tn * QKV) as u32, np as i32);
             self.go(self.k.qkv, ((NH + 2 * NKV) as u32, tn as u32), HD as u32,
                     &mut [arg!(qkv), arg!(np_), arg!(pst), arg!(qn), arg!(kn), arg!(nul), arg!(p0_), arg!(rope), arg!(base), arg!(eps_), arg!(kf), arg!(vf), arg!(tcells), arg!(q)])?;
             let (mut t_, mut kc, mut vc, mut cells, mut p0i, mut sc) = (tn as i32, l.kc.ptr, l.vc.ptr, l.cells as u32, p0 as i32, scale);
             let (mut att, mut pre, mut gn_, mut gst) = (pf.att.ptr, if tap.is_some() { pf.pre.ptr } else { 0 }, gn as i32, (tn * NH * HD) as u32);
-            self.go(self.k.fa, (NKV as u32, tn.div_ceil(FB_W) as u32), (FB_W * 32) as u32,
-                    &mut [arg!(q), arg!(kf), arg!(vf), arg!(t_), arg!(kc), arg!(vc), arg!(cells), arg!(p0i), arg!(sc), arg!(gate), arg!(gn_), arg!(gst), arg!(att), arg!(pre)])?;
-            self.go(self.k.kv_put, (tn as u32, NKV as u32), 32, &mut [arg!(kf), arg!(vf), arg!(t_), arg!(p0_), arg!(kc), arg!(vc), arg!(cells)])?;
-            quant(l.o.ty, pf.att.ptr, NH * HD, NH * HD, 0, pf.y0.ptr)?;
+            // poucos tokens: as chaves em nz fatias (~2 blocos por SM, >= 2 tiles de 16 chaves cada) e o merge
+            let base = NKV * tn.div_ceil(FB_W);
+            let keys = (p0 + tn).min(l.cells + tn);
+            let nz = if tn <= FA_SPLIT_T && self.fa_split { (2 * self.nsm).div_ceil(base).min(keys / 32).clamp(1, FA_ZMAX) } else { 1 };
+            let (mut nz_, mut po, mut pml) = (nz as i32, pf.fa_o.ptr, pf.fa_ml.ptr);
+            let cfg = Launch { grid: (NKV as u32, tn.div_ceil(FB_W) as u32, nz as u32), block: ((FB_W * 32) as u32, 1, 1), smem: 0 };
+            // SAFETY: muse_fa(q, kf, vf, T, kc, vc, cells, p0, scale, gate, gn, gst, out, pre, nsplit, po, pml) de muse.cu.
+            unsafe { self.s.launch(self.k.fa, cfg, &mut [arg!(q), arg!(kf), arg!(vf), arg!(t_), arg!(kc), arg!(vc), arg!(cells), arg!(p0i), arg!(sc),
+                                                       arg!(gate), arg!(gn_), arg!(gst), arg!(att), arg!(pre), arg!(nz_), arg!(po), arg!(pml)]) }.map_err(e)?;
+            if nz > 1 {
+                self.go(self.k.fa_merge, (tn as u32, NH as u32), HD as u32,
+                        &mut [arg!(po), arg!(pml), arg!(nz_), arg!(t_), arg!(gate), arg!(gn_), arg!(gst), arg!(att), arg!(pre)])?;
+            }
+            if !defer { self.go(self.k.kv_put, (tn as u32, NKV as u32), 32, &mut [arg!(kf), arg!(vf), arg!(t_), arg!(p0_), arg!(kc), arg!(vc), arg!(cells)])?; }
+            quant(&l.o, pf.att.ptr, NH * HD, NH * HD, 0, pf.y0.ptr)?;
             let (mut av, na) = mm(&l.o, NH * HD, &pf.y0, &pf.a, tmp)?;
             let (mut na_, mut ast, mut wp, mut wn) = (na as i32, (tn * NE) as i32, l.post_attn.ptr, l.ffn_norm.ptr);
             self.go(self.k.post, (tn as u32, 1), 1024, &mut [arg!(av), arg!(na_), arg!(ast), arg!(wp), arg!(epp_), arg!(x), arg!(wn), arg!(eps_), arg!(xn), arg!(nul)])?;
-            quant(l.gu.ty, pf.xn.ptr, NE, NE, 0, pf.y0.ptr)?;
-            self.mmq.mm(&self.s, l.gu.ty, l.gu.buf.ptr, l.gu.rows, NE, pf.y0.ptr, tn, pf.gu.ptr, 2 * nf, 0, (0, 0)).map_err(e)?;
+            quant(&l.gu, pf.xn.ptr, NE, NE, 0, pf.y0.ptr)?;
+            if few(&l.gu, NE) {
+                self.mmq.mm_few(&self.s, l.gu.ty, l.gu.buf.ptr, l.gu.rows, NE, pf.y0.ptr, tn, pf.gu.ptr, 2 * nf).map_err(e)?;
+            } else {
+                self.mmq.mm(&self.s, l.gu.ty, l.gu.buf.ptr, l.gu.rows, NE, pf.y0.ptr, tn, pf.gu.ptr, 2 * nf, 0, (0, 0)).map_err(e)?;
+            }
             // down: as KS matrizes NE x fc do repack do decode numa launch (swiglu na quantizacao, os y um atras do outro);
             // as KS saidas em f[j] somam no post
-            for j in 0..KS { quant(l.down.ty, pf.gu.ptr + (j * 2 * fc * 4) as u64, 2 * nf, fc, fc, pf.y0.ptr + (j * fc / 128 * tn * 144) as u64)?; }
-            self.mmq.mm_batch(&self.s, l.down.ty, l.down.buf.ptr, ff::packed_len(l.down.ty, NE, fc), KS, NE, fc, pf.y0.ptr, tn, pf.f.ptr, NE).map_err(e)?;
+            let mb = ff::packed_len(l.down.ty, NE, fc);
+            if few_on && self.mmq.few_ok(l.down.ty, NE, fc, tn) {
+                for j in 0..KS { quant(&l.down, pf.gu.ptr + (j * 2 * fc * 4) as u64, 2 * nf, fc, fc, pf.y0.ptr + (j * mmq::few_y_bytes(fc, tn)) as u64)?; }
+                self.mmq.mm_few_batch(&self.s, l.down.ty, l.down.buf.ptr, mb, KS, NE, fc, pf.y0.ptr, tn, pf.f.ptr, NE).map_err(e)?;
+            } else {
+                for j in 0..KS { quant(&l.down, pf.gu.ptr + (j * 2 * fc * 4) as u64, 2 * nf, fc, fc, pf.y0.ptr + (j * fc / 128 * tn * 144) as u64)?; }
+                self.mmq.mm_batch(&self.s, l.down.ty, l.down.buf.ptr, mb, KS, NE, fc, pf.y0.ptr, tn, pf.f.ptr, NE).map_err(e)?;
+            }
             let next = self.layers.get(il + 1).map_or(self.out_norm.ptr, |n| n.attn_norm.ptr);
             let (mut fv, mut ks, mut ast, mut wp, mut wn) = (pf.f.ptr, KS as i32, (tn * NE) as i32, l.post_ffw.ptr, next);
             self.go(self.k.post, (tn as u32, 1), 1024, &mut [arg!(fv), arg!(ks), arg!(ast), arg!(wp), arg!(epp_), arg!(x), arg!(wn), arg!(eps_), arg!(xn), arg!(nul)])?;
+            if let Some(j) = self.hook.iter().position(|&h| h == il) {
+                let (mut j_, mut nh, mut fe) = (j as i32, self.hook.len() as i32, pf.feats.as_ref().unwrap().ptr);
+                self.go(self.k.feat, (tn as u32, 1), 256, &mut [arg!(x), arg!(j_), arg!(nh), arg!(fe)])?;
+            }
             if let Some(t) = tap.as_mut() { t(il, self)?; }
         }
-        if !last { return Ok(()); }
+        match head {
+            Head::None => return Ok(()),
+            Head::All => {
+                // todas as linhas: xn (ja com output_norm) -> mmq do output -> logit_scale/softcap -> argmax por linha
+                let (lg, am) = self.vlog.as_ref().unwrap();
+                quant(&self.output, pf.xn.ptr, NE, NE, 0, pf.y0.ptr)?;
+                if few(&self.output, NE) {
+                    self.mmq.mm_few(&self.s, self.output.ty, self.output.buf.ptr, self.output.rows, NE, pf.y0.ptr, tn, lg.ptr, self.vocab).map_err(e)?;
+                } else {
+                    self.mmq.mm(&self.s, self.output.ty, self.output.buf.ptr, self.output.rows, NE, pf.y0.ptr, tn, lg.ptr, self.vocab, 0, (0, 0)).map_err(e)?;
+                }
+                let n = tn * self.vocab;
+                let (mut lgp, mut nv, mut ls, mut cap) = (lg.ptr, n as i32, self.hp.logit_scale, self.hp.final_logit_softcapping);
+                self.go(self.k.softcap, (n.div_ceil(256) as u32, 1), 256, &mut [arg!(lgp), arg!(nv), arg!(ls), arg!(cap)])?;
+                let (mut nv, mut amp) = (self.vocab as i32, am.ptr);
+                return self.go(self.k.argmax_rows, (tn as u32, 1), 1024, &mut [arg!(lgp), arg!(nv), arg!(amp)]);
+            }
+            Head::Last => {}
+        }
         // cabeca so no ultimo token: xn (ja com output_norm) -> imagem int8 -> GEMV como no decode
         let a = &self.act;
         self.fast.quant_x(&self.s, pf.xn.ptr + ((tn - 1) * NE * 4) as u64, NE, false, NE, 1, a.xa.ptr).map_err(e)?;
@@ -387,6 +543,7 @@ impl Muse {
 
     /// Um token na posicao `pos` sem graph, com `tap` por camada; devolve o argmax dos logits.
     pub fn step_eager(&self, tok: u32, pos: usize, tap: Option<&mut dyn FnMut(usize, &Muse) -> Res<()>>) -> Res<u32> {
+        self.check_pending()?;
         self.set_input(tok, pos)?;
         self.enqueue(tap)?;
         self.read_amax()
@@ -395,6 +552,7 @@ impl Muse {
     /// Um token na posicao `pos` pelo CUDA graph (gravado na primeira chamada); devolve o argmax. Os logits ficam em
     /// `act.logits`.
     pub fn step(&mut self, tok: u32, pos: usize) -> Res<u32> {
+        self.check_pending()?;
         if self.graph.is_none() {
             self.s.sync().map_err(e)?;
             self.s.begin_capture().map_err(e)?;
@@ -410,6 +568,13 @@ impl Muse {
 
     /// Le `n` f32 de um buffer de ativacao (sincroniza).
     pub fn read(&self, b: &DevBuf, n: usize) -> Res<Vec<f32>> { download(&self.s, b, n).map_err(e) }
+    /// Le `n` f32 de um ponteiro de dispositivo (sincroniza).
+    pub fn read_raw(&self, p: u64, n: usize) -> Res<Vec<f32>> {
+        let mut v = vec![0f32; n];
+        self.s.copy_dtoh_raw(&mut v, p).map_err(e)?;
+        self.s.sync().map_err(e)?;
+        Ok(v)
+    }
 }
 
 #[cfg(test)]
@@ -532,6 +697,135 @@ mod tests {
         eprintln!("step_0 depois do prefill: cos {cos:.6}");
         assert_eq!(t0, gid[1]);
         assert!(cos > 0.999, "passo 0 depois do prefill: cos {cos}");
+    }
+
+    /// Verificacao de um bloco de 16 contra o decode token a token: argmax e logits de cada linha, e o decode segue certo
+    /// depois de um `commit` parcial. As features do gancho do prefill contra o l_out do llama.cpp.
+    #[test]
+    fn verify_matches_decode() {
+        let Some(path) = test_model() else { return };
+        let Some(dir) = crate::golden_dir("muse64") else { eprintln!("SKIP: sem golden muse64"); return };
+        let meta = std::fs::read_to_string(format!("{dir}/meta.json")).unwrap();
+        let ids = id_list(&meta, "prompt_ids");
+        let n = ids.len();
+        let dev = Device::new().unwrap();
+        let g = Gguf::open(&path).unwrap();
+        let mut m = Muse::load(&g, &dev, 4096).unwrap();
+        let hook = [2usize, 14, 26, 38, 50];
+        m.set_hook(&hook).unwrap();
+        let first = m.prefill(&ids, 0, None).unwrap();
+        let fe = m.read_raw(m.feats().unwrap(), n * hook.len() * NE).unwrap();
+        for (j, &l) in hook.iter().enumerate() {
+            let want = golden("step_prompt", &format!("l_out-{}", l - 1)).unwrap();
+            let got: Vec<f32> = (0..n).flat_map(|t| fe[(t * hook.len() + j) * NE..][..NE].to_vec()).collect();
+            let (mx, cos) = compare(&got, &want.data);
+            eprintln!("gancho camada {l}: max-abs {mx:.3e} cos {cos:.6}");
+            assert!(cos > 0.999, "features da camada {l}: cos {cos}");
+        }
+        // decode: 16 tokens e os logits de cada passo
+        let (mut d, mut dl) = (vec![], vec![]);
+        let mut tok = first;
+        for i in 0..VMAX {
+            tok = m.step(tok, n + i).unwrap();
+            d.push(tok);
+            dl.push(m.read(&m.act.logits, m.vocab).unwrap());
+        }
+        // o mesmo bloco pela verificacao, num cache refeito pelo prefill
+        m.prefill(&ids, 0, None).unwrap();
+        let block: Vec<u32> = std::iter::once(first).chain(d[..VMAX - 1].iter().copied()).collect();
+        let t0 = std::time::Instant::now();
+        let r = m.verify(&block, n).unwrap();
+        let tv = t0.elapsed().as_secs_f64() * 1e3;
+        let vl = m.read_raw(m.verify_logits().unwrap(), VMAX * m.vocab).unwrap();
+        let mut worst = 1.0f64;
+        for i in 0..VMAX {
+            let (_, cos) = compare(&vl[i * m.vocab..(i + 1) * m.vocab], &dl[i]);
+            worst = worst.min(cos);
+        }
+        eprintln!("verify de {VMAX}: {tv:.1} ms; argmax {:?} vs decode {:?}; pior cos dos logits {worst:.6}", r, d);
+        // argmax diferente so em empate: margem no decode entre os dois menor que 0,1
+        for i in (0..VMAX).filter(|&i| r[i] != d[i]) {
+            let (a, b) = (dl[i][d[i] as usize], dl[i][r[i] as usize]);
+            let (va, vb) = (vl[i * m.vocab + d[i] as usize], vl[i * m.vocab + r[i] as usize]);
+            eprintln!("linha {i}: decode {}={a:.4} {}={b:.4}; verify {va:.4} {vb:.4}", d[i], r[i]);
+            assert!(a - b < 0.1, "linha {i}: argmax {} vs decode {} com margem {}", r[i], d[i], a - b);
+        }
+        assert!(worst > 0.999, "logits da verificacao: cos {worst}");
+        assert!(m.step(1, n).is_err(), "decode com verify pendente");
+        // aceita 5 (a ancora e 4 do bloco): o decode segue de n + 5 com d[4]
+        m.commit(5).unwrap();
+        let t5 = m.step(d[4], n + 5).unwrap();
+        let (_, cos) = compare(&m.read(&m.act.logits, m.vocab).unwrap(), &dl[5]);
+        eprintln!("decode depois do commit(5): {t5} vs {}, cos {cos:.6}", d[5]);
+        assert_eq!(t5, d[5]);
+        assert!(cos > 0.9999, "decode depois do commit: cos {cos}");
+        // tempo de verificacao em regime (media de 5)
+        let t0 = std::time::Instant::now();
+        for _ in 0..5 { m.verify(&block, n + 6).unwrap(); m.commit(0).unwrap(); }
+        eprintln!("verify de {VMAX} em regime: {:.2} ms", t0.elapsed().as_secs_f64() * 1e3 / 5.0);
+    }
+
+    /// Verify depois da janela SWA (2300 tokens, o anel ja deu a volta; as chaves divididas em muitas fatias no `muse_fa`)
+    /// contra o decode das mesmas posicoes.
+    #[test]
+    fn verify_matches_decode_long() {
+        let Some(path) = test_model() else { return };
+        let Some(dir) = crate::golden_dir("muse64") else { eprintln!("SKIP: sem golden muse64"); return };
+        let meta = std::fs::read_to_string(format!("{dir}/meta.json")).unwrap();
+        let ids: Vec<u32> = id_list(&meta, "prompt_ids").into_iter().cycle().take(2300).collect();
+        let n = ids.len();
+        let dev = Device::new().unwrap();
+        let g = Gguf::open(&path).unwrap();
+        let mut m = Muse::load(&g, &dev, 4096).unwrap();
+        let mut tok = m.prefill(&ids, 0, None).unwrap();
+        let first = tok;
+        let (mut d, mut dl) = (vec![], vec![]);
+        for i in 0..VMAX {
+            tok = m.step(tok, n + i).unwrap();
+            d.push(tok);
+            dl.push(m.read(&m.act.logits, m.vocab).unwrap());
+        }
+        m.prefill(&ids, 0, None).unwrap();
+        let block: Vec<u32> = std::iter::once(first).chain(d[..VMAX - 1].iter().copied()).collect();
+        let mut run = |split: bool| {
+            m.fa_split = split;
+            let r = m.verify(&block, n).unwrap();
+            let vl = m.read_raw(m.verify_logits().unwrap(), VMAX * m.vocab).unwrap();
+            m.commit(0).unwrap();
+            (r, vl)
+        };
+        let (r1, v1) = run(false);
+        let (r, vl) = run(true);
+        let (mx, cos) = compare(&vl, &v1);
+        eprintln!("verify com split vs sem: max-abs {mx:.3e} cos {cos:.7}; argmax {:?} vs {:?}", r, r1);
+        // a saida da atencao com e sem split na mesma entrada: o bloco pelo prefill com tap, nas camadas 0 (SWA) e 3 (a
+        // primeira global). O prefill grava o bloco no anel por cima de celulas que a outra passada le: cache refeito antes.
+        let mut atts: Vec<Vec<Vec<f32>>> = vec![];
+        for split in [false, true] {
+            m.prefill(&ids, 0, None).unwrap();
+            m.fa_split = split;
+            let mut a = vec![];
+            let mut tap = |il: usize, mm: &Muse| -> Res<()> {
+                if il == 0 || il == 3 { a.push(mm.read(&mm.pf.as_ref().unwrap().att, VMAX * NH * HD)?); }
+                Ok(())
+            };
+            m.prefill(&block, n, Some(&mut tap)).unwrap();
+            atts.push(a);
+        }
+        for (j, il) in [0, 3].iter().enumerate() {
+            let (mx, cos) = compare(&atts[1][j], &atts[0][j]);
+            eprintln!("atencao da camada {il} com split vs sem: max-abs {mx:.3e} cos {cos:.8}");
+            // a camada 0 tem a mesma entrada; a 3 ja herda o arredondamento das anteriores
+            assert!(cos > if *il == 0 { 0.999999 } else { 0.9999 }, "split na camada {il}: cos {cos}");
+        }
+        // contra o decode: este texto repetido e sensivel (o prefill do F3 da 0,9983 aqui), limite mais largo
+        for i in 0..VMAX {
+            let (_, cos) = compare(&vl[i * m.vocab..(i + 1) * m.vocab], &dl[i]);
+            let gap = dl[i][d[i] as usize] - dl[i][r[i] as usize];
+            eprintln!("linha {i}: verify {} decode {} cos {cos:.6}", r[i], d[i]);
+            assert!(cos > 0.995, "linha {i}: cos {cos}");
+            assert!(r[i] == d[i] || gap < 0.5, "linha {i}: argmax {} vs decode {} com margem {gap}", r[i], d[i]);
+        }
     }
 
     /// Prompt longo (`golden/muse-long`: o do muse64 repetido 47 vezes, 2586 tokens, passa da janela SWA de 2048) pelo

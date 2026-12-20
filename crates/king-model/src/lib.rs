@@ -17,6 +17,8 @@ pub mod spec_df;
 pub mod vision;
 pub mod v0e;
 pub mod muse;
+pub mod muse_df;
+pub mod muse_spec;
 
 use king_cuda::{DevBuf, Stream};
 

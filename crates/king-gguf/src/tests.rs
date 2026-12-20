@@ -233,3 +233,41 @@ fn hparams_defaults_and_required() {
     kv[0].1 = Value::Str("llama".into());
     assert!(Qwen4Hparams::from_metadata(&meta(kv)).is_err());
 }
+
+fn muse_kv() -> Vec<(&'static str, Value)> {
+    let u = |k: &'static str, v: u32| (k, Value::U32(v));
+    let f = |k: &'static str, v: f32| (k, Value::F32(v));
+    vec![
+        ("general.architecture", Value::Str("muse-glimmer".into())),
+        u("muse-glimmer.block_count", 8), u("muse-glimmer.context_length", 4096), u("muse-glimmer.embedding_length", 64),
+        u("muse-glimmer.feed_forward_length", 128), u("muse-glimmer.attention.head_count", 4),
+        u("muse-glimmer.attention.head_count_kv", 2), u("muse-glimmer.attention.key_length", 16),
+        u("muse-glimmer.attention.value_length", 16), f("muse-glimmer.attention.layer_norm_rms_epsilon", 1e-5),
+        f("muse-glimmer.rope.freq_base", 5e5), u("muse-glimmer.attention.sliding_window", 32),
+        f("muse-glimmer.logit_scale", 0.2),
+    ]
+}
+
+#[test]
+fn muse_hparams_defaults_and_checks() {
+    let h = MuseHparams::from_metadata(&meta(muse_kv())).unwrap();
+    assert_eq!(h.swa_layers, [true, true, true, false, true, true, true, false]);
+    assert_eq!((h.n_swa(), h.rope_freq_base_swa, h.final_logit_softcapping), (6, 5e5, 0.0));
+    assert_eq!(h.defaulted.len(), 3);
+
+    let mut kv = muse_kv();
+    kv.push(("muse-glimmer.attention.sliding_window_pattern", Value::Arr(vec![Value::Bool(true); 7])));
+    assert!(MuseHparams::from_metadata(&meta(kv)).is_err(), "pattern com tamanho errado");
+
+    let mut kv = muse_kv();
+    kv.retain(|(k, _)| *k != "muse-glimmer.logit_scale");
+    assert!(MuseHparams::from_metadata(&meta(kv)).unwrap_err().0.contains("logit_scale"));
+
+    let mut kv = muse_kv();
+    kv[6].1 = Value::U32(3); // head_count_kv 3 nao divide 4
+    assert!(MuseHparams::from_metadata(&meta(kv)).is_err());
+
+    let mut kv = muse_kv();
+    kv[0].1 = Value::Str("qwen4exp".into());
+    assert!(MuseHparams::from_metadata(&meta(kv)).is_err());
+}

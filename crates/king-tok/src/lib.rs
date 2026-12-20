@@ -1,4 +1,5 @@
-//! Tokenizer do Qwen4 (GGUF `tokenizer.ggml.model = gpt2`, `pre = qwen4`), identico ao llama.cpp.
+//! Tokenizer do Qwen4 (GGUF `tokenizer.ggml.model = gpt2`, `pre = qwen4`), identico ao llama.cpp; e o do Muse Glimmer
+//! (`pre = inkling2`, [`Tokenizer::for_pre`]), igual ao tokenizer.json (o llama.cpp diverge em dois casos: tests/muse.rs).
 //!
 //! Pre-tokenizer: regex `LLAMA_VOCAB_PRE_TYPE_QWEN35` de `src/llama-vocab.cpp`; BPE byte-level
 //! GPT-2; `qwen4` liga `ignore_merges` (palavra inteira que ja e token nao passa pelos merges).
@@ -22,6 +23,10 @@ const TYPE_USER_DEFINED: i32 = 4;
 /// Copia de `LLAMA_VOCAB_PRE_TYPE_QWEN35` (llama-vocab.cpp).
 const PRE_REGEX: &str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
+/// `pre = inkling2` (Muse Glimmer): o regex do GPT-4o como no tokenizer.json (`LLAMA_VOCAB_PRE_TYPE_GPT4O` do llama.cpp),
+/// com `ignore_merges`. Sem BOS automatico: o template poe o `<|begin_of_text|>`.
+const PRE_INKLING2: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
 pub struct Tokenizer {
     tokens: Vec<String>,
     types: Vec<i32>,
@@ -40,12 +45,14 @@ pub struct Tokenizer {
 pub enum Error {
     Regex(String),
     Mismatch(&'static str),
+    Pre(String),
 }
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Error::Regex(e) => write!(f, "regex: {e}"),
             Error::Mismatch(e) => write!(f, "{e}"),
+            Error::Pre(p) => write!(f, "tokenizer.ggml.pre '{p}' nao suportado (qwen4, inkling2)"),
         }
     }
 }
@@ -73,6 +80,15 @@ impl Tokenizer {
     /// `ignore_merges` = true para `pre = qwen4`.
     pub fn new(tokens: Vec<String>, merges: Vec<String>, token_types: Vec<i32>) -> Result<Self, Error> {
         Self::with_pre(tokens, merges, token_types, PRE_REGEX, true)
+    }
+
+    /// Pelo `tokenizer.ggml.pre` do GGUF: `qwen4` ou `inkling2`; outro valor e erro (regex errado tokeniza calado).
+    pub fn for_pre(pre: &str, tokens: Vec<String>, merges: Vec<String>, token_types: Vec<i32>) -> Result<Self, Error> {
+        match pre {
+            "qwen4" => Self::new(tokens, merges, token_types),
+            "inkling2" => Self::with_pre(tokens, merges, token_types, PRE_INKLING2, true),
+            _ => Err(Error::Pre(pre.to_string())),
+        }
     }
 
     /// Outro BPE byte-level do mesmo jeito, com o seu regex de pre-tokenizador e `ignore_merges` (o do Libra-TTS na voz).

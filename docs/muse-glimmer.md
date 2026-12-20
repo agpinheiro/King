@@ -1,0 +1,66 @@
+# Muse Glimmer 1.5 30B no King
+
+Segundo modelo do King, ao lado do Qwen4 (que continua o padrão e não muda). GGUF `muse-glimmer` (unsloth
+UD-IQ4_XS, `E:/models/Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf`) e o drafter DFlash2
+(`E:/models/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf`, arch `dflash`).
+
+## Arquitetura (`src/models/muse-glimmer.cpp` do llama.cpp)
+
+- Denso, 52 camadas, largura 6656, SwiGLU 19968, vocabulário 202.048.
+- Atenção: 32 cabeças de query, 2 de KV, dim 128. Camadas `il % 4 != 3` (39) com janela de 2048 e RoPE NeoX
+  θ = 500k; as outras 13 globais, sem RoPE. RMS norm em Q e K por cabeça (o peso do `attn_q_norm` já traz o
+  `qk_scale_factor`), escala `1/sqrt(128)`. Gate: `attn_gate` (de `attn_norm(x)`) → sigmoid × saída da atenção, antes
+  do `attn_output`.
+- Normas: o embedding passa por RMS norm sem peso; `attn_norm` / `ffn_norm` (eps 1e-5) antes, `post_attention_norm` /
+  `post_ffw_norm` depois (eps 1e-8, `MUSE_POST_NORM_EPS`), o `1 + w` já dobrado no peso pela conversão.
+- Cabeça: `output_norm`, `output`, × `logit_scale` (0,19612), softcap `20 tanh(x / 20)`.
+- Tokenizer `pre = inkling2` (o200k, `ignore_merges`), BOS 200000 que o llama.cpp põe sozinho, fim de turno `<|eot|>`
+  (200008), `<|eom|>` (200007) entre mensagens do mesmo papel.
+- Tipos do UD-IQ4_XS: Q4_K, Q5_K, Q6_K, IQ4_XS (`token_embd`) e **IQ3_S** (`attn_gate` de 32 camadas e o FFN das
+  camadas 12–15), que o King ainda não tem. Os tensores vêm com `n_dims = 4` e 1s no fim.
+- Drafter: 5 camadas não causais de janela 2048, 32/8 cabeças, bloco de 16, conv de 2 taps (grupo 16), seletor rank
+  256 top-16; lê a entrada das camadas 2, 14, 26, 38 e 50 do alvo. É a família do DFlash2 do Qwen4 (`dflash/`),
+  maior.
+
+## Régua: llama.cpp na 3090 (2026-12-20, build 8b8de44c2)
+
+`llama-bench -fa 1`: pp512 1.506, pp4096 1.465, **tg128 44,5 t/s** (≈ 683 GB/s sobre 14,3 GiB lidos por token).
+
+`llama-server`, temp 0, 512 tokens, `--spec-type draft-dflash2 --spec-draft-n-max 15`:
+
+| prompt | sem drafter | com DFlash2 | aceitação |
+|---|---:|---:|---:|
+| conversa | 43,5 | 70,7 | 12% |
+| JSON | 43,5 | 154,3 | 33% |
+| prosa | 43,5 | 56,7 | 7% |
+| código | 43,5 | 118,5 | 23% |
+
+Teto do King: ~14,3 GiB por token (sem o `token_embd`) → 56 t/s a 840 GB/s, 49 a 700.
+
+O basalt (`E:\DEV\basalt`) suporta o modelo, mas só em Blackwell (NVFP4, sm_120) e com o pack `.basalt`: serve como
+leitura (atenção de decode dividida por posição, prefill em chunks alinhados a 2048, dialeto do chat em
+`serve/models/museglimmer.py`, tabelas de KLD em `docs/precision/museglimmer.md`).
+
+## Referências (`tools/golden`, sem BOS no arquivo: o llama.cpp põe)
+
+```
+golden.exe dump   -m <muse.gguf> -f muse64.txt     -o ..\..\golden\muse64          -n 4 --dump-steps prompt,0,1
+golden.exe greedy -m <muse.gguf> -f muse-greedy.txt -o ..\..\golden\muse-greedy400 -n 400
+```
+
+## Testes
+
+`KING_MUSE_MODEL=<muse.gguf> KING_MUSE_DRAFT=<dflash.gguf> cargo test -p king-gguf -p king-tok`: hparams e tabela de
+tensores contra o gguf-py; tokenizer contra `llama-tokenize --ids --no-bos` (`tests/fixtures/muse/`), com duas
+divergências do llama.cpp documentadas em `crates/king-tok/tests/muse.rs`.
+
+## Fases
+
+- [x] F0 referência: llama.cpp medido, goldens, fixtures do tokenizer.
+- [x] F1 carga: `MuseHparams` / `DflashHparams`, tokenizer `inkling2` (`Tokenizer::for_pre`).
+- [ ] F2 decode em CUDA graph: GEMV existentes + IQ3_S, QK-norm+RoPE, atenção com gate (anel de janela e global),
+  cabeça com softcap; comparar com `golden/muse64`.
+- [ ] F3 prefill em chunks (mmq + flash attention), alinhado à janela.
+- [ ] F4 DFlash2 parametrizado (dimensões do Muse), verificação de 16 linhas, `spec.rs`.
+- [ ] F5 `king-server` escolhe o caminho por `general.architecture`; template e parser `<atem:...>`.
+- [ ] F6 megakernel para o denso, depois de F2–F5 medidos.

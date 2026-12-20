@@ -1,10 +1,10 @@
-//! GGUF v3 reader: metadata, tensor table, mmap'd (possibly split) tensor data, qwen4exp hparams.
+//! GGUF v3 reader: metadata, tensor table, mmap'd (possibly split) tensor data, qwen4exp / muse-glimmer / dflash hparams.
 //! Every offset and length read from the file is checked against the file size.
 
 macro_rules! err { ($($t:tt)*) => { Error(format!($($t)*)) } }
 
 mod hparams;
-pub use hparams::Qwen4Hparams;
+pub use hparams::{DflashHparams, MuseHparams, Qwen4Hparams, MUSE_POST_NORM_EPS};
 pub mod write;
 
 use std::collections::HashMap;
@@ -479,6 +479,14 @@ impl Gguf {
 
     pub fn hparams(&self) -> Result<Qwen4Hparams> {
         Qwen4Hparams::from_metadata(&self.meta)
+    }
+
+    pub fn muse_hparams(&self) -> Result<MuseHparams> {
+        MuseHparams::from_metadata(&self.meta)
+    }
+
+    pub fn dflash_hparams(&self) -> Result<DflashHparams> {
+        DflashHparams::from_metadata(&self.meta)
     }
 }
 

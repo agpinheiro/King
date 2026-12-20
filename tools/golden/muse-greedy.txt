@@ -1,0 +1,5 @@
+<|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs
+
+Knowledge cutoff: 2026-02-28.
+
+Reasoning strength: 8.<|eot|><|start|>user<|message|>Write a detailed explanation of how a hash map works, including collision handling, resizing and complexity, with a short Python example.<|eot|><|start|>assistant to=user<|message|>

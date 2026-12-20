@@ -1,0 +1,9 @@
+<|begin_of_text|><|start|>system<|message|>Knowledge cutoff: 2026-02-28.
+
+Reasoning strength: 8.<|eot|><|start|>user<|message|>Olá! Quanto é 2+2? Responda em português.<|eot|><|start|>assistant to=self<|message|>Simple arithmetic.<|eom|><|start|>assistant to=Bash<|message|><atem:function_calls>
+<atem:invoke name="Bash">
+<atem:parameter name="command">echo $((2+2))</atem:parameter>
+</atem:invoke>
+</atem:function_calls><|eot|><|start|>tool Bash<|message|><tool_output name="Bash">
+4
+</tool_output><|eot|><|start|>assistant to=user<|message|>2 + 2 = 4.<|eot|><|patch|><|image_start|>x<|image_end|>

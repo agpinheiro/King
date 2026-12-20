@@ -1,0 +1,5 @@
+<|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs
+
+Knowledge cutoff: 2026-02-28.
+
+Reasoning strength: 8.<|eot|><|start|>user<|message|>What is the capital of France? Answer in one sentence.<|eot|><|start|>assistant

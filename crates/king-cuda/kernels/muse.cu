@@ -430,8 +430,15 @@ extern "C" __global__ void __launch_bounds__(HD) muse_fa_merge(const float* po, 
 
 // K/V do chunk (scratch [NKV][T][128]) para o cache: token y na celula (p0 + y) % cells. grid (T, NKV), 32 threads (16
 // pedacos de 16 B de K, 16 de V). Depois do muse_fa (num anel SWA o chunk sobrescreve celulas que ele ainda le).
+// tab (o commit do verify, todas as camadas numa launch): camada z = blockIdx.z com {kc, vc, cells} = tab[3z..3z+3) e o
+// scratch dela em kf/vf + z*NKV*T*128.
 extern "C" __global__ void __launch_bounds__(32) muse_kv_put(const __half* kf, const __half* vf, int T, unsigned p0, __half* kc, __half* vc,
-                                                             unsigned cells) {
+                                                             unsigned cells, const unsigned long long* tab) {
+    if (tab) {
+        const int z = blockIdx.z;
+        kc = (__half*)tab[3 * z]; vc = (__half*)tab[3 * z + 1]; cells = (unsigned)tab[3 * z + 2];
+        kf += (size_t)z * NKV * T * HD; vf += (size_t)z * NKV * T * HD;
+    }
     const int y = blockIdx.x, h = blockIdx.y, ch = threadIdx.x & 15;
     const bool v = threadIdx.x >= 16;
     const uint4* src = (const uint4*)((v ? vf : kf) + ((size_t)h * T + y) * HD) + ch;

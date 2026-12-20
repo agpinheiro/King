@@ -94,6 +94,8 @@ pub struct Muse {
     vlog: Option<(DevBuf, DevBuf)>,
     /// Graphs do `verify`, um por (T, fa_split); valem enquanto o `pf` for o mesmo.
     vgraph: Vec<(usize, bool, Graph)>,
+    /// {kc, vc, cells} por camada: o `commit` grava todas numa launch do `muse_kv_put`.
+    kvtab: DevBuf,
 }
 
 /// Logits que o `prefill_chunk` calcula.
@@ -265,9 +267,13 @@ impl Muse {
         s.sync().map_err(e)?;
         let nsm = dev.attr(king_cuda::ATTR_SM_COUNT).map_err(e)? as usize;
         let mmq = Mmq::new(nsm).map_err(e)?;
+        let tab: Vec<u64> = layers.iter().flat_map(|l| [l.kc.ptr, l.vc.ptr, l.cells as u64]).collect();
+        let kvtab = DevBuf::new(tab.len() * 8).map_err(e)?;
+        s.copy_htod(&kvtab, &tab).map_err(e)?;
+        s.sync().map_err(e)?;
         let chunk = std::env::var("QR_MUSE_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(512usize).clamp(1, win);
         Ok(Self { hp, ctx, vocab, s, fast: Fast::new().map_err(e)?, _m: m, _fm: fm, k, layers, embd, out_norm, output, act, graph: None,
-                  mmq, nsm, fa_split: true, pf: None, chunk, hook: vec![], pending: None, vlog: None, vgraph: vec![] })
+                  mmq, nsm, fa_split: true, pf: None, chunk, hook: vec![], pending: None, vlog: None, vgraph: vec![], kvtab })
     }
 
     /// Prefill de `toks` nas posicoes `p0..`, em chunks de ate `self.chunk` tokens (o mmq nos pesos, `muse_fa` na atencao).
@@ -377,15 +383,13 @@ impl Muse {
         Ok(())
     }
 
-    /// K/V das `n` primeiras das `t` linhas do chunk (scratch por camada) no cache, posicoes p0..p0+n.
+    /// K/V das `n` primeiras das `t` linhas do chunk (scratch por camada) no cache, posicoes p0..p0+n; as camadas numa launch.
     fn kv_put_all(&self, p0: usize, t: usize, n: usize) -> Res<()> {
         let pf = self.pf.as_ref().unwrap();
-        for (il, l) in self.layers.iter().enumerate() {
-            let off = (il * NKV * t * HD * 2) as u64;
-            let (mut kf, mut vf, mut t_, mut p0_, mut kc, mut vc, mut cells) = (pf.kf.ptr + off, pf.vf.ptr + off, t as i32, p0 as u32, l.kc.ptr, l.vc.ptr, l.cells as u32);
-            self.go(self.k.kv_put, (n as u32, NKV as u32), 32, &mut [arg!(kf), arg!(vf), arg!(t_), arg!(p0_), arg!(kc), arg!(vc), arg!(cells)])?;
-        }
-        Ok(())
+        let (mut kf, mut vf, mut t_, mut p0_, mut nul, mut cells, mut tab) = (pf.kf.ptr, pf.vf.ptr, t as i32, p0 as u32, 0u64, 0u32, self.kvtab.ptr);
+        let cfg = Launch { grid: (n as u32, NKV as u32, self.layers.len() as u32), block: (32, 1, 1), smem: 0 };
+        // SAFETY: muse_kv_put(kf, vf, T, p0, kc, vc, cells, tab) de muse.cu; tab = {kc, vc, cells} de cada camada.
+        unsafe { self.s.launch(self.k.kv_put, cfg, &mut [arg!(kf), arg!(vf), arg!(t_), arg!(p0_), arg!(nul), arg!(nul), arg!(cells), arg!(tab)]) }.map_err(e)
     }
 
     /// Um chunk de T tokens nas posicoes p0..p0+T; `head`: logits de nenhuma linha, da ultima (em `act.logits`, argmax em
@@ -452,7 +456,7 @@ impl Muse {
                 self.go(self.k.fa_merge, (tn as u32, NH as u32), HD as u32,
                         &mut [arg!(po), arg!(pml), arg!(nz_), arg!(t_), arg!(gate), arg!(gn_), arg!(gst), arg!(att), arg!(pre)])?;
             }
-            if !defer { self.go(self.k.kv_put, (tn as u32, NKV as u32), 32, &mut [arg!(kf), arg!(vf), arg!(t_), arg!(p0_), arg!(kc), arg!(vc), arg!(cells)])?; }
+            if !defer { self.go(self.k.kv_put, (tn as u32, NKV as u32), 32, &mut [arg!(kf), arg!(vf), arg!(t_), arg!(p0_), arg!(kc), arg!(vc), arg!(cells), arg!(nul)])?; }
             quant(&l.o, pf.att.ptr, NH * HD, NH * HD, 0, pf.y0.ptr)?;
             let (mut av, na) = mm(&l.o, NH * HD, &pf.y0, &pf.a, tmp)?;
             let (mut na_, mut ast, mut wp, mut wn) = (na as i32, (tn * NE) as i32, l.post_attn.ptr, l.ffn_norm.ptr);

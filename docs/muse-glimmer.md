@@ -144,4 +144,38 @@ divergências do llama.cpp documentadas em `crates/king-tok/tests/muse.rs`.
   - Fora: imagens, `recipient`/`end_turn` nas mensagens, namespaces de ferramentas; um raciocínio que não volta no
     histórico (o cliente não manda `reasoning_content`) diverge do vivo logo depois de `<|start|>assistant to=`, e o
     turno seguinte sai do retrato do fim do prompt (o caso comum).
-- [ ] F6 megakernel para o denso, depois de F2–F5 medidos.
+- [x] F6 (no lugar do megakernel). O perfil mostrou que um megakernel rende pouco: o decode em graph tem ~0,1 ms
+  de lacunas por token, e a perda estava em kernels de latência e no matmul de poucas colunas do verify.
+  Com o llama.cpp medido na mesma sessão (tg128 43,1 t/s, memória a 9751 MHz):
+
+  | | antes | F6 | llama.cpp |
+  |---|---:|---:|---:|
+  | decode, ctx curto | 41,4 | **44,4** | 43,1 |
+  | decode após 12000 de contexto | — | 43,0 | — |
+  | verify de 16 linhas | 35,3 ms | **33,5 ms** | — |
+
+  O especulativo usa os mesmos prompts e parâmetros de F4. A coluna do llama.cpp é a da régua acima, medida no mesmo dia.
+
+  | prompt | F4 | F6 | llama.cpp |
+  |---|---:|---:|---:|
+  | código | 116,1 | **122,7** | 118,5 |
+  | conversa | 65,2 | 68,6 | 70,7 |
+  | prosa | 50,3 | 55,8 | 56,7 |
+  | JSON | 152,1 | 152,0 | 154,3 |
+
+  - `muse_post` com 832 threads, int8 em 8 B e a soma de quadrados na ordem antiga: de 14,1 para 8,4 µs (no prefill,
+    de 186 para 124 µs por chunk). `muse_attn` com um produto interno inteiro por thread (K na smem, stride 132): de
+    15,7 para 12,0 µs. Os dois são bit a bit iguais aos antigos. As versões mais rápidas (6,5 e 6,8 µs) mudam a ordem
+    da soma e derrubam `greedy_matches_golden`, `prefill_matches_golden_long` e `verify_matches_decode`, que estão no
+    limite do ruído.
+  - O verify roda num CUDA graph, um por T: `muse_qkv` e `muse_fa` leem o p0 do dispositivo e o `muse_fa` usa nz
+    fixo (as fatias sem chave saem com l = 0). `QR_MUSE_VGRAPH=0` volta ao eager. Rende ~1,2 ms por rodada.
+  - O `commit` grava o K/V das 52 camadas numa launch só (`muse_kv_put` com a tabela {kc, vc, cells}).
+  - No few, a conversão int → float é feita por soma mágica, sem I2F: gate+up a 16 colunas sobe de 583 para 591 GB/s.
+  - Testado e descartado: um few persistente, com as bandas de 32 linhas lidas em ordem de DRAM, anel de 3 estágios e
+    16 warps, ficou em 458–467 GB/s no gate+up, contra 591 do atual. Também perderam o few com 2 unidades por estágio
+    no tile de 32 linhas (410) e o tile de 16 linhas a 16 colunas (543). No microbench de leitura (cp.async → smem),
+    o padrão do few lê a 602–623 GB/s, e a leitura contígua chega a 831–868.
+  - Onde ainda falta: o few a ~590 GB/s, quando o teto de leitura é ~850, custa ~10 ms por rodada. Tirar isso exige
+    ler mais contíguo sem perder a ocupação: 2 blocos por SM com 4 warps é o que segura a latência da conta.
+    O drafter leva ~6 ms por rodada (a cabeça Q4_K a 16 colunas leva 1,24 ms; os `mdf_bf16`, ~0,9 ms a ~260 GB/s).

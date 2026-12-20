@@ -98,6 +98,18 @@ pub struct Muse {
 #[derive(Clone, Copy, PartialEq)]
 enum Head { None, Last, All }
 
+/// Retrato dos aneis (K/V das camadas SWA ou do drafter) de quando o cache tinha `n` posicoes.
+pub struct Ring { buf: DevBuf, pub n: usize }
+impl Ring {
+    pub(crate) fn new(bytes: usize) -> king_cuda::Result<Self> { Ok(Self { buf: DevBuf::new(bytes)?, n: 0 }) }
+    pub(crate) fn ptr(&self) -> u64 { self.buf.ptr }
+    pub fn bytes(&self) -> usize { self.buf.bytes }
+}
+
+/// Um estado com `have` posicoes no cache pode voltar para `n` <= `have` (truncar) sem retrato? Pode se o anel de `win`
+/// celulas ainda guarda as posicoes n-win..n: nenhuma posicao em n..have caiu na celula de uma delas.
+pub fn rewind_ok(have: usize, n: usize, win: usize) -> bool { n <= have && have <= win.max(n + 1) }
+
 /// Linhas maximas de um `verify` (ancora + 15 do bloco do DFlash2).
 pub const VMAX: usize = 16;
 
@@ -566,6 +578,35 @@ impl Muse {
         self.read_amax()
     }
 
+    /// Bytes de um [`Ring`]: K e V das camadas SWA.
+    pub fn ring_bytes(&self) -> usize { self.layers.iter().filter(|l| l.swa).map(|l| l.kc.bytes + l.vc.bytes).sum() }
+
+    /// Copia os aneis das camadas SWA para `r` (alocado na primeira vez). O cache global e por posicao e nao precisa: com
+    /// o retrato, o estado de `n` posicoes volta mesmo depois de o anel ter dado a volta. Enfileira, sem sincronizar.
+    pub fn save_ring(&self, r: &mut Option<Ring>, n: usize) -> Res<()> {
+        self.check_pending()?;
+        if r.is_none() { *r = Some(Ring::new(self.ring_bytes()).map_err(e)?); }
+        let r = r.as_mut().unwrap();
+        let mut off = 0;
+        for b in self.layers.iter().filter(|l| l.swa).flat_map(|l| [&l.kc, &l.vc]) {
+            self.s.copy_dtod_raw(r.buf.ptr + off as u64, b.ptr, b.bytes).map_err(e)?;
+            off += b.bytes;
+        }
+        r.n = n;
+        Ok(())
+    }
+
+    /// Volta os aneis das camadas SWA para os de `r` (o cache fica com as posicoes 0..r.n).
+    pub fn restore_ring(&self, r: &Ring) -> Res<()> {
+        self.check_pending()?;
+        let mut off = 0;
+        for b in self.layers.iter().filter(|l| l.swa).flat_map(|l| [&l.kc, &l.vc]) {
+            self.s.copy_dtod_raw(b.ptr, r.buf.ptr + off as u64, b.bytes).map_err(e)?;
+            off += b.bytes;
+        }
+        Ok(())
+    }
+
     /// Le `n` f32 de um buffer de ativacao (sincroniza).
     pub fn read(&self, b: &DevBuf, n: usize) -> Res<Vec<f32>> { download(&self.s, b, n).map_err(e) }
     /// Le `n` f32 de um ponteiro de dispositivo (sincroniza).
@@ -581,6 +622,16 @@ impl Muse {
 mod tests {
     use super::*;
     use crate::{compare, npy};
+
+    #[test]
+    fn rewind_only_inside_the_window() {
+        // sem dar a volta no anel, qualquer prefixo vale
+        assert!(rewind_ok(2048, 0, 2048) && rewind_ok(2000, 10, 2048));
+        // deu a volta: so o proprio estado ou um token antes (a posicao n nao sobrescreveu nada que n precise)
+        assert!(rewind_ok(5000, 5000, 2048) && rewind_ok(5000, 4999, 2048));
+        assert!(!rewind_ok(5000, 4998, 2048) && !rewind_ok(2049, 0, 2048));
+        assert!(!rewind_ok(10, 11, 2048));
+    }
 
     fn golden(step: &str, name: &str) -> Option<npy::Array> {
         let p = format!("{}/{step}/{name}.npy", crate::golden_dir("muse64")?);

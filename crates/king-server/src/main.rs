@@ -9,17 +9,22 @@
 //!             [--reasoning off|low|high|xhigh]  (esforco quando o pedido nao diz; o pedido ainda manda) [--env ARQ]
 //!             [--temp T]  (temperatura quando o pedido nao diz; 0 = greedy; padrao 0,8)
 //!             [--ui-mcp-proxy]  (KING_MCP_PROXY=1: a UI aceita servidores MCP, por `/cors-proxy`; ver proxy.rs)
+//!             [--draft GGUF]  (KING_DRAFT: o drafter DFlash2 do Muse Glimmer)
 //!             [--mmproj GGUF]  (KING_MMPROJ: o encoder de imagens; com ele os pedidos aceitam imagens em data: URL / base64.
 //!                               KING_IMAGE_MAX_TOKENS, padrao 4096: o teto de celulas por imagem)
 //! Tudo isso tambem vem de um `.env` (KING_MODEL, KING_CTX, KING_KV, KING_HOST, KING_PORT, KING_ALIAS, KING_REASONING,
 //! KING_TEMP e qualquer QR_*); veja `.env.example`. Prioridade: flag > ambiente > arquivo.
+//! Muse Glimmer 1.5 (`general.architecture = muse-glimmer`): `muse_engine` (prefill, decode, cache de prompt) com
+//! `--draft GGUF` / KING_DRAFT = o drafter DFlash2 (especulativo; KING_SPEC_K = rascunho maximo, padrao 15). Sem imagens.
 //! KING_SPEC=1: decodificacao especulativa (`king_model::spec_df`; lookup e, com KING_DFLASH2, o DFlash2), os mesmos
 //! tokens que sem ela, greedy ou amostrado. Desligada por padrao: num prompt sem repeticao ela custa ~2 %.
 mod api;
+mod muse_chat;
 mod cache;
 mod proxy;
 mod sample;
 mod ui;
+mod muse_engine;
 mod libra;
 mod voice;
 #[cfg_attr(not(feature = "voz"), allow(dead_code))]
@@ -73,7 +78,12 @@ fn strs(g: &Gguf, k: &str) -> Res<Vec<String>> {
 fn tokenizer(g: &Gguf) -> Res<Tokenizer> {
     let ty = g.metadata().get("tokenizer.ggml.token_type").and_then(GV::as_arr).ok_or("token_type ausente")?;
     let ty = ty.iter().map(|v| v.as_u64().map(|x| x as i32).ok_or("token_type")).collect::<Result<_, _>>()?;
-    Tokenizer::new(strs(g, "tokenizer.ggml.tokens")?, strs(g, "tokenizer.ggml.merges")?, ty).map_err(|e| e.to_string())
+    let (tokens, merges) = (strs(g, "tokenizer.ggml.tokens")?, strs(g, "tokenizer.ggml.merges")?);
+    // o Qwen4 (`qwen4` ou sem `pre`) e o regex padrao; o Muse Glimmer (`inkling2`) tem o seu
+    match g.metadata().get("tokenizer.ggml.pre").and_then(GV::as_str) {
+        Some("inkling2") => Tokenizer::for_pre("inkling2", tokens, merges, ty),
+        _ => Tokenizer::new(tokens, merges, ty),
+    }.map_err(|e| e.to_string())
 }
 
 fn now_s() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()) }
@@ -725,6 +735,7 @@ fn main() -> Res<()> {
         .map(|v| v.parse::<usize>().map_err(|_| "KING_THINK_BUDGET")).transpose()?;
     let mut mcp_proxy = std::env::var("KING_MCP_PROXY").is_ok_and(|v| v == "1");
     let mut mmproj = std::env::var("KING_MMPROJ").ok().filter(|v| !v.is_empty());
+    let mut draft = std::env::var("KING_DRAFT").ok().filter(|v| !v.is_empty());
     let mut stt = std::env::var("KING_STT").ok().filter(|v| !v.is_empty());
     let mut tts = std::env::var("KING_TTS").ok().filter(|v| !v.is_empty());
     while let Some(k) = a.next() {
@@ -740,6 +751,7 @@ fn main() -> Res<()> {
             "--think-budget" => think_budget = Some(v()?.parse().map_err(|_| "--think-budget")?),
             "--ui-mcp-proxy" => mcp_proxy = true,
             "--mmproj" => mmproj = Some(v()?),
+            "--draft" => draft = Some(v()?),
             "--stt" => stt = Some(v()?),
             "--tts" => tts = Some(v()?),
             "--env" => { v()?; } // ja lido em load_env
@@ -760,6 +772,10 @@ fn main() -> Res<()> {
     voice::load(stt.as_deref(), tts.as_deref())?;
     let g = Gguf::open(&model).map_err(|e| format!("{model}: {e}"))?;
     let tok = tokenizer(&g)?;
+    if g.metadata().get("general.architecture").and_then(GV::as_str) == Some("muse-glimmer") {
+        if mmproj.is_some() { return Err("--mmproj / KING_MMPROJ: o Muse Glimmer nao le imagens".into()); }
+        return serve_muse(&g, tok, &model, draft.as_deref(), ctx, think_budget, &host, port, alias, mcp_proxy);
+    }
     let id = |s: &str| tok.token_id(s).ok_or(format!("token {s} ausente"));
     let eos = g.metadata().get("tokenizer.ggml.eos_token_id").and_then(GV::as_u64).ok_or("eos_token_id ausente")? as u32;
     let stops = vec![eos, id("<|endoftext|>")?, id("<|im_start|>")?];
@@ -840,6 +856,11 @@ hi<|im_end|>
     let ck = cache::Ckpts::new(every, ck_max);
     let mut eng = Engine { m, tok, snap, ck, lg, cand: Vec::new(), ctx, think_budget, stops, sp, spec, vis, pad };
 
+    serve(&host, port, info, |job| eng.run(job))
+}
+
+/// Escuta em `host:port`; cada conexao numa thread, os pedidos de geracao na fila de `run` (um por vez).
+fn serve(host: &str, port: u16, info: Arc<Info>, mut run: impl FnMut(Job)) -> Res<()> {
     let server = Server::http(format!("{host}:{port}")).map_err(|e| format!("{host}:{port}: {e}"))?;
     eprintln!("ouvindo em http://{host}:{port} (modelo `{}`; a UI esta em /)", info.alias);
     let (jobs, rx) = mpsc::channel::<Job>();
@@ -849,8 +870,28 @@ hi<|im_end|>
             std::thread::spawn(move || handle(rq, &jobs, &info));
         }
     });
-    for job in rx { eng.run(job); }
+    for job in rx { run(job); }
     Ok(())
+}
+
+/// O caminho do Muse Glimmer (`general.architecture = muse-glimmer`): `muse_engine`, o template e o parser de `muse_chat`.
+#[allow(clippy::too_many_arguments)]
+fn serve_muse(g: &Gguf, tok: Tokenizer, model: &str, draft: Option<&str>, ctx: usize, think_budget: Option<usize>, host: &str, port: u16,
+              alias: String, mcp_proxy: bool) -> Res<()> {
+    api::MUSE.store(true, Ordering::Relaxed);
+    let meta = |k: &str| g.metadata().get(k);
+    let vocab = meta("tokenizer.ggml.tokens").and_then(GV::as_arr).map_or(0, |a| a.len());
+    let id = |k: &str| meta(k).and_then(GV::as_u64).map_or(String::new(), |b| tok.decode(&[b as u32]));
+    let (bos, eos) = (id("tokenizer.ggml.bos_token_id"), id("tokenizer.ggml.eos_token_id"));
+    let mut eng = muse_engine::Eng::load(g, tok, draft, ctx, think_budget)?;
+    let info = Arc::new(Info {
+        alias, path: model.to_string(), n_ctx: eng.ctx(), n_vocab: vocab,
+        n_ctx_train: meta("muse-glimmer.context_length").and_then(GV::as_u64).unwrap_or(0),
+        template: meta("tokenizer.chat_template").and_then(GV::as_str).unwrap_or("").to_string(),
+        bos, eos, mcp_proxy, vision: false,
+        audio: voice::has_stt(), voices: voice::voices(), styles: voice::styles(),
+    });
+    serve(host, port, info, |job| eng.run(job))
 }
 
 #[cfg(test)]

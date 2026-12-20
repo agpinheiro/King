@@ -40,11 +40,13 @@ pub struct Message {
     /// Imagens: posicoes (bytes de `content`, em ordem) onde o template poe `<|vision_start|><|image_pad|><|vision_end|>`.
     /// Nao para `Assistant`.
     pub images: Vec<usize>,
+    /// So para `Tool`: nome da ferramenta que respondeu (o Muse poe no cabecalho da mensagem; o Qwen ignora).
+    pub name: Option<String>,
 }
 
 impl Message {
     pub fn new(role: Role, content: impl Into<String>) -> Self {
-        Self { role, content: content.into(), reasoning: None, tool_calls: vec![], images: vec![] }
+        Self { role, content: content.into(), reasoning: None, tool_calls: vec![], images: vec![], name: None }
     }
 }
 
@@ -59,12 +61,12 @@ pub struct Prompt {
 
 impl Prompt {
     /// Estrutura do template.
-    fn t(&mut self, s: &str) {
+    pub(crate) fn t(&mut self, s: &str) {
         self.text.push_str(s);
     }
 
     /// Texto que veio das mensagens.
-    fn m(&mut self, s: &str) {
+    pub(crate) fn m(&mut self, s: &str) {
         let a = self.text.len();
         self.text.push_str(s);
         if !s.is_empty() {

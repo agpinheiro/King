@@ -3,6 +3,12 @@
 use crate::sample::Params;
 use king_tok::{Effort, Message, Prompt, Role, ToolCall};
 use serde_json::{json, Map, Value};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// O modelo servido e o Muse Glimmer (nao o Qwen4): o prompt sai de `king_tok::muse`, as chamadas de ferramenta vem em
+/// `<atem:...>`. O `main` liga uma vez, na partida; cada pedido e cada `Out` leem aqui o seu valor.
+pub static MUSE: AtomicBool = AtomicBool::new(false);
 
 /// O que o motor precisa para gerar.
 #[derive(Debug, Default)]
@@ -44,7 +50,7 @@ pub enum Ev {
     Start { prompt: usize, cached: usize, prompt_ms: f64 },
     /// Texto novo, de raciocinio (`think`) ou de resposta; `n` tokens gerados ate aqui em `ms`.
     Text { think: bool, text: String, n: usize, ms: f64 },
-    /// Texto cru entre `<tool_call>` e `</tool_call>`.
+    /// Texto cru entre `<tool_call>` e `</tool_call>` (Muse: o bloco `<atem:function_calls>`, que pode ter varias chamadas).
     Tool(String),
     Done(Done),
     Err(String),
@@ -63,14 +69,7 @@ pub struct Done {
 
 fn bad(m: impl Into<String>) -> String { m.into() }
 
-/// `tojson` do Jinja (= `json.dumps` do Python): separadores ", " e ": ", sem escapar nao-ASCII, ordem das chaves mantida.
-pub fn pyjson(v: &Value) -> String {
-    match v {
-        Value::Array(a) => format!("[{}]", a.iter().map(pyjson).collect::<Vec<_>>().join(", ")),
-        Value::Object(o) => format!("{{{}}}", o.iter().map(|(k, v)| format!("{}: {}", Value::String(k.clone()), pyjson(v))).collect::<Vec<_>>().join(", ")),
-        _ => v.to_string(),
-    }
-}
+pub use king_tok::muse::pyjson;
 
 /// Texto e imagens de um `content`: `at` sao as posicoes (bytes de `text`) das imagens `data`.
 #[derive(Default)]
@@ -265,20 +264,32 @@ fn voice_turn(msgs: &mut Vec<Message>) {
 
 /// `/v1/chat/completions`.
 pub fn parse_openai(text: &str) -> Result<Parsed, String> {
+    parse_openai_as(text, MUSE.load(Ordering::Relaxed))
+}
+
+fn parse_openai_as(text: &str, muse: bool) -> Result<Parsed, String> {
     let b = body(text)?;
     let msgs = b.get("messages").and_then(Value::as_array).ok_or("`messages` ausente")?;
     let (mut out, mut imgs) = (vec![], vec![]);
+    // id da chamada -> nome da ferramenta (o Muse poe o nome no resultado)
+    let mut names = HashMap::new();
     for m in msgs {
         let role = m.get("role").and_then(Value::as_str).ok_or("mensagem sem `role`")?;
         out.push(match role {
             "system" | "developer" => content_of(m.get("content"))?.msg(Role::System, &mut imgs),
             "user" => content_of(m.get("content"))?.msg(Role::User, &mut imgs),
-            "tool" => content_of(m.get("content"))?.msg(Role::Tool, &mut imgs),
+            "tool" => {
+                let mut t = content_of(m.get("content"))?.msg(Role::Tool, &mut imgs);
+                let id = m.get("tool_call_id").and_then(Value::as_str);
+                t.name = tool_name(m.get("name"), id, &names);
+                t
+            }
             "assistant" => {
                 let mut a = Message::new(Role::Assistant, text_of(m.get("content"))?);
                 a.reasoning = m.get("reasoning_content").or(m.get("reasoning")).and_then(Value::as_str).map(String::from);
                 for c in m.get("tool_calls").and_then(Value::as_array).into_iter().flatten() {
                     let f = c.get("function").unwrap_or(c);
+                    if let (Some(id), Some(n)) = (c.get("id").and_then(Value::as_str), f.get("name").and_then(Value::as_str)) { names.insert(id.to_string(), n.to_string()); }
                     a.tool_calls.push(ToolCall { name: f.get("name").and_then(Value::as_str).unwrap_or("").into(), args: render_args(f.get("arguments")) });
                 }
                 a
@@ -299,12 +310,12 @@ pub fn parse_openai(text: &str) -> Result<Parsed, String> {
     if let Some(s) = b.pointer("/chat_template_kwargs/reasoning_effort").and_then(Value::as_str) { effort = effort_of(s)?; }
     // a voz fala a resposta: sem raciocinio, qualquer que seja o esforco da conversa
     if voice { effort = Effort::Off; }
-    let tj: Vec<String> = tools.iter().map(pyjson).collect();
+    if muse && !imgs.is_empty() { return Err(bad("este modelo nao aceita imagens")); }
     // o primeiro limite presente vale; -1 (a UI do llama.cpp manda) = sem limite; `n_predict: 0` so processa o prompt
     let lim = ["max_completion_tokens", "max_tokens", "n_predict"].into_iter().find(|k| b.get(*k).is_some_and(|v| !v.is_null()));
     let stream = b.get("stream") == Some(&Value::Bool(true));
     let req = Req {
-        prompt: king_tok::format_chat(&out, &tj, effort, true),
+        prompt: render(muse, &out, &tools, effort),
         params: params(&b)?,
         max_tokens: match lim { Some(k) => count(&b, k)?, None => None },
         stop: strings(b.get("stop")),
@@ -318,9 +329,14 @@ pub fn parse_openai(text: &str) -> Result<Parsed, String> {
 
 /// `/v1/messages`. `system` no topo e mensagens `role: "system"` no meio (o Claude Code manda) viram turnos de system.
 pub fn parse_anthropic(text: &str) -> Result<Parsed, String> {
+    parse_anthropic_as(text, MUSE.load(Ordering::Relaxed))
+}
+
+fn parse_anthropic_as(text: &str, muse: bool) -> Result<Parsed, String> {
     let b = body(text)?;
     let msgs = b.get("messages").and_then(Value::as_array).ok_or("`messages` ausente")?;
     let (mut out, mut imgs) = (vec![], vec![]);
+    let mut names = HashMap::new();
     let sys = content_of(b.get("system"))?;
     if !sys.text.is_empty() || !sys.at.is_empty() { out.push(sys.msg(Role::System, &mut imgs)); }
     for m in msgs {
@@ -340,7 +356,9 @@ pub fn parse_anthropic(text: &str) -> Result<Parsed, String> {
                         Some("tool_result") => {
                             let keep = |x: &&Value| matches!(x.get("type").and_then(Value::as_str), Some("text" | "image"));
                             let c = match bl.get("content") { Some(Value::Array(a)) => content_of(Some(&Value::Array(a.iter().filter(keep).cloned().collect())))?, c => content_of(c)? };
-                            out.push(c.msg(Role::Tool, &mut imgs));
+                            let mut t = c.msg(Role::Tool, &mut imgs);
+                            t.name = tool_name(None, bl.get("tool_use_id").and_then(Value::as_str), &names);
+                            out.push(t);
                         }
                         Some("text" | "image") => user.part(bl)?,
                         Some(t) => return Err(bad(format!("bloco `{t}` nao suportado (so texto, imagem e ferramentas)"))),
@@ -356,7 +374,10 @@ pub fn parse_anthropic(text: &str) -> Result<Parsed, String> {
                         Some("text") => a.content.push_str(bl.get("text").and_then(Value::as_str).unwrap_or("")),
                         Some("thinking") => a.reasoning.get_or_insert_default().push_str(bl.get("thinking").and_then(Value::as_str).unwrap_or("")),
                         Some("redacted_thinking") => {}
-                        Some("tool_use") => a.tool_calls.push(ToolCall { name: bl.get("name").and_then(Value::as_str).unwrap_or("").into(), args: render_args(bl.get("input")) }),
+                        Some("tool_use") => {
+                            if let (Some(id), Some(n)) = (bl.get("id").and_then(Value::as_str), bl.get("name").and_then(Value::as_str)) { names.insert(id.to_string(), n.to_string()); }
+                            a.tool_calls.push(ToolCall { name: bl.get("name").and_then(Value::as_str).unwrap_or("").into(), args: render_args(bl.get("input")) });
+                        }
                         Some(t) => return Err(bad(format!("bloco `{t}` nao suportado no assistente"))),
                         None => return Err(bad("bloco sem `type`")),
                     }
@@ -380,10 +401,10 @@ pub fn parse_anthropic(text: &str) -> Result<Parsed, String> {
         Some("enabled") | Some("adaptive") => Effort::High,
         _ => Effort::Off,
     };
-    let tj: Vec<String> = tools.iter().map(pyjson).collect();
+    if muse && !imgs.is_empty() { return Err(bad("este modelo nao aceita imagens")); }
     let stream = b.get("stream") == Some(&Value::Bool(true));
     let req = Req {
-        prompt: king_tok::format_chat(&out, &tj, effort, true),
+        prompt: render(muse, &out, &tools, effort),
         params: params(&b)?,
         max_tokens: num::<usize>(&b, "max_tokens")?,
         stop: strings(b.get("stop_sequences")),
@@ -396,6 +417,23 @@ pub fn parse_anthropic(text: &str) -> Result<Parsed, String> {
         ..Req::default()
     };
     Ok(Parsed { req, stream, tools, per_token: false })
+}
+
+/// O prompt do modelo servido: `tools` no formato OpenAI (`{"type": "function", "function": ...}`).
+fn render(muse: bool, msgs: &[Message], tools: &[Value], effort: Effort) -> Prompt {
+    if muse {
+        king_tok::muse::format_chat(msgs, tools, effort, true)
+    } else {
+        let tj: Vec<String> = tools.iter().map(pyjson).collect();
+        king_tok::format_chat(msgs, &tj, effort, true)
+    }
+}
+
+/// Nome da ferramenta de um resultado: o `name` da mensagem, senao o da chamada de mesmo id, senao o proprio id.
+fn tool_name(name: Option<&Value>, id: Option<&str>, names: &HashMap<String, String>) -> Option<String> {
+    name.and_then(Value::as_str).filter(|n| !n.is_empty()).map(String::from)
+        .or_else(|| id.and_then(|i| names.get(i).cloned()))
+        .or_else(|| id.filter(|i| !i.is_empty()).map(String::from))
 }
 
 /// Texto entre `<tool_call>` e `</tool_call>` (`<function=N>\n<parameter=P>\nV\n</parameter>\n...</function>`) -> (nome,
@@ -461,6 +499,8 @@ pub struct Out {
     pub model: String,
     pub created: u64,
     pub tools: Vec<Value>,
+    /// Muse: `Ev::Tool` traz `<atem:function_calls>` (com uma ou mais chamadas).
+    pub muse: bool,
     /// `timings` em todo pedaco de texto (OpenAI stream).
     pub per_token: bool,
     start: (usize, usize),
@@ -477,7 +517,7 @@ pub struct Out {
 
 impl Out {
     pub fn new(anthropic: bool, id: String, model: String, created: u64, tools: Vec<Value>) -> Self {
-        Self { anthropic, id, model, created, tools, per_token: false, start: (0, 0), prompt_ms: 0.0, think: String::new(), text: String::new(), calls: vec![], open: 0, idx: 0, started: false }
+        Self { anthropic, id, model, created, tools, muse: MUSE.load(Ordering::Relaxed), per_token: false, start: (0, 0), prompt_ms: 0.0, think: String::new(), text: String::new(), calls: vec![], open: 0, idx: 0, started: false }
     }
 
     /// Anthropic: o `message_start` (uma vez), com o uso do prompt ja conhecido.
@@ -516,6 +556,16 @@ impl Out {
         self.idx += 1;
     }
 
+    /// As chamadas de um `Ev::Tool`; se nao deu para ler, o texto cru, que vai como resposta.
+    fn read_calls(&self, raw: &str) -> Result<Vec<(String, Map<String, Value>)>, String> {
+        if self.muse {
+            let c = crate::muse_chat::parse_atem(raw, &self.tools);
+            if c.is_empty() { Err(raw.to_string()) } else { Ok(c) }
+        } else {
+            tool_or_text(raw, &self.tools).map(|c| vec![c])
+        }
+    }
+
     /// Eventos SSE para um evento do motor (no modo nao-stream so acumula; a saida pode ser ignorada).
     pub fn on(&mut self, e: Ev) -> Vec<String> {
         let mut ev = vec![];
@@ -552,9 +602,9 @@ impl Out {
                     ev.push(sse(None, &c.to_string()));
                 }
             }
-            Ev::Tool(raw) => match tool_or_text(&raw, &self.tools) {
+            Ev::Tool(raw) => match self.read_calls(&raw) {
                 Err(t) => return self.on(Ev::Text { think: false, text: t, n: 0, ms: 0.0 }),
-                Ok((name, args)) => {
+                Ok(calls) => for (name, args) in calls {
                     let n = self.calls.len();
                     if self.anthropic {
                         self.block(0, &mut ev);
@@ -571,7 +621,7 @@ impl Out {
                         ev.push(sse(None, &self.chunk_oa(json!({"tool_calls": c}), None).to_string()));
                     }
                     self.calls.push((name, args));
-                }
+                },
             },
             Ev::Done(d) => {
                 if self.anthropic {
@@ -976,5 +1026,63 @@ r{im}
         assert_eq!(d[11]["delta"]["stop_reason"], "tool_use");
         let j = o.json(&done(Finish::Tool));
         assert_eq!(j["content"].as_array().unwrap().iter().map(|c| c["type"].as_str().unwrap()).collect::<Vec<_>>(), ["thinking", "text", "tool_use"]);
+    }
+
+    const MUSE_TOOLS: &str = r#""tools": [{"type": "function", "function": {"name": "get", "description": "d", "parameters": {"type": "object", "properties": {"city": {"type": "string"}, "n": {"type": "integer"}}}}}]"#;
+
+    /// O pedido OpenAI com historico de ferramentas vira o prompt do Muse; o nome do resultado vem do `tool_call_id`.
+    #[test]
+    fn muse_openai_request() {
+        let p = parse_openai_as(&format!(r#"{{"messages": [{{"role": "system", "content": "S"}}, {{"role": "user", "content": "tempo?"}},
+            {{"role": "assistant", "content": null, "reasoning_content": "r", "tool_calls": [{{"id": "c1", "type": "function", "function": {{"name": "get", "arguments": "{{\"city\": \"Rio\", \"n\": 2}}"}}}}]}},
+            {{"role": "tool", "tool_call_id": "c1", "content": "30"}}, {{"role": "tool", "tool_call_id": "zz", "content": "x"}}], {MUSE_TOOLS}, "reasoning_effort": "high"}}"#), true).unwrap();
+        let t = &p.req.prompt.text;
+        assert!(t.starts_with("<|start|>system<|message|>You are an open source large language model") && t.contains("\n\nS\n\nIn this environment you have access"), "{t}");
+        assert!(t.contains("Reasoning strength: 256."));
+        assert!(t.contains(r#"{"name": "get", "description": "d", "parameters": {"type": "object", "properties": {"city": {"type": "string"}, "n": {"type": "integer"}}, "additionalProperties": false}}"#));
+        assert!(t.ends_with("<|eot|><|start|>user<|message|>tempo?<|eot|><|start|>assistant to=self<|message|>r<|eom|><|start|>assistant to=get<|message|>\
+<atem:function_calls>\n<atem:invoke name=\"get\">\n<atem:parameter name=\"city\">Rio</atem:parameter>\n<atem:parameter name=\"n\">2</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>\
+<|start|>tool get<|message|><tool_output name=\"get\">\n30\n</tool_output><|eot|><|start|>tool zz<|message|><tool_output name=\"zz\">\nx\n</tool_output><|eot|><|start|>assistant"), "{t}");
+        assert_eq!(p.tools.len(), 1);
+        // sem raciocinio: a resposta ja aberta
+        let p = parse_openai_as(r#"{"messages": [{"role": "user", "content": "oi"}], "chat_template_kwargs": {"enable_thinking": false}}"#, true).unwrap();
+        assert!(p.req.prompt.text.ends_with("<|start|>user<|message|>oi<|eot|><|start|>assistant to=user<|message|>"));
+        assert!(parse_openai_as(r#"{"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": "data:image/png;base64,AAAA"}]}]}"#, true).is_err());
+        // o Qwen continua o mesmo
+        assert!(parse_openai_as(r#"{"messages": [{"role": "user", "content": "oi"}]}"#, false).unwrap().req.prompt.text.contains("<|im_start|>"));
+    }
+
+    #[test]
+    fn muse_anthropic_request() {
+        let p = parse_anthropic_as(r#"{"system": "S", "max_tokens": 9, "thinking": {"type": "enabled"}, "messages": [{"role": "user", "content": "oi"},
+            {"role": "assistant", "content": [{"type": "text", "text": "vou"}, {"type": "tool_use", "id": "tu", "name": "get", "input": {"city": "SP"}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu", "content": "ok"}, {"type": "text", "text": "e agora?"}]}]}"#, true);
+        let t = p.unwrap().req.prompt.text;
+        assert!(t.contains("<|start|>assistant to=commentary<|message|>vou<|eom|><|start|>assistant to=get<|message|><atem:function_calls>\n<atem:invoke name=\"get\">\n<atem:parameter name=\"city\">SP</atem:parameter>\n"), "{t}");
+        assert!(t.ends_with("<|start|>tool get<|message|><tool_output name=\"get\">\nok\n</tool_output><|eot|><|start|>user<|message|>e agora?<|eot|><|start|>assistant"), "{t}");
+    }
+
+    #[test]
+    fn muse_tool_events() {
+        let tools = vec![json!({"type": "function", "function": {"name": "get", "parameters": {"properties": {"city": {"type": "string"}, "n": {"type": "integer"}}}}})];
+        let raw = "<atem:function_calls>\n<atem:invoke name=\"get\">\n<atem:parameter name=\"city\">Rio</atem:parameter>\n<atem:parameter name=\"n\">2</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";
+        let mut o = Out::new(false, "x".into(), "king".into(), 1, tools.clone());
+        o.muse = true;
+        let ev = o.on(Ev::Tool(raw.into()));
+        let c = &data(&ev)[0]["choices"][0]["delta"]["tool_calls"][0];
+        assert_eq!((c["index"].clone(), c["function"]["name"].clone(), c["function"]["arguments"].clone()), (json!(0), json!("get"), json!("{\"city\":\"Rio\",\"n\":2}")));
+        o.on(Ev::Tool(raw.replace("Rio", "SP")));
+        let j = o.json(&done(Finish::Tool));
+        let calls = j["choices"][0]["message"]["tool_calls"].as_array().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1]["function"]["arguments"], "{\"city\":\"SP\",\"n\":2}");
+        assert_eq!(j["choices"][0]["finish_reason"], "tool_calls");
+        // um bloco com duas chamadas (varias `invoke`) gera dois eventos; um bloco ilegivel vira texto
+        let mut o = Out::new(true, "m".into(), "king".into(), 1, tools);
+        o.muse = true;
+        o.on(Ev::Tool(raw.replace("</atem:function_calls>", &format!("{}</atem:function_calls>", &raw[raw.find("<atem:invoke").unwrap()..raw.find("</atem:function_calls>").unwrap()]))));
+        o.on(Ev::Tool("<atem:function_calls>\n<atem:inv".into()));
+        let j = o.json(&done(Finish::Tool));
+        assert_eq!(j["content"].as_array().unwrap().iter().map(|c| c["type"].as_str().unwrap()).collect::<Vec<_>>(), ["text", "tool_use", "tool_use"]);
     }
 }

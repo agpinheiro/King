@@ -6,7 +6,8 @@ license.workspace = true
 
 [dependencies]
 fancy-regex = "0.14"
+# definicoes de ferramentas do Muse (JSON com a ordem das chaves, como o `tojson` do template)
+serde_json = { version = "1", features = ["preserve_order"] }
 
 [dev-dependencies]
 king-gguf = { path = "../king-gguf" }
-serde_json = "1"

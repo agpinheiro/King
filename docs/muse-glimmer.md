@@ -55,6 +55,8 @@ Decode: `cargo run --release -p king-model --example muse_bench -- <muse.gguf> [
 Especulativo: `muse_spec <muse.gguf> <dflash.gguf> <ids>... [-n 512] [-k 15]`, com os 4 prompts do bench do
 llama-server já com o chat template e tokenizados (`llama-tokenize --ids`) em `logs/muse-prompts/muse-*.ids`.
 
+Servidor: `king-server --model <muse.gguf> --draft <dflash.gguf>` (API OpenAI/Anthropic e a UI, como no Qwen).
+
 `KING_MUSE_MODEL=<muse.gguf> KING_MUSE_DRAFT=<dflash.gguf> cargo test -p king-gguf -p king-tok`: hparams e tabela de
 tensores contra o gguf-py; tokenizer contra `llama-tokenize --ids --no-bos` (`tests/fixtures/muse/`), com duas
 divergências do llama.cpp documentadas em `crates/king-tok/tests/muse.rs`.
@@ -119,5 +121,27 @@ divergências do llama.cpp documentadas em `crates/king-tok/tests/muse.rs`.
     do seletor por `mdf_bf16` (K em fatias de 512, 4 linhas por warp).
   - Onde falta: os `mm_few` pequenos (o, qkv, gate de 4096–6656 linhas: 1–1,3 ondas, 250–400 GB/s), `muse_post` e
     os `few_quant` por matmul (~2 ms por rodada), ~2 ms de lacunas entre launches (o verify fora de graph).
-- [ ] F5 `king-server` escolhe o caminho por `general.architecture`; template e parser `<atem:...>`.
+- [x] F5 `king-server` escolhe o caminho por `general.architecture` (`muse-glimmer` -> `muse_engine.rs`; o resto segue
+  no Qwen). `king-server --model <muse.gguf> --draft <dflash.gguf>` (ou KING_DRAFT; KING_SPEC_K = rascunho máximo,
+  padrão 15). Medido com `logs/muse-f5-*.log` (servidor e os dois scripts de pedidos):
+  - Template: `king_tok::muse::format_chat`, igual byte a byte ao Jinja do GGUF (jinja2) em 16 conversas, e os ids
+    iguais aos do `llama-tokenize` (`crates/king-tok/tests/muse_chat.rs`, fixtures por `tools/muse_chat_fixtures.py`).
+    Esforço -> "Reasoning strength": low 8, high 256, xhigh 512. `off` = 8 e, sem ferramentas, o prompt já abre a
+    resposta (`<|start|>assistant to=user<|message|>`); com ferramentas o modelo escolhe o destino (preso no `to=user`
+    ele não chama nenhuma: o Anthropic sem `thinking` é `off`). Sem a linha "Current date" (o prefixo fica estável).
+  - Saída: `muse_chat::Parser` por token: `to=self` -> raciocínio, `to=user`/`commentary` -> texto, outro destino ->
+    chamada (`<atem:function_calls>`, lida por `parse_atem` com os tipos do schema); `<|eom|>` segue, `<|eot|>` e eos
+    param; depois de uma chamada, a primeira mensagem que não é outra chamada encerra (`tool_calls` / `tool_use`).
+  - Geração: o especulativo de F4 por rodada; com temperatura, cada linha do verify é sorteada no host e aceita
+    enquanto o sorteio == rascunho (a distribuição do decode). O limite do raciocínio força
+    `<|eom|><|start|>assistant to=user<|message|>` como um bloco do verify.
+  - Cache de prompt: o estado vivo e um retrato dos anéis SWA do alvo e do drafter (78 + 42 MiB, cópia na GPU) no fim
+    de cada prompt. O cache global é por posição; o anel só volta para trás dentro da janela (`muse::rewind_ok`): com o
+    retrato, o turno seguinte de uma conversa de 4779 tokens reaproveitou os 4779 e respondeu igual ao mesmo pedido
+    quase do zero (87 ms contra 3757 ms de prompt).
+  - Números (greedy, low): tool call 280 t/s (73 % de aceitação), texto curto 150–210 t/s, história longa 52 t/s
+    (8 %, a prosa de F4); prefill de 4779 tokens a 1244 t/s. VRAM: sobram 4,6 GiB com ctx 32768 e o drafter.
+  - Fora: imagens, `recipient`/`end_turn` nas mensagens, namespaces de ferramentas; um raciocínio que não volta no
+    histórico (o cliente não manda `reasoning_content`) diverge do vivo logo depois de `<|start|>assistant to=`, e o
+    turno seguinte sai do retrato do fim do prompt (o caso comum).
 - [ ] F6 megakernel para o denso, depois de F2–F5 medidos.

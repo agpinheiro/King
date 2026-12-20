@@ -13,7 +13,7 @@
 use crate::gemv::ty_from_gguf;
 use crate::gemv_fast as ff;
 use crate::mmq::{self, Mmq};
-use crate::muse::{Mat, Muse};
+use crate::muse::{Mat, Muse, Ring};
 use crate::{min_free, upload};
 use king_cuda::{arg, cubin, DevBuf, Device, Function, Launch, Module, Stream};
 use king_gguf::{DflashHparams, Gguf};
@@ -246,6 +246,31 @@ impl MuseDraft {
     /// Esquece as posicoes >= `n` (as do alvo que a verificacao rejeitou). O anel nao guarda o que ja foi sobrescrito: so
     /// vale voltar para dentro da ultima janela de 2048.
     pub fn truncate(&mut self, n: usize) { self.n_pos = self.n_pos.min(n); }
+
+    /// Copia o K/V das camadas (aneis de WIN celulas) para `r` com `n_pos()` posicoes; ver [`Muse::save_ring`].
+    pub fn save_ring(&self, s: &Stream, r: &mut Option<Ring>) -> Res<()> {
+        let bytes: usize = self.layers.iter().map(|l| l.kc.bytes + l.vc.bytes).sum();
+        if r.is_none() { *r = Some(Ring::new(bytes).map_err(e)?); }
+        let r = r.as_mut().unwrap();
+        let mut off = 0;
+        for b in self.layers.iter().flat_map(|l| [&l.kc, &l.vc]) {
+            s.copy_dtod_raw(r.ptr() + off as u64, b.ptr, b.bytes).map_err(e)?;
+            off += b.bytes;
+        }
+        r.n = self.n_pos;
+        Ok(())
+    }
+
+    /// Volta o K/V das camadas para o de `r` (`n_pos()` = r.n).
+    pub fn restore_ring(&mut self, s: &Stream, r: &Ring) -> Res<()> {
+        let mut off = 0;
+        for b in self.layers.iter().flat_map(|l| [&l.kc, &l.vc]) {
+            s.copy_dtod_raw(b.ptr, r.ptr() + off as u64, b.bytes).map_err(e)?;
+            off += b.bytes;
+        }
+        self.n_pos = r.n;
+        Ok(())
+    }
 
     /// `dst = w x`, x f32 [ncols][ldx] (k = `cols` valores; `sw` != 0: silu(x[i]) * x[i + sw]) quantizado em `act.y`. Poucas
     /// colunas (o bloco) pelo `mm_few`, a injecao (ate CH) pelo mmq.

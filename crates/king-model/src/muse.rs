@@ -428,7 +428,7 @@ impl Muse {
             quant(&l.o, pf.att.ptr, NH * HD, NH * HD, 0, pf.y0.ptr)?;
             let (mut av, na) = mm(&l.o, NH * HD, &pf.y0, &pf.a, tmp)?;
             let (mut na_, mut ast, mut wp, mut wn) = (na as i32, (tn * NE) as i32, l.post_attn.ptr, l.ffn_norm.ptr);
-            self.go(self.k.post, (tn as u32, 1), 1024, &mut [arg!(av), arg!(na_), arg!(ast), arg!(wp), arg!(epp_), arg!(x), arg!(wn), arg!(eps_), arg!(xn), arg!(nul)])?;
+            self.go(self.k.post, (tn as u32, 1), 832, &mut [arg!(av), arg!(na_), arg!(ast), arg!(wp), arg!(epp_), arg!(x), arg!(wn), arg!(eps_), arg!(xn), arg!(nul)])?;
             quant(&l.gu, pf.xn.ptr, NE, NE, 0, pf.y0.ptr)?;
             if few(&l.gu, NE) {
                 self.mmq.mm_few(&self.s, l.gu.ty, l.gu.buf.ptr, l.gu.rows, NE, pf.y0.ptr, tn, pf.gu.ptr, 2 * nf).map_err(e)?;
@@ -447,7 +447,7 @@ impl Muse {
             }
             let next = self.layers.get(il + 1).map_or(self.out_norm.ptr, |n| n.attn_norm.ptr);
             let (mut fv, mut ks, mut ast, mut wp, mut wn) = (pf.f.ptr, KS as i32, (tn * NE) as i32, l.post_ffw.ptr, next);
-            self.go(self.k.post, (tn as u32, 1), 1024, &mut [arg!(fv), arg!(ks), arg!(ast), arg!(wp), arg!(epp_), arg!(x), arg!(wn), arg!(eps_), arg!(xn), arg!(nul)])?;
+            self.go(self.k.post, (tn as u32, 1), 832, &mut [arg!(fv), arg!(ks), arg!(ast), arg!(wp), arg!(epp_), arg!(x), arg!(wn), arg!(eps_), arg!(xn), arg!(nul)])?;
             if let Some(j) = self.hook.iter().position(|&h| h == il) {
                 let (mut j_, mut nh, mut fe) = (j as i32, self.hook.len() as i32, pf.feats.as_ref().unwrap().ptr);
                 self.go(self.k.feat, (tn as u32, 1), 256, &mut [arg!(x), arg!(j_), arg!(nh), arg!(fe)])?;
@@ -522,14 +522,14 @@ impl Muse {
                     &mut [arg!(wm), arg!(wl), arg!(wacc), arg!(pos), arg!(cells), arg!(nsp_), arg!(gate), arg!(gated), arg!(pre), arg!(xo)])?;
             self.gemv(&l.o, &a.xo, &a.a, NH * HD)?;
             let (mut av, mut one, mut ast, mut wp, mut wn) = (a.a.ptr, 1i32, NE as i32, l.post_attn.ptr, l.ffn_norm.ptr);
-            self.go(self.k.post, (1, 1), 1024, &mut [arg!(av), arg!(one), arg!(ast), arg!(wp), arg!(epp_), arg!(x), arg!(wn), arg!(eps_), arg!(xn), arg!(xa)])?;
+            self.go(self.k.post, (1, 1), 832, &mut [arg!(av), arg!(one), arg!(ast), arg!(wp), arg!(epp_), arg!(x), arg!(wn), arg!(eps_), arg!(xn), arg!(xa)])?;
             self.gemv(&l.gu, &a.xa, &a.gu, NE)?;
             let fc = self.hp.n_ff as usize / KS;
             self.fast.quant_x(&self.s, a.gu.ptr, 2 * fc, true, fc, KS, a.xd.ptr).map_err(e)?;
             self.fast.gemv_xq(&self.s, l.down.ty, l.down.buf.ptr, KS, a.xd.ptr, true, a.f.ptr, NE, fc).map_err(e)?;
             let next = self.layers.get(il + 1).map_or(self.out_norm.ptr, |n| n.attn_norm.ptr);
             let (mut fv, mut ks, mut ast, mut wp, mut wn) = (a.f.ptr, KS as i32, NE as i32, l.post_ffw.ptr, next);
-            self.go(self.k.post, (1, 1), 1024, &mut [arg!(fv), arg!(ks), arg!(ast), arg!(wp), arg!(epp_), arg!(x), arg!(wn), arg!(eps_), arg!(xn), arg!(xa)])?;
+            self.go(self.k.post, (1, 1), 832, &mut [arg!(fv), arg!(ks), arg!(ast), arg!(wp), arg!(epp_), arg!(x), arg!(wn), arg!(eps_), arg!(xn), arg!(xa)])?;
             if let Some(t) = tap.as_mut() { t(il, self)?; }
         }
         self.gemv(&self.output, &a.xa, &a.logits, NE)?;

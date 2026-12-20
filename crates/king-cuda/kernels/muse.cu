@@ -84,37 +84,85 @@ extern "C" __global__ void __launch_bounds__(1024) muse_norm(const float* x, con
 
 // Fim de um sub-bloco: x += rms_norm(a, eps_post) * w_post; out = rms_norm(x, eps) * w_next (norma do proximo) e a
 // imagem xq de out (so com 1 bloco). a = soma de `na` <= 8 parciais a[i*ast + e], em ordem (o down do FFN vem em 3
-// fatias de K; no prefill, as parciais do split-K do mmq). Blocos de 1024, um por token (linhas de NE); todas as leituras saem juntas no inicio (uma volta de L2
-// so, nao uma por fase).
-extern "C" __global__ void __launch_bounds__(1024) muse_post(const float* a, int na, int ast, const float* wp, float eps_post, float* x,
-                                                             const float* wn, float eps, float* out, float* xq) {
-    __shared__ float sm[32];
-    a += (size_t)blockIdx.x * NE; x += (size_t)blockIdx.x * NE; out += (size_t)blockIdx.x * NE;
-    float v[PER], xv[PER], wpv[PER], wnv[PER], ss = 0.f;
+// fatias de K; no prefill, as parciais do split-K do mmq). Um bloco por token (linhas de NE), 832 threads = 26 warps:
+// a thread tem 8 elementos seguidos (2 float4), o warp w a unidade de 256 (NE = 26 * 256), a lane l o sub-bloco l / 4
+// de 32: o maximo e a soma da imagem int8 saem com 2 shuffles (a mesma conta do xq8_put, so por 4 lanes) e a thread
+// grava os 8 bytes de uma vez. Todas as leituras saem juntas no inicio (uma volta de L2 so, nao uma por fase).
+#define PT 832
+// Soma de quadrados de bloco na MESMA ordem do `bsum` de 1024 threads (a thread virtual vt soma os e = vt + 1024 k em
+// ordem com fma, butterfly no warp, soma sequencial dos 32 warps): bit a bit igual ao laco antigo de 1024 threads, e os
+// logits nao mudam (uma reordenacao de 1 ulp ja bastava para mexer nos empates dos testes). Cada thread entrega seus 8
+// valores em `big` [NE]; as 832 threads fazem as 1024 virtuais (as threads < 192 fazem tambem a vt + 832).
+__device__ float ss_1024(const float* v, float* big, float* sm) {
+    const int t = threadIdx.x, lane = t & 31;
+    *(float4*)(big + 8 * t) = *(const float4*)v; *(float4*)(big + 8 * t + 4) = *(const float4*)(v + 4);
+    __syncthreads();
+    float p = 0.f, q = 0.f;
 #pragma unroll
     for (int k = 0; k < PER; k++) {
-        const int e = threadIdx.x + 1024 * k;
-        const bool in = e < NE;
-        v[k] = 0.f;
-#pragma unroll
-        for (int i = 0; i < 8; i++) if (in && i < na) v[k] += a[(size_t)i * ast + e];
-        xv[k] = in ? x[e] : 0.f; wpv[k] = in ? wp[e] : 0.f; wnv[k] = in ? wn[e] : 0.f;
+        const int e = t + 1024 * k;
+        if (e < NE) p = fmaf(big[e], big[e], p);
+        if (t < 192 && e + PT < NE) q = fmaf(big[e + PT], big[e + PT], q);
     }
+    for (int o = 16; o; o >>= 1) p += __shfl_xor_sync(0xffffffffu, p, o);
+    if (t < 192) for (int o = 16; o; o >>= 1) q += __shfl_xor_sync(0xffffffffu, q, o);
+    if (lane == 0) { sm[t >> 5] = p; if (t < 192) sm[26 + (t >> 5)] = q; }
+    __syncthreads();
+    float r = 0.f;
 #pragma unroll
-    for (int k = 0; k < PER; k++) ss += v[k] * v[k];
-    const float r = rsqrtf(bsum(ss, sm) / NE + eps_post);
-    ss = 0.f;
+    for (int i = 0; i < 32; i++) r += sm[i];
+    return r;
+}
+extern "C" __global__ void __launch_bounds__(PT) muse_post(const float* a, int na, int ast, const float* wp, float eps_post, float* x,
+                                                           const float* wn, float eps, float* out, float* xq) {
+    __shared__ __align__(16) float big[NE];
+    __shared__ float sm[2][32];
+    const int e0 = threadIdx.x * 8;
+    a += (size_t)blockIdx.x * NE + e0; x += (size_t)blockIdx.x * NE + e0; out += (size_t)blockIdx.x * NE + e0;
+    float v[8], xv[8], wpv[8], wnv[8];
+    {
+        float4 t0 = make_float4(0.f, 0.f, 0.f, 0.f), t1 = t0;
 #pragma unroll
-    for (int k = 0; k < PER; k++) {
-        const int e = threadIdx.x + 1024 * k;
-        v[k] = v[k] * r * wpv[k] + xv[k];
-        if (e < NE) x[e] = v[k];
-        ss += v[k] * v[k];
+        for (int i = 0; i < 8; i++) if (i < na) {
+            const float4* p = (const float4*)(a + (size_t)i * ast);
+            const float4 u = p[0], w = p[1];
+            t0.x += u.x; t0.y += u.y; t0.z += u.z; t0.w += u.w; t1.x += w.x; t1.y += w.y; t1.z += w.z; t1.w += w.w;
+        }
+        *(float4*)v = t0; *(float4*)(v + 4) = t1;
+        *(float4*)xv = *(const float4*)x; *(float4*)(xv + 4) = *(const float4*)(x + 4);
+        *(float4*)wpv = *(const float4*)(wp + e0); *(float4*)(wpv + 4) = *(const float4*)(wp + e0 + 4);
+        *(float4*)wnv = *(const float4*)(wn + e0); *(float4*)(wnv + 4) = *(const float4*)(wn + e0 + 4);
     }
-    const float r2 = rsqrtf(bsum(ss, sm) / NE + eps);
+    const float r = rsqrtf(ss_1024(v, big, sm[0]) / NE + eps_post);
 #pragma unroll
-    for (int k = 0; k < PER; k++) v[k] = v[k] * r2 * wnv[k];
-    put_out(v, out, xq);
+    for (int k = 0; k < 8; k++) v[k] = v[k] * r * wpv[k] + xv[k];
+    *(float4*)x = *(float4*)v; *(float4*)(x + 4) = *(float4*)(v + 4);
+    const float r2 = rsqrtf(ss_1024(v, big, sm[1]) / NE + eps);
+    float am = 0.f;
+#pragma unroll
+    for (int k = 0; k < 8; k++) { v[k] = v[k] * r2 * wnv[k]; am = fmaxf(am, fabsf(v[k])); }
+    *(float4*)out = *(float4*)v; *(float4*)(out + 4) = *(float4*)(v + 4);
+    if (xq) {  // imagem int8 (mesma conta e layout do xq8_put): sub-bloco de 32 = 4 lanes seguidas
+        am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 1));
+        am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 2));
+        const float d = am / 127.f, inv = d ? 1.f / d : 0.f;
+        int qs = 0;
+        unsigned lo = 0, hi = 0;
+#pragma unroll
+        for (int k = 0; k < 8; k++) {
+            const int q = (int)roundf(v[k] * inv);
+            qs += q;
+            (k < 4 ? lo : hi) |= (unsigned)(q & 0xFF) << (8 * (k & 3));
+        }
+        qs += __shfl_xor_sync(0xffffffffu, qs, 1);
+        qs += __shfl_xor_sync(0xffffffffu, qs, 2);
+        const int u = threadIdx.x >> 5, l = threadIdx.x & 31;
+        *(uint2*)((signed char*)xq + u * 272 + 8 * l) = make_uint2(lo, hi);
+        if ((l & 3) == 0) {
+            float* xsum = xq + (26 * 272 + 3) / 4;
+            xsum[u * 17 + 2 * (l >> 2)] = d; xsum[u * 17 + 2 * (l >> 2) + 1] = d * (float)qs;
+        }
+    }
 }
 
 // qkv = [q 4096 | k 256 | v 256] (saida do GEMV fundido). Blocos [0,32) q, [32,34) k, [34,36) v; 128 threads.
@@ -155,10 +203,13 @@ extern "C" __global__ void __launch_bounds__(HD) muse_qkv(const float* qkv, int 
 // Atencao de 1 token, parte 1 (split-K): bloco (kv head, fatia de ACH celulas), 256 threads, as 16 cabecas q do grupo.
 // Celulas validas: [0, min(pos + 1, cells)) (no anel SWA com cells = janela, exatamente as da janela; a ordem nao importa).
 // Parciais por (kvh, fatia, cabeca): maximo m, soma l e acumulador sem normalizar [128]. Fatias alem do fim saem logo.
+// Pontuacao: a thread t faz o produto interno inteiro da chave t % 64 com 4 cabecas (t / 64 * 4 ..), sem shuffle, na mesma
+// ordem de soma do warp antigo (32 parciais de 4 dimensoes, depois a arvore do butterfly xor 16, 8, 4, 2, 1): bit a bit
+// igual. As linhas de K na smem tem passo de 132 halves (264 B: as 16 threads de meio warp leem uint2 sem conflito).
 extern "C" __global__ void __launch_bounds__(256) muse_attn(const float* q, const __half* kc, const __half* vc, const unsigned* posp,
                                                            unsigned cells, float scale, float* wm, float* wl, float* wacc) {
     __shared__ __align__(16) float qs[GQA][HD];
-    __shared__ __align__(16) __half ks[ACH][HD], vs[ACH][HD];
+    __shared__ __align__(16) __half ks[ACH][HD + 4], vs[ACH][HD];
     __shared__ float sc[GQA][ACH], mx[GQA], sum[GQA];
     const unsigned n = min(*posp + 1, cells);
     const int kvh = blockIdx.x, sp = blockIdx.y, nsp = gridDim.y, t = threadIdx.x, lane = t & 31, warp = t >> 5;
@@ -183,19 +234,29 @@ extern "C" __global__ void __launch_bounds__(256) muse_attn(const float* q, cons
 #pragma unroll
         for (int r = 0; r < KR; r++) {
             const int i = t + 256 * r;
-            if (i < lim) { ((uint4*)ks)[i] = kr[r]; ((uint4*)vs)[i] = vr[r]; }
+            if (i < lim) { *(uint2*)&ks[i / 16][8 * (i % 16)] = make_uint2(kr[r].x, kr[r].y), *(uint2*)&ks[i / 16][8 * (i % 16) + 4] = make_uint2(kr[r].z, kr[r].w); ((uint4*)vs)[i] = vr[r]; }
         }
     }
     __syncthreads();
-    for (int j = warp; j < nj; j += 8) {  // um warp por chave; a lane cobre 4 dimensoes
-        const uint2 kw = *(const uint2*)(&ks[j][4 * lane]);
-        const float2 k01 = __half22float2(*(const __half2*)&kw.x), k23 = __half22float2(*(const __half2*)&kw.y);
+    {
+        const int j = t & (ACH - 1), h0 = (t / ACH) * (GQA / 4);
+        if (j < nj) {
+#pragma unroll 1
+            for (int h = 0; h < GQA / 4; h++) {
+                float p[32];
 #pragma unroll
-        for (int h = 0; h < GQA; h++) {
-            const float4 qv = *(const float4*)&qs[h][4 * lane];
-            float a = qv.x * k01.x + qv.y * k01.y + qv.z * k23.x + qv.w * k23.y;
-            for (int o = 16; o; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
-            if (lane == 0) sc[h][j] = a * scale;
+                for (int l = 0; l < 32; l++) {
+                    const uint2 kw = *(const uint2*)&ks[j][4 * l];
+                    const float2 k01 = __half22float2(*(const __half2*)&kw.x), k23 = __half22float2(*(const __half2*)&kw.y);
+                    const float4 qv = *(const float4*)&qs[h0 + h][4 * l];
+                    p[l] = qv.x * k01.x + qv.y * k01.y + qv.z * k23.x + qv.w * k23.y;
+                }
+#pragma unroll
+                for (int o = 16; o; o >>= 1)
+#pragma unroll
+                    for (int l = 0; l < o; l++) p[l] += p[l + o];
+                sc[h0 + h][j] = p[0] * scale;
+            }
         }
     }
     __syncthreads();

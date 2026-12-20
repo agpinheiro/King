@@ -11,6 +11,7 @@
 // Conversao byte->float sem I2F: PRMT monta 0x4B0000bb = 2^23 + bb, e o vies sai com um FADD.
 #include <stdint.h>
 #include <cuda_fp16.h>
+#include "iq3s_grid.cuh"
 
 typedef unsigned int u32;
 typedef unsigned char u8;
@@ -28,6 +29,8 @@ template <> struct F<12> { enum { UEL = 256, NCH = 9,  TL = 0, PAD = 4 }; };
 template <> struct F<13> { enum { UEL = 256, NCH = 11, TL = 0, PAD = 4 }; };
 template <> struct F<14> { enum { UEL = 256, NCH = 13, TL = 2, PAD = 4 }; };
 template <> struct F<23> { enum { UEL = 256, NCH = 8,  TL = 8, PAD = 4 }; };
+// IQ3_S: bloco de 110 B guardado em 112 (qs 64 | qh 8 | signs 32 | scales 4 | d 2 | 2 de zeros), 7 pedacos, sem cauda
+template <> struct F<21> { enum { UEL = 256, NCH = 7,  TL = 0, PAD = 4 }; };
 
 __device__ __forceinline__ float hlo(u32 w) { return __half2float(__ushort_as_half((unsigned short)(w & 0xffffu))); }
 __device__ __forceinline__ float hhi(u32 w) { return __half2float(__ushort_as_half((unsigned short)(w >> 16))); }
@@ -186,6 +189,38 @@ template <> __device__ __forceinline__ float unit_dot<23>(const u32* c, u32 t0, 
     return acc;
 }
 
+// IQ3_S (unidade em 28 words: qs c[0..16], qh c[16..18], signs c[18..26], scales c[26], d = lo16(c[27])).
+// Grupo g de 32 elementos: 4 pares de indices de 9 bits (8 do qs + 1 do qh) na iq3s_grid, 4 bytes de sinal, escala
+// d * (1 + 2 * nibble g). Pesos como int8 com sinal: grid ^ m - m, m = 0xff nos bytes negativos (vecdotq.cuh).
+__device__ __forceinline__ void iq3s_pair(const u32* c, int g, int l, u32 qh, u32& v0, u32& v1) {
+    const u32 q = c[2 * g + (l >> 1)] >> (16 * (l & 1));
+    const u32 g0 = iq3s_grid[(q & 0xffu) | ((qh << (8 - 2 * l)) & 256u)];
+    const u32 g1 = iq3s_grid[((q >> 8) & 0xffu) | ((qh << (7 - 2 * l)) & 256u)];
+    const u32 sb = (c[18 + g] >> (8 * l)) & 0xffu;
+    const u32 m0 = __vcmpne4(((sb & 0xFu) * 0x01010101u) & 0x08040201u, 0u), m1 = __vcmpne4(((sb >> 4) * 0x01010101u) & 0x08040201u, 0u);
+    v0 = __vsub4(g0 ^ m0, m0);
+    v1 = __vsub4(g1 ^ m1, m1);
+}
+
+template <> __device__ __forceinline__ float unit_dot<21>(const u32* c, u32, u32, const float* xu, const float*) {
+    const float d = hlo(c[27]);
+    float acc = 0.f;
+#pragma unroll
+    for (int g = 0; g < 8; g++) {
+        const u32 qh = (c[16 + (g >> 2)] >> (8 * (g & 3))) & 0xffu;
+        float a = 0.f;
+#pragma unroll
+        for (int l = 0; l < 4; l++) {
+            u32 v0, v1;
+            iq3s_pair(c, g, l, qh, v0, v1);
+            a = dot4a(v0 ^ 0x80808080u, ld4(xu + 32 * g + 8 * l), B0 + 128.f, a);
+            a = dot4a(v1 ^ 0x80808080u, ld4(xu + 32 * g + 8 * l + 4), B0 + 128.f, a);
+        }
+        acc += d * (float)(1 + 2 * (int)((c[26] >> (4 * g)) & 0xFu)) * a;
+    }
+    return acc;
+}
+
 // ---- variante int8: x quantizado por sub-bloco de 32 (como o Q8_1 do llama.cpp), produtos inteiros com dp4a ----
 // xw = int8 da unidade (words de 4 elementos); ds[2*ib] = d_x do sub-bloco ib, ds[2*ib+1] = d_x * soma(q_x).
 
@@ -307,6 +342,27 @@ template <> __device__ __forceinline__ float unit_dot8<23>(const u32* c, u32 t0,
 #else
         acc += d * (float)(ls - 32) * ds[2 * ib] * (float)s;
 #endif
+    }
+    return acc;
+}
+
+template <> __device__ __forceinline__ float unit_dot8<21>(const u32* c, u32, u32, const int* xw, const float* ds) {
+    const float d = hlo(c[27]);
+    float acc = 0.f;
+#pragma unroll
+    for (int g = 0; g < 8; g++) {
+        const u32 qh = (c[16 + (g >> 2)] >> (8 * (g & 3))) & 0xffu;
+        int4 xl = ldi4(xw + g * 8), xh = ldi4(xw + g * 8 + 4);
+        const int px[8] = {xl.x, xl.y, xl.z, xl.w, xh.x, xh.y, xh.z, xh.w};
+        int s = 0;
+#pragma unroll
+        for (int l = 0; l < 4; l++) {
+            u32 v0, v1;
+            iq3s_pair(c, g, l, qh, v0, v1);
+            s = __dp4a((int)v0, px[2 * l], s);
+            s = __dp4a((int)v1, px[2 * l + 1], s);
+        }
+        acc += d * (float)(1 + 2 * (int)((c[26] >> (4 * g)) & 0xFu)) * ds[2 * g] * (float)s;
     }
     return acc;
 }

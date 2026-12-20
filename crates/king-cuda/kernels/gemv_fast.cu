@@ -1,5 +1,6 @@
 // (F3) GEMV no teto de banda, sobre pesos RE-ARRUMADOS (gemv_fast.rs::repack). Layout, tipos e produtos parciais: gemv_fast.cuh.
 #include "gemv_fast.cuh"
+#include "xq8.cuh"
 
 
 // Warps por bloco W e profundidade P do anel de prefetch (tiles em voo por warp, em smem). A smem do bloco =
@@ -11,6 +12,7 @@ template <> struct C<12> { enum { W = 4, P = 2 }; };
 template <> struct C<13> { enum { W = 4, P = 1 }; };
 template <> struct C<14> { enum { W = 4, P = 1 }; };
 template <> struct C<23> { enum { W = 4, P = 2 }; };
+template <> struct C<21> { enum { W = 4, P = 2 }; };
 
 
 // grid = (ceil(njobs/(W*J)), nmat), block = W*32. Smem: [x | anel de W*P tiles].
@@ -25,7 +27,13 @@ __device__ __forceinline__ float hsigm(float x) { return 1.0f / (1.0f + expf(-x)
 //   as linhas estao permutadas (linha e*4+s = linha original s*2048+e), entao os 4 streams de um `e` caem em 4 lanes
 //   vizinhas e a epilogue faz a[e] = 1/4 * sum_s hxn[s,e] * sigmoid(gate) sem escrever o gate.
 // SW (matriz down do MoE): x e a linha [gate(cols) | up(cols)] do gate-up e o x montado e silu(gate) * up (fusao do swiglu).
-template <int TY, bool I8, int WO = 0, int PO = 0, bool HU = false, int NT = 1, bool SW = false>
+// SEG (U nem multiplo nem divisor de 32, ex. 26 e 78 unidades do Muse Glimmer): o warp cuida das linhas [J*w, J*w + J),
+// percorre os tiles que as cobrem (o primeiro e o ultimo podem ser lidos tambem pelo vizinho) e soma cada linha do tile
+// com uma reducao de warp mascarada; a linha sai quando o tile que tem a sua ultima unidade termina.
+// XQ (so int8, NT = 1): x ja e a imagem da smem feita por `gemv_fast_xq8` (x_stride em floats entre imagens); o bloco so a
+// copia com cp.async, antes dos pesos. Sem XQ cada bloco quantiza o x inteiro atras dos pesos ja pedidos (no Muse,
+// x de 6656-19968: 15-50 us por GEMV).
+template <int TY, bool I8, int WO = 0, int PO = 0, bool HU = false, int NT = 1, bool SW = false, bool SEG = false, bool XQ = false>
 __device__ __forceinline__ void body(const u8* __restrict__ w, const int* __restrict__ ids, const float* __restrict__ x,
                                      long long x_stride, float* __restrict__ y, int rows, int U, int J, long long mat_bytes,
                                      const float* __restrict__ hxn = nullptr, float* __restrict__ ha = nullptr, float* __restrict__ hinj = nullptr, int ydiv = 1) {
@@ -47,8 +55,10 @@ __device__ __forceinline__ void body(const u8* __restrict__ w, const int* __rest
     const int tpj = U >= 32 ? U / 32 : 1, rpj = U >= 32 ? 1 : 32 / U;
     const int jobs = (rows + rpj - 1) / rpj;
     const int job0 = (blockIdx.x * W + warp) * J;
-    const int S = min(J, jobs - job0) * tpj;  // tiles deste warp; <= 0: sem trabalho
-    const long long tile0 = (long long)job0 * tpj;
+    const int r0 = job0, r1 = SEG ? min(rows, r0 + J) : 0;  // SEG: linhas [r0, r1)
+    const long long tile0 = SEG ? (r0 < r1 ? (long long)r0 * U / 32 : 0) : (long long)job0 * tpj;
+    // tiles deste warp; <= 0: sem trabalho
+    const int S = SEG ? (r0 < r1 ? (int)(((long long)r1 * U - 1) / 32 - tile0 + 1) : 0) : min(J, jobs - job0) * tpj;
 
     auto issue = [&](int s) {  // tile s -> slot s % P; sempre fecha um grupo (contagem uniforme)
         if (s < S) {
@@ -62,15 +72,22 @@ __device__ __forceinline__ void body(const u8* __restrict__ w, const int* __rest
         }
         cp_commit();
     };
+    static_assert(!XQ || (I8 && NT == 1 && !SW && !HU), "XQ: int8, 1 coluna");
+    if constexpr (XQ) {  // grupo mais antigo: a imagem de x chega antes dos pesos
+        const u8* xg = (const u8*)(x + (long long)(blockIdx.y / ydiv) * x_stride);
+        for (int i = threadIdx.x; i < xwords / 4; i += W * 32) cp16((u8*)xs0 + i * 16, xg + i * 16);
+        cp_commit();
+    }
 #pragma unroll
     for (int p = 0; p < P; p++) issue(p);  // os pesos saem antes de x ser preparado
+    if constexpr (XQ) cp_wait<P>();
 
     // x -> smem com folga por unidade. f32: nos K-quants tambem as somas de cada sub-bloco de 32 (termo `min`).
     // int8: quantiza cada sub-bloco de 32 (d = amax/127) e guarda d e d*soma(q) (xsum).
     // NT colunas: coluna tc em x + (blockIdx.y*NT + tc)*x_stride (grupos de experts do prefill; densa: grid.y = 1);
     // NT == 1: x + (blockIdx.y/ydiv)*x_stride
 #pragma unroll 1
-    for (int tc = 0; tc < NT; tc++) {
+    for (int tc = 0; tc < (XQ ? 0 : NT); tc++) {
     float* xs = xs0 + (long long)tc * xwords;
     const float* xg = NT == 1 ? x + (long long)(blockIdx.y / ydiv) * x_stride : x + ((long long)blockIdx.y * NT + tc) * x_stride;
     float* xsum = I8 ? xs + (U * (Fm::UEL + XPAD) + 3) / 4 : xs + U * (Fm::UEL + Fm::PAD);
@@ -167,6 +184,55 @@ __device__ __forceinline__ void body(const u8* __restrict__ w, const int* __rest
     __syncthreads();
     if (S <= 0) return;
 
+    if constexpr (SEG) {
+        float run[NT];
+#pragma unroll
+        for (int tc = 0; tc < NT; tc++) run[tc] = 0.f;
+        for (int s = 0; s < S; s++) {
+            cp_wait<P - 1>();
+            __syncwarp();
+            const u8* sl = ring + (s % P) * TILE_BYTES;
+            u32 c[NW], t0 = 0, t1 = 0;
+#pragma unroll
+            for (int k = 0; k < Fm::NCH; k++) {
+                uint4 v = *((const uint4*)sl + k * 32 + lane);
+                c[4 * k] = v.x; c[4 * k + 1] = v.y; c[4 * k + 2] = v.z; c[4 * k + 3] = v.w;
+            }
+            const u8* tp = sl + Fm::NCH * 512;
+            if (TL == 2) t0 = ((const unsigned short*)tp)[lane];
+            if (TL == 4) t0 = ((const u32*)tp)[lane];
+            if (TL == 8) { uint2 v = ((const uint2*)tp)[lane]; t0 = v.x; t1 = v.y; }
+            __syncwarp();
+            issue(s + P);
+            const long long tb = (tile0 + s) * 32, i = tb + lane;
+            const int uu = (int)(i % U), row = (int)(i / U);  // unidade fora de [r0, r1): conta e descarta
+            float p[NT];
+#pragma unroll
+            for (int tc = 0; tc < NT; tc++) {
+                float* xs = xs0 + (long long)tc * xwords;
+                float* xsum = I8 ? xs + (U * (Fm::UEL + XPAD) + 3) / 4 : xs + U * (Fm::UEL + Fm::PAD);
+                if (I8) p[tc] = unit_dot8<TY>(c, t0, t1, (const int*)((const char*)xs + uu * (Fm::UEL + XPAD)), xsum + uu * DS);
+                else p[tc] = unit_dot<TY>(c, t0, t1, xs + uu * (Fm::UEL + Fm::PAD), xsum + uu * (Fm::UEL / 32));
+            }
+            const int rlo = max(r0, (int)(tb / U)), rhi = min(r1 - 1, (int)((tb + 31) / U));
+            for (int r = rlo; r <= rhi; r++) {
+#pragma unroll
+                for (int tc = 0; tc < NT; tc++) {
+                    float v = row == r ? p[tc] : 0.f;
+                    for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+                    run[tc] += v;
+                }
+                if ((long long)(r + 1) * U - 1 <= tb + 31) {  // a linha r termina neste tile
+#pragma unroll
+                    for (int tc = 0; tc < NT; tc++) {
+                        if (lane == 0) y[((long long)blockIdx.y * NT + tc) * rows + r] = run[tc];
+                        run[tc] = 0.f;
+                    }
+                }
+            }
+        }
+        return;
+    }
     float acc[NT];
 #pragma unroll
     for (int tc = 0; tc < NT; tc++) acc[tc] = 0.f;
@@ -235,18 +301,20 @@ GEMV(q4_k, 12, true, 8)
 GEMV(q5_k, 13, true, 8)
 GEMV(q6_k, 14, true, 8)
 GEMV(iq4_xs, 23, true, 8)
+GEMV(iq3_s, 21, false, )
+GEMV(iq3_s, 21, true, 8)
 // NT colunas de x (tokens) por lancamento: coluna tc do bloco y em x + (y*NT + tc)*x_stride, matriz ids[y] (ou y), saida
 // y[(y*NT + tc)*rows + r]. Densa: ids = 0, grid.y = 1; prefill: um bloco y por grupo de ate NT tokens do mesmo expert.
 #define GEMVN(NAME, TY, I8, SUF, N)                                                                                          extern "C" __global__ void __launch_bounds__(C<TY>::W * 32) gemv_fast##SUF##_##NAME##_n##N(                                    const u8* w, const int* ids, const float* x, long long x_stride, float* y, int rows, int U, int J, long long mat_bytes, int ydiv) {         body<TY, I8, 0, 0, false, N>(w, ids, x, x_stride, y, rows, U, J, mat_bytes);                                        }
-#define GEMVNS(N) GEMVN(f32, 0, false, , N) GEMVN(q8_0, 8, false, , N) GEMVN(q4_k, 12, false, , N) GEMVN(q5_k, 13, false, , N) GEMVN(q6_k, 14, false, , N) GEMVN(iq4_xs, 23, false, , N) GEMVN(q8_0, 8, true, 8, N) GEMVN(q4_k, 12, true, 8, N) GEMVN(q5_k, 13, true, 8, N) GEMVN(q6_k, 14, true, 8, N) GEMVN(iq4_xs, 23, true, 8, N)
+#define GEMVNS(N) GEMVN(f32, 0, false, , N) GEMVN(q8_0, 8, false, , N) GEMVN(q4_k, 12, false, , N) GEMVN(q5_k, 13, false, , N) GEMVN(q6_k, 14, false, , N) GEMVN(iq4_xs, 23, false, , N) GEMVN(q8_0, 8, true, 8, N) GEMVN(q4_k, 12, true, 8, N) GEMVN(q5_k, 13, true, 8, N) GEMVN(q6_k, 14, true, 8, N) GEMVN(iq4_xs, 23, true, 8, N) GEMVN(iq3_s, 21, false, , N) GEMVN(iq3_s, 21, true, 8, N)
 GEMVNS(2) GEMVNS(3) GEMVNS(4) GEMVNS(8)
 
 // Down do MoE com o swiglu no staging de x (SW): `_sw` (1 coluna, ids/ydiv como o GEMV normal) e `_sw_n{2,3,4}`.
 #define GEMVSW(NAME, TY, I8, SUF)                                                                                            extern "C" __global__ void __launch_bounds__(C<TY>::W * 32) gemv_fast##SUF##_##NAME##_sw(                                       const u8* w, const int* ids, const float* x, long long x_stride, float* y, int rows, int U, int J, long long mat_bytes, int ydiv) {         body<TY, I8, 0, 0, false, 1, true>(w, ids, x, x_stride, y, rows, U, J, mat_bytes, nullptr, nullptr, nullptr, ydiv);                  }
 #define GEMVSWN(NAME, TY, I8, SUF, N)                                                                                        extern "C" __global__ void __launch_bounds__(C<TY>::W * 32) gemv_fast##SUF##_##NAME##_sw_n##N(                                  const u8* w, const int* ids, const float* x, long long x_stride, float* y, int rows, int U, int J, long long mat_bytes, int ydiv) {         body<TY, I8, 0, 0, false, N, true>(w, ids, x, x_stride, y, rows, U, J, mat_bytes);                                                  }
 #define GEMVSWS(NAME, TY, I8, SUF) GEMVSW(NAME, TY, I8, SUF) GEMVSWN(NAME, TY, I8, SUF, 2) GEMVSWN(NAME, TY, I8, SUF, 3) GEMVSWN(NAME, TY, I8, SUF, 4) GEMVSWN(NAME, TY, I8, SUF, 8)
-GEMVSWS(q8_0, 8, false, ) GEMVSWS(q4_k, 12, false, ) GEMVSWS(q5_k, 13, false, ) GEMVSWS(q6_k, 14, false, ) GEMVSWS(iq4_xs, 23, false, )
-GEMVSWS(q8_0, 8, true, 8) GEMVSWS(q4_k, 12, true, 8) GEMVSWS(q5_k, 13, true, 8) GEMVSWS(q6_k, 14, true, 8) GEMVSWS(iq4_xs, 23, true, 8)
+GEMVSWS(q8_0, 8, false, ) GEMVSWS(q4_k, 12, false, ) GEMVSWS(q5_k, 13, false, ) GEMVSWS(q6_k, 14, false, ) GEMVSWS(iq4_xs, 23, false, ) GEMVSWS(iq3_s, 21, false, )
+GEMVSWS(q8_0, 8, true, 8) GEMVSWS(q4_k, 12, true, 8) GEMVSWS(q5_k, 13, true, 8) GEMVSWS(q6_k, 14, true, 8) GEMVSWS(iq4_xs, 23, true, 8) GEMVSWS(iq3_s, 21, true, 8)
 
 extern "C" __global__ void __launch_bounds__(C<14>::W * 32) gemv_fast_q6_k_hcup(
     const u8* w, const int* ids, const float* x, long long x_stride, float* y, int rows, int U, int J, long long mat_bytes,
@@ -261,3 +329,41 @@ HCUPN(2) HCUPN(3) HCUPN(4) HCUPN(8)
 #define SWEEP(NAME, TY, I8, SUF)     GEMVWP(NAME, TY, I8, SUF, 2, 3) GEMVWP(NAME, TY, I8, SUF, 2, 6) GEMVWP(NAME, TY, I8, SUF, 3, 4) GEMVWP(NAME, TY, I8, SUF, 4, 2)     GEMVWP(NAME, TY, I8, SUF, 4, 3) GEMVWP(NAME, TY, I8, SUF, 6, 2) GEMVWP(NAME, TY, I8, SUF, 8, 1) GEMVWP(NAME, TY, I8, SUF, 8, 2)     GEMVWP(NAME, TY, I8, SUF, 4, 1) GEMVWP(NAME, TY, I8, SUF, 2, 2)
 SWEEP(q8_0, 8, false, )
 SWEEP(q8_0, 8, true, 8)
+
+// SEG (linhas com U fora de {multiplos, divisores de 32}): `_seg` e `_sw_seg`, 1 coluna.
+#define GEMVSEG(NAME, TY, I8, SUF)                                                                                           \
+    extern "C" __global__ void __launch_bounds__(C<TY>::W * 32) gemv_fast##SUF##_##NAME##_seg(                                  \
+        const u8* w, const int* ids, const float* x, long long x_stride, float* y, int rows, int U, int J, long long mat_bytes, int ydiv) { \
+        body<TY, I8, 0, 0, false, 1, false, true>(w, ids, x, x_stride, y, rows, U, J, mat_bytes, nullptr, nullptr, nullptr, ydiv);   \
+    }                                                                                                                         \
+    extern "C" __global__ void __launch_bounds__(C<TY>::W * 32) gemv_fast##SUF##_##NAME##_sw_seg(                               \
+        const u8* w, const int* ids, const float* x, long long x_stride, float* y, int rows, int U, int J, long long mat_bytes, int ydiv) { \
+        body<TY, I8, 0, 0, false, 1, true, true>(w, ids, x, x_stride, y, rows, U, J, mat_bytes, nullptr, nullptr, nullptr, ydiv);    \
+    }
+GEMVSEG(q4_k, 12, false, ) GEMVSEG(q5_k, 13, false, ) GEMVSEG(q6_k, 14, false, ) GEMVSEG(iq4_xs, 23, false, ) GEMVSEG(iq3_s, 21, false, )
+GEMVSEG(q4_k, 12, true, 8) GEMVSEG(q5_k, 13, true, 8) GEMVSEG(q6_k, 14, true, 8) GEMVSEG(iq4_xs, 23, true, 8) GEMVSEG(iq3_s, 21, true, 8)
+
+// XQ (x pre-quantizado): `gemv_fast8_{tipo}_xq` (U multiplo/divisor de 32) e `_seg_xq`, 1 coluna.
+#define GEMVXQ(NAME, TY)                                                                                                     \
+    extern "C" __global__ void __launch_bounds__(C<TY>::W * 32) gemv_fast8_##NAME##_xq(                                     \
+        const u8* w, const int* ids, const float* x, long long x_stride, float* y, int rows, int U, int J, long long mat_bytes, int ydiv) { \
+        body<TY, true, 0, 0, false, 1, false, false, true>(w, ids, x, x_stride, y, rows, U, J, mat_bytes, nullptr, nullptr, nullptr, ydiv); \
+    }                                                                                                                         \
+    extern "C" __global__ void __launch_bounds__(C<TY>::W * 32) gemv_fast8_##NAME##_seg_xq(                                 \
+        const u8* w, const int* ids, const float* x, long long x_stride, float* y, int rows, int U, int J, long long mat_bytes, int ydiv) { \
+        body<TY, true, 0, 0, false, 1, false, true, true>(w, ids, x, x_stride, y, rows, U, J, mat_bytes, nullptr, nullptr, nullptr, ydiv); \
+    }
+GEMVXQ(q4_k, 12) GEMVXQ(q5_k, 13) GEMVXQ(q6_k, 14) GEMVXQ(iq4_xs, 23) GEMVXQ(iq3_s, 21)
+
+// Imagem int8 de x (xq8.cuh) para os `_xq`: grid = (ceil(cols/32/8), nimg), 256 threads, um sub-bloco de 32 por warp.
+// Imagem i: x + i*x_stride (sw: linha [gate | up], monta silu(gate)*up como o prologo) -> out + i*out_stride.
+extern "C" __global__ void __launch_bounds__(256) gemv_fast_xq8(const float* __restrict__ x, long long x_stride, int cols, int sw,
+                                                                float* __restrict__ out, long long out_stride) {
+    const int lane = threadIdx.x & 31, sb = blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (sb >= cols / 32) return;
+    const float* xg = x + (long long)blockIdx.y * x_stride;
+    const int e = sb * 32 + lane;
+    float t = xg[e];
+    if (sw) t = t * hsigm(t) * xg[cols + e];
+    xq8_put(t, sb, cols / 256, out + (long long)blockIdx.y * out_stride);
+}

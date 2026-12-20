@@ -11,6 +11,7 @@ fn bad(msg: String) -> king_cuda::Error {
 }
 
 /// (elementos por unidade, bytes por unidade, bytes de cauda). Pedacos de 16 B primeiro, cauda (2/4/8 B) depois.
+/// IQ3_S: o bloco de 110 B ocupa 112 (2 B de zeros no fim), sete pedacos inteiros.
 fn unit(ty: GgmlType) -> Option<(usize, usize, usize)> {
     Some(match ty {
         GgmlType::F32 => (4, 16, 0),
@@ -19,11 +20,15 @@ fn unit(ty: GgmlType) -> Option<(usize, usize, usize)> {
         GgmlType::Q5K => (256, 176, 0),
         GgmlType::Q6K => (256, 210, 2),
         GgmlType::IQ4XS => (256, 136, 8),
+        GgmlType::IQ3S => (256, 112, 0),
         _ => return None,
     })
 }
 
 pub fn supported(ty: GgmlType) -> bool { unit(ty).is_some() }
+
+/// Linhas de `u` unidades que nao cabem nos modos de tile (uma linha = U/32 tiles, ou 32/U linhas por tile): kernel `_seg`.
+fn seg(u: usize) -> bool { u % 32 != 0 && 32 % u != 0 }
 
 /// Bytes de uma matriz `rows x cols` repacked (unidades arredondadas para tiles de 32, com zeros).
 pub fn packed_len(ty: GgmlType, rows: usize, cols: usize) -> usize {
@@ -36,20 +41,21 @@ pub fn repack(ty: GgmlType, src: &[u8], rows: usize, cols: usize) -> Result<Vec<
     let (uel, ub, tail) = unit(ty).ok_or(format!("{ty:?}: sem kernel rapido"))?;
     if cols % uel != 0 { return Err(format!("{ty:?}: cols {cols} nao e multiplo de {uel}")); }
     if src.len() != rows * ty.row_bytes(cols) { return Err(format!("{ty:?}: {} bytes, esperava {}", src.len(), rows * ty.row_bytes(cols))); }
-    let u_row = cols / uel;
-    if u_row < 32 && 32 % u_row != 0 { return Err(format!("{ty:?}: {u_row} unidades por linha nao divide 32")); }
+    let u_row = cols / uel; // qualquer: fora de {multiplos, divisores de 32} o kernel e o `_seg`
     let nch = (ub - tail) / 16;
     let tile = 32 * ub;
     let mut out = vec![0u8; packed_len(ty, rows, cols)];
     let mut u = vec![0u8; ub];
+    let sb = ty.row_bytes(uel); // bytes de uma unidade no GGUF (= ub, menos no IQ3_S)
     for i in 0..rows * u_row {
-        let s = &src[i * ub..(i + 1) * ub]; // 1 unidade = ub bytes consecutivos (2 blocos Q8_0 = 68, 1 bloco nos demais)
+        let s = &src[i * sb..(i + 1) * sb]; // 1 unidade = sb bytes consecutivos (2 blocos Q8_0 = 68, 1 bloco nos demais)
         match ty {
             GgmlType::Q8_0 => { // [d0 q0 d1 q1] -> [q0 q1 d0 d1]
                 u[..32].copy_from_slice(&s[2..34]); u[32..64].copy_from_slice(&s[36..68]);
                 u[64..66].copy_from_slice(&s[0..2]); u[66..68].copy_from_slice(&s[34..36]);
             }
             GgmlType::IQ4XS => { u[..128].copy_from_slice(&s[8..]); u[128..].copy_from_slice(&s[..8]); } // cabecalho vira cauda
+            GgmlType::IQ3S => { u[..108].copy_from_slice(&s[2..]); u[108..110].copy_from_slice(&s[..2]); } // d no fim, u[110..112] = 0
             _ => u.copy_from_slice(s),
         }
         let (t, lane) = (i / 32, i % 32);
@@ -98,6 +104,17 @@ const TARGET_BLOCKS: usize = 164;
 /// Limite de smem dinamica por bloco: ~96 KiB (precisa do atributo; 1 bloco por SM), ou 48 KiB com QR_BIGSMEM=0.
 /// Colunas por lancamento no `gemv_t` (QR_NT, padrao 8; kernels de 1-4 e 8).
 pub fn nt_max() -> usize { std::env::var("QR_NT").ok().and_then(|v| v.parse().ok()).unwrap_or(8usize).clamp(1, 8) }
+fn tname(ty: GgmlType) -> king_cuda::Result<&'static str> {
+    Ok(match ty {
+        GgmlType::Q8_0 => "q8_0",
+        GgmlType::Q4K => "q4_k",
+        GgmlType::Q5K => "q5_k",
+        GgmlType::Q6K => "q6_k",
+        GgmlType::IQ4XS => "iq4_xs",
+        GgmlType::IQ3S => "iq3_s",
+        _ => return Err(bad(format!("gemv_fast: {ty:?} sem kernel"))),
+    })
+}
 fn smem_limit() -> usize { if std::env::var("QR_BIGSMEM").is_ok_and(|v| v == "0") { 48 * 1024 } else { 96 * 1024 } }
 
 /// (warps por bloco, tiles em voo por warp) - espelha `C<TY>` em gemv_fast.cu.
@@ -105,7 +122,7 @@ fn cfg(ty: GgmlType) -> (usize, usize) {
     match ty {
         GgmlType::F32 => (4, 6),
         GgmlType::Q8_0 => (4, 3),
-        GgmlType::Q4K | GgmlType::IQ4XS => (4, 2),
+        GgmlType::Q4K | GgmlType::IQ4XS | GgmlType::IQ3S => (4, 2),
         _ => (4, 1),
     }
 }
@@ -118,6 +135,10 @@ fn smem_nt(ty: GgmlType, cols: usize, int8: bool, nt: usize, nw: usize, p: usize
                  else { (u * (uel + if ty == GgmlType::F32 { 0 } else { 4 }) + cols / 32).div_ceil(4) * 4 };
     xwords * 4 * nt + nw * p * 32 * ub
 }
+
+/// Floats da imagem int8 de um x de `cols` (unidades de 256) feita por `Fast::quant_x`: o que o prologo int8 do kernel
+/// poe na smem (mesma conta do `smem_nt`).
+pub fn xq_words(cols: usize) -> usize { let u = cols / 256; ((u * 272).div_ceil(4) + u * 17).div_ceil(4) * 4 }
 
 /// `int8`: x quantizado em int8 por sub-bloco de 32 (como o Q8_1 do llama.cpp) + dp4a; erro ~1e-3 relativo.
 /// `!int8`: x em f32, igual ao F2 a 1e-5. O F32 (roteador) e sempre f32.
@@ -141,19 +162,20 @@ impl Fast {
         !(matches!(ty, GgmlType::Q8_0 | GgmlType::Q6K) && f32_ok)
     }
 
-    fn func(&self, ty: GgmlType, int8: bool, nt: usize, sw: bool) -> king_cuda::Result<Function> {
+    fn func(&self, ty: GgmlType, int8: bool, nt: usize, sw: bool) -> king_cuda::Result<Function> { self.func_seg(ty, int8, nt, sw, false) }
+
+    fn func_seg(&self, ty: GgmlType, int8: bool, nt: usize, sw: bool, sg: bool) -> king_cuda::Result<Function> {
         let n = match ty {
             GgmlType::F32 if sw => return Err(bad("gemv_fast: F32 sem variante swiglu".into())),
             GgmlType::F32 if nt > 1 => return self.m.function(&format!("gemv_fast_f32_n{nt}")),
             GgmlType::F32 => return self.m.function("gemv_fast_f32"),
-            GgmlType::Q8_0 => "q8_0",
-            GgmlType::Q4K => "q4_k",
-            GgmlType::Q5K => "q5_k",
-            GgmlType::Q6K => "q6_k",
-            GgmlType::IQ4XS => "iq4_xs",
-            _ => return Err(bad(format!("gemv_fast: {ty:?} sem kernel"))),
+            _ => tname(ty)?,
         };
         let sfx = if sw { "_sw" } else { "" };
+        if sg {
+            if nt > 1 { return Err(bad(format!("gemv_fast {ty:?}: linha fora dos tiles so com 1 coluna"))); }
+            return self.m.function(&format!("gemv_fast{}_{n}{sfx}_seg", if int8 { "8" } else { "" }));
+        }
         if nt > 1 { return self.m.function(&format!("gemv_fast{}_{n}{sfx}_n{nt}", if int8 { "8" } else { "" })); }
         self.m.function(&format!("gemv_fast{}_{n}{sfx}{}", if int8 { "8" } else { "" }, if sw { String::new() } else { self.wp_suffix(ty) }))
     }
@@ -228,6 +250,7 @@ impl Fast {
     fn launch_cols(&self, s: &Stream, ty: GgmlType, w: u64, x: u64, x_stride: usize, y: u64, rows: usize, cols: usize, nt: usize, sw: bool) -> king_cuda::Result<()> {
         let (uel, _, _) = unit(ty).ok_or_else(|| bad(format!("gemv_fast: {ty:?} sem kernel")))?;
         let u = cols / uel;
+        if seg(u) { return Err(bad(format!("gemv_fast {ty:?}: {u} unidades por linha so com 1 coluna"))); }
         let rpj = if u >= 32 { 1 } else { 32 / u };
         let jobs = rows.div_ceil(rpj);
         let int8 = self.use_int8(ty, rows, cols);
@@ -251,6 +274,7 @@ impl Fast {
                   rows: usize, cols: usize, sw: bool) -> king_cuda::Result<()> {
         let (uel, _, _) = unit(ty).ok_or_else(|| bad(format!("gemv_fast: {ty:?} sem kernel")))?;
         let u = cols / uel;
+        if seg(u) { return Err(bad(format!("gemv_fast {ty:?}: {u} unidades por linha so com 1 coluna"))); }
         let rpj = if u >= 32 { 1 } else { 32 / u };
         let jobs = rows.div_ceil(rpj);
         let int8 = self.use_int8(ty, rows, cols);
@@ -284,13 +308,36 @@ impl Fast {
     /// `batch_y` com `sw` (ver `gemv_t_sw`): `x_stride` e o stride das linhas `[gate | up]` (2*cols).
     pub fn batch_y_sw(&self, s: &Stream, ty: GgmlType, w: u64, ids: u64, nmat: usize, x: u64, x_stride: usize, ydiv: usize, y: u64,
                       rows: usize, cols: usize, sw: bool) -> king_cuda::Result<()> {
+        self.launch1(s, ty, w, ids, nmat, x, x_stride, ydiv, y, rows, cols, sw, false)
+    }
+
+    /// Imagens int8 de `nimg` vetores (o i-esimo em `x + i*x_stride` floats; `sw`: a linha `[gate | up]` vira
+    /// silu(gate)*up) em `out + i*xq_words(cols)`, para o `gemv_xq`. Mesma quantizacao do prologo int8 dos GEMV.
+    pub fn quant_x(&self, s: &Stream, x: u64, x_stride: usize, sw: bool, cols: usize, nimg: usize, out: u64) -> king_cuda::Result<()> {
+        if cols % 256 != 0 { return Err(bad(format!("quant_x: cols {cols} nao e multiplo de 256"))); }
+        let (mut x, mut xs, mut c, mut sw_, mut o, mut os) = (x, x_stride as i64, cols as i32, sw as i32, out, xq_words(cols) as i64);
+        let cfg = Launch { grid: ((cols / 32).div_ceil(8) as u32, nimg as u32, 1), block: (256, 1, 1), smem: 0 };
+        // SAFETY: assinatura de gemv_fast_xq8: (x, x_stride, cols, sw, out, out_stride).
+        unsafe { s.launch(self.m.function("gemv_fast_xq8")?, cfg, &mut [arg!(x), arg!(xs), arg!(c), arg!(sw_), arg!(o), arg!(os)]) }
+    }
+
+    /// `nmat` matrizes consecutivas (como `batch`, int8) com x ja quantizado por `quant_x`: a matriz j le a imagem
+    /// `xq + j*xq_words(cols)` se `per_mat`, senao todas a mesma.
+    pub fn gemv_xq(&self, s: &Stream, ty: GgmlType, w: u64, nmat: usize, xq: u64, per_mat: bool, y: u64, rows: usize, cols: usize) -> king_cuda::Result<()> {
+        self.launch1(s, ty, w, 0, nmat, xq, if per_mat { xq_words(cols) } else { 0 }, 1, y, rows, cols, false, true)
+    }
+
+    fn launch1(&self, s: &Stream, ty: GgmlType, w: u64, ids: u64, nmat: usize, x: u64, x_stride: usize, ydiv: usize, y: u64,
+               rows: usize, cols: usize, sw: bool, xq: bool) -> king_cuda::Result<()> {
         let (uel, _, _) = unit(ty).ok_or_else(|| bad(format!("gemv_fast: {ty:?} sem kernel")))?;
+        if xq && uel != 256 { return Err(bad(format!("gemv_xq {ty:?}: so unidades de 256"))); }
         if cols % uel != 0 { return Err(bad(format!("gemv_fast {ty:?}: cols {cols} nao e multiplo de {uel}"))); }
         let u = cols / uel;
-        if u < 32 && 32 % u != 0 { return Err(bad(format!("gemv_fast {ty:?}: {u} unidades por linha nao divide 32"))); }
-        let rpj = if u >= 32 { 1 } else { 32 / u };
+        let sg = seg(u); // J = linhas por warp
+        if sg && ty == GgmlType::F32 { return Err(bad(format!("gemv_fast F32: {u} unidades por linha"))); }
+        let rpj = if u >= 32 || sg { 1 } else { 32 / u };
         let jobs = rows.div_ceil(rpj);
-        let int8 = self.use_int8(ty, rows, cols);
+        let int8 = xq || self.use_int8(ty, rows, cols);
         let (nw, p) = self.wp(ty).unwrap_or_else(|| cfg(ty));
         // J=16 e o melhor com muitas matrizes por lancamento (medido na F3: 4 e 8 perdem 5-40%), mas um unico GEMV de
         // poucas linhas (hc_down 260, roteador 256, hc_up 8192/32) vira 4-30 blocos e deixa 50-80 SMs parados (47 us
@@ -299,10 +346,17 @@ impl Fast {
         let jvar = if ids != 0 { "QR_JE" } else { "QR_J" };
         // experts (ids no dispositivo): J=4 medido (150,1 t/s; J=2/3/8/13-16 deram 145/145/148/137-146)
         let jpw = std::env::var(jvar).ok().and_then(|v| v.parse().ok())
-            .unwrap_or_else(|| if ids != 0 { 4 } else { (jobs * nmat).div_ceil(nw * target).clamp(1, 16) });
+            .unwrap_or_else(|| match (ids != 0, sg) {
+                (true, _) => 4,
+                // seg: J linhas por warp (~0,8 tile por linha com U=26) e cada bloco prepara o x inteiro; uma onda so
+                // de ~`target` blocos paga esse prologo uma vez (Muse: 31,5 -> 35,5 t/s contra J<=16)
+                (false, true) => (jobs * nmat).div_ceil(nw * target).max(1),
+                (false, false) => (jobs * nmat).div_ceil(nw * target).clamp(1, 16),
+            });
         let smem = smem_nt(ty, cols, int8, 1, nw, p);
         if smem > smem_limit() { return Err(bad(format!("gemv_fast {ty:?}: smem {smem} B passa de {} B", smem_limit()))); }
-        let func = self.func(ty, int8, 1, sw)?;
+        let func = if xq { self.m.function(&format!("gemv_fast8_{}{}_xq", tname(ty)?, if sg { "_seg" } else { "" }))? }
+                   else if sg { self.func_seg(ty, int8, 1, sw, true)? } else { self.func(ty, int8, 1, sw)? };
         if smem > 48 * 1024 { func.set_max_dynamic_smem(smem as u32)?; }
         let (mut wp, mut ids, mut x, mut y) = (w, ids, x, y);
         let (mut j_, mut yd) = (jpw as i32, ydiv as i32);
@@ -346,6 +400,16 @@ mod tests {
             a.sort_unstable(); b.sort_unstable();
             assert_eq!(a, b, "{ty:?}");
         }
+        // IQ3_S: 110 B -> 112 por unidade, d no fim; os bytes do GGUF ficam todos, mais 2 zeros por bloco
+        let (rows, cols) = (32, 512);
+        let src: Vec<u8> = (0..rows * 220).map(|i| (i * 7 + i / 251) as u8 | 1).collect();
+        let out = repack(GgmlType::IQ3S, &src, rows, cols).unwrap();
+        assert_eq!(out.len(), packed_len(GgmlType::IQ3S, rows, cols));
+        assert_eq!(out.len(), rows * 2 * 112);
+        assert_eq!(out.iter().filter(|&&b| b == 0).count(), rows * 2 * 2);
+        let (mut a, mut b): (Vec<u8>, Vec<u8>) = (src.clone(), out.into_iter().filter(|&b| b != 0).collect());
+        a.sort_unstable(); b.sort_unstable();
+        assert_eq!(a, b);
         assert!(repack(GgmlType::Q4K, &[0; 10], 1, 256).is_err());
         assert!(repack(GgmlType::F16, &[0; 8], 1, 4).is_err());
     }
@@ -353,6 +417,9 @@ mod tests {
     /// Roda `rows` linhas de `name` (a partir de `row0`) e compara com `dot_row` em f64 e com o F2.
     fn real(name: &str, row0: usize, rows: usize) {
         let Some(gg) = open() else { return };
+        real_in(&gg, name, row0, rows)
+    }
+    fn real_in(gg: &Gguf, name: &str, row0: usize, rows: usize) {
         let t = gg.tensor(name).unwrap_or_else(|| panic!("{name} ausente"));
         let ty = ty_from_gguf(t.info.ty).unwrap();
         let cols = t.info.shape[0] as usize;
@@ -381,6 +448,52 @@ mod tests {
     }
 
     #[test] fn fast_q5k() { real("blk.0.attn_qkv_gate.weight", 0, 1024); }
+    /// Linhas fora dos modos de tile (`_seg`): 26 e 78 unidades (Muse Glimmer), blocos aleatorios com `d` pequeno, f32 e
+    /// int8, com e sem swiglu, contra `dot_row`.
+    #[test] fn seg_rows_synthetic() {
+        let _dev = Device::new().unwrap();
+        let (mut f, s) = (Fast::new().unwrap(), Stream::new().unwrap());
+        for (ty, units, rows) in [(GgmlType::Q4K, 26, 37), (GgmlType::IQ3S, 78, 19), (GgmlType::IQ3S, 26, 11), (GgmlType::Q6K, 26, 70), (GgmlType::Q5K, 78, 5), (GgmlType::Q5K, 16, 9)] {
+            let (cols, bb) = (units * 256, ty.row_bytes(256));
+            let mut st = 12345u32;
+            let mut src: Vec<u8> = (0..rows * units * bb).map(|_| { st ^= st << 13; st ^= st >> 17; st ^= st << 5; st as u8 }).collect();
+            let dpos: &[usize] = match ty { GgmlType::Q6K => &[208], GgmlType::IQ3S => &[0], _ => &[0, 2] };
+            for b in src.chunks_exact_mut(bb) { for &o in dpos { b[o..o + 2].copy_from_slice(&0x2000u16.to_le_bytes()); } }
+            let packed = repack(ty, &src, rows, cols).unwrap();
+            let rb = ty.row_bytes(cols);
+            for sw in [false, true] {
+                let xin = rand_vec(if sw { 2 * cols } else { cols }, 3);
+                let x: Vec<f32> = if sw { (0..cols).map(|i| { let g = xin[i]; g / (1.0 + (-g).exp()) * xin[cols + i] }).collect() } else { xin.clone() };
+                let want: Vec<f32> = (0..rows).map(|r| king_quant::dot_row(ty, &src[r * rb..(r + 1) * rb], &x).unwrap()).collect();
+                let (dw, dx, dy) = (upload(&s, &packed).unwrap(), upload(&s, &xin).unwrap(), DevBuf::new(rows * 4).unwrap());
+                for int8 in [false, true] {
+                    f.auto = false; f.int8 = int8;
+                    if let Err(err) = f.gemv_t_sw(&s, ty, dw.ptr, dx.ptr, 0, dy.ptr, rows, cols, 1, sw) {
+                        assert!(!int8, "{err}");
+                        eprintln!("seg {ty:?} {rows}x{cols}: modo f32 nao cabe na smem ({err})");
+                        continue;
+                    }
+                    let got = download(&s, &dy, rows).unwrap();
+                    let e = rel(&got, &want);
+                    eprintln!("seg {ty:?} {rows}x{cols} sw={sw} int8={int8}: rel {e:.2e}");
+                    assert!(e <= if int8 { 1e-2 } else { 1e-5 }, "{ty:?} sw={sw} int8={int8}: rel {e}");
+                    if int8 { // x pre-quantizado (quant_x + gemv_xq) = a mesma conta do prologo int8, bit a bit
+                        let (dq, dz) = (DevBuf::new(xq_words(cols) * 4).unwrap(), DevBuf::new(rows * 4).unwrap());
+                        f.quant_x(&s, dx.ptr, 0, sw, cols, 1, dq.ptr).unwrap();
+                        f.gemv_xq(&s, ty, dw.ptr, 1, dq.ptr, false, dz.ptr, rows, cols).unwrap();
+                        assert_eq!(download(&s, &dz, rows).unwrap(), got, "{ty:?} sw={sw}: xq");
+                    }
+                }
+            }
+        }
+    }
+    /// IQ3_S do Muse Glimmer (`KING_MUSE_MODEL`): attn_gate (x 6656) e ffn_down (x 19968, 78 unidades por linha).
+    #[test] fn fast_iq3s() {
+        let Some(p) = crate::muse::test_model() else { return };
+        let gg = Gguf::open(p).expect("gguf");
+        real_in(&gg, "blk.4.attn_gate.weight", 0, 1024);
+        real_in(&gg, "blk.0.ffn_down.weight", 3000, 512);
+    }
     #[test] fn fast_q8_0_4096() { real("blk.0.ssm_out.weight", 0, 512); }
     #[test] fn fast_q8_0_2048() { real("blk.3.attn_q.weight", 0, 512); }
     #[test] fn fast_q6k() { real("output.weight", 100_000, 1024); }

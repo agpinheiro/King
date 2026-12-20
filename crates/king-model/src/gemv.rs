@@ -17,9 +17,10 @@ pub fn ty_from_gguf(t: king_gguf::GgmlType) -> Option<GgmlType> {
         G::Q6K => GgmlType::Q6K,
         G::IQ4XS => GgmlType::IQ4XS,
         G::IQ4NL => GgmlType::IQ4NL,
+        G::IQ3S => GgmlType::IQ3S, // so o gemv_fast (Muse Glimmer)
         // tipos que so o king-convert le
         G::Q4_0 | G::Q4_1 | G::Q5_0 | G::Q5_1 | G::Q2K | G::Q3K => return None,
-        G::IQ2XXS | G::IQ2XS | G::IQ2S | G::IQ3XXS | G::IQ3S | G::IQ1S | G::IQ1M | G::Unknown(_) => return None,
+        G::IQ2XXS | G::IQ2XS | G::IQ2S | G::IQ3XXS | G::IQ1S | G::IQ1M | G::Unknown(_) => return None,
     })
 }
 

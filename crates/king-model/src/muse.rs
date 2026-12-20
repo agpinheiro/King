@@ -1,0 +1,417 @@
+//! Muse Glimmer 1.5 (`muse-glimmer`, denso): decode de 1 token num CUDA graph (F2). Arquitetura e plano em
+//! `docs/muse-glimmer.md`; kernels em `kernels/muse.cu`; os GEMV sao os do `gemv_fast` (linhas de 26 e 78 unidades
+//! vao pelo `_seg`).
+//!
+//! Por camada: attn_norm -> [q|k|v] (um GEMV, os tres tem o mesmo tipo) e o gate (outro tipo) -> norma de q e k por
+//! cabeca, RoPE NORM so nas camadas SWA, K/V f16 no cache -> atencao (anel de `sliding_window` celulas nas SWA) ->
+//! x sigmoid(gate) -> attn_output -> post_attention_norm + residuo, ffn_norm -> [gate|up] (um GEMV) -> down com o
+//! swiglu fundido -> post_ffw_norm + residuo e a norma da camada seguinte. Cabeca: output_norm -> output ->
+//! logit_scale e softcap -> argmax.
+use crate::gemv::ty_from_gguf;
+use crate::gemv_fast::{self as ff, Fast};
+use crate::{download, min_free, upload};
+use king_cuda::{arg, cubin, DevBuf, Device, Function, Graph, Launch, Module, Stream};
+use king_gguf::{Gguf, MuseHparams, MUSE_POST_NORM_EPS};
+use king_quant::GgmlType;
+use std::ffi::c_void;
+
+/// Formas que os kernels de `muse.cu` fixam (conferidas contra os hparams na carga).
+const NE: usize = 6656;
+const HD: usize = 128;
+const NH: usize = 32;
+const NKV: usize = 2;
+const QKV: usize = (NH + 2 * NKV) * HD;
+/// Celulas por bloco da atencao (`ACH` em muse.cu).
+const ACH: usize = 64;
+/// O down do FFN (x de n_ff = 19968 = 78 unidades) vai em KS fatias de K, cada uma uma matriz NE x n_ff/KS: com o x
+/// inteiro o bloco do GEMV usava ~63 KB de smem, 1 bloco por SM, e lia a ~200 GB/s; as parciais somam no `muse_post`.
+const KS: usize = 3;
+
+type Res<T> = Result<T, String>;
+fn e(x: king_cuda::Error) -> String { x.to_string() }
+
+/// Primeiro shard do Muse Glimmer para testes, de `KING_MUSE_MODEL`. `None` (com o motivo) se nao ha: o teste pula.
+pub fn test_model() -> Option<String> {
+    match std::env::var("KING_MUSE_MODEL") {
+        Ok(p) if std::path::Path::new(&p).exists() => Some(p),
+        Ok(p) => { eprintln!("SKIP: KING_MUSE_MODEL={p} nao existe"); None }
+        Err(_) => { eprintln!("SKIP: KING_MUSE_MODEL nao definido"); None }
+    }
+}
+
+/// Matriz repacked `rows x cols` no dispositivo.
+struct Mat { buf: DevBuf, ty: GgmlType, rows: usize }
+
+struct Layer {
+    attn_norm: DevBuf, qkv: Mat, gate: Mat, qn: DevBuf, kn: DevBuf, o: Mat, post_attn: DevBuf,
+    /// `gu`: linhas [gate_0 | up_0 | gate_1 | up_1 | ...] por fatia de n_ff/KS (o `_sw` de cada fatia le o seu par);
+    /// `down`: KS matrizes NE x n_ff/KS consecutivas.
+    ffn_norm: DevBuf, gu: Mat, down: Mat, post_ffw: DevBuf,
+    /// SWA: RoPE e anel de `cells` = janela; global: sem RoPE, `cells` = contexto.
+    swa: bool, cells: usize, kc: DevBuf, vc: DevBuf,
+}
+
+struct K { embed: Function, norm: Function, post: Function, qkv: Function, attn: Function, attn_out: Function, softcap: Function, argmax: Function }
+
+/// Ativacoes de um token. `pre` = saida da atencao antes do gate (so para comparar com o golden).
+pub struct Acts {
+    pub x: DevBuf, pub xn: DevBuf, pub qkv: DevBuf, pub gate: DevBuf, pub q: DevBuf, pub pre: DevBuf, pub gated: DevBuf,
+    pub a: DevBuf, pub gu: DevBuf, pub f: DevBuf, pub logits: DevBuf,
+    /// imagens int8 de x para os `gemv_xq` (`Fast::quant_x`): xn, saida da atencao, swiglu de cada fatia do down
+    xa: DevBuf, xo: DevBuf, xd: DevBuf,
+    wm: DevBuf, wl: DevBuf, wacc: DevBuf, tok: DevBuf, pos: DevBuf, amax: DevBuf,
+}
+
+pub struct Muse {
+    pub hp: MuseHparams,
+    pub ctx: usize,
+    pub vocab: usize,
+    pub s: Stream,
+    fast: Fast,
+    _m: Module, _fm: Module,
+    k: K,
+    layers: Vec<Layer>,
+    embd: DevBuf, out_norm: DevBuf, output: Mat,
+    pub act: Acts,
+    graph: Option<Graph>,
+}
+
+/// Forma do tensor sem os 1 do fim (o GGUF do Muse grava 4 dimensoes).
+fn dims(shape: &[u64]) -> Vec<usize> {
+    let mut d: Vec<usize> = shape.iter().map(|&v| v as usize).collect();
+    while d.len() > 1 && d[d.len() - 1] == 1 { d.pop(); }
+    d
+}
+
+/// Bytes que a carga vai pedir (pesos repacked, KV, ativacoes), para o pre-voo de VRAM.
+fn need_bytes(g: &Gguf, hp: &MuseHparams, ctx: usize) -> Res<usize> {
+    let mut w = 0usize;
+    for t in g.tensors() {
+        let nb = t.nbytes.ok_or(format!("{}: tipo sem tamanho", t.name))? as usize;
+        // IQ3_S: 110 -> 112 B por bloco no repack
+        w += if t.ty == king_gguf::GgmlType::IQ3S { nb / 110 * 112 } else { nb };
+    }
+    let kv: usize = hp.swa_layers.iter().map(|&s| if s { hp.sliding_window as usize } else { ctx }).sum::<usize>() * NKV * HD * 2 * 2;
+    Ok(w + kv + (64 << 20))
+}
+
+impl Muse {
+    /// Carrega o modelo (pesos re-arrumados na GPU) com KV para `ctx` posicoes. Confere hparams, formas e tipos de todos
+    /// os tensores usados e a VRAM livre (folga `min_free`) antes de alocar.
+    pub fn load(g: &Gguf, dev: &Device, ctx: usize) -> Res<Self> {
+        let hp = g.muse_hparams().map_err(|x| x.to_string())?;
+        let want = [(hp.n_embd as usize, NE, "n_embd"), (hp.n_head as usize, NH, "n_head"), (hp.n_head_kv as usize, NKV, "n_head_kv"),
+                    (hp.key_length as usize, HD, "key_length"), (hp.value_length as usize, HD, "value_length")];
+        for (got, w, n) in want { if got != w { return Err(format!("muse: {n} = {got}, os kernels sao para {w}")); } }
+        let (nl, nf, win) = (hp.block_count as usize, hp.n_ff as usize, hp.sliding_window as usize);
+        if nf % (KS * 256) != 0 { return Err(format!("muse: n_ff {nf} nao divide em {KS} fatias de blocos de 256")); }
+        let fc = nf / KS;
+        if ctx == 0 || ctx > hp.context_length as usize { return Err(format!("muse: ctx {ctx} fora de 1..={}", hp.context_length)); }
+        let need = need_bytes(g, &hp, ctx)?;
+        let (free, _) = dev.mem_info().map_err(e)?;
+        if need + min_free() > free {
+            return Err(format!("muse: precisa de {} MiB de VRAM e ha {} MiB livres (folga {} MiB)", need >> 20, free >> 20, min_free() >> 20));
+        }
+        let s = Stream::new().map_err(e)?;
+        let t = |n: &str| g.tensor(n).ok_or(format!("{n} ausente"));
+        let vecf = |n: &str, len: usize| -> Res<DevBuf> {
+            let x = t(n)?;
+            if x.info.ty != king_gguf::GgmlType::F32 || dims(&x.info.shape) != [len] { return Err(format!("{n}: esperado F32 [{len}], veio {:?} {:?}", x.info.ty, x.info.shape)); }
+            upload(&s, x.data).map_err(e)
+        };
+        // matrizes empilhadas (mesmo tipo, mesmo x): linhas de cada uma em ordem
+        let mat = |names: &[String], cols: usize, rows: &[usize]| -> Res<Mat> {
+            let ts = names.iter().map(|n| t(n)).collect::<Res<Vec<_>>>()?;
+            let ty = ty_from_gguf(ts[0].info.ty).filter(|&q| ff::supported(q)).ok_or(format!("{}: tipo {:?} sem GEMV", names[0], ts[0].info.ty))?;
+            for ((x, n), &r) in ts.iter().zip(names).zip(rows) {
+                if x.info.ty != ts[0].info.ty { return Err(format!("{n}: tipo {:?} difere de {}", x.info.ty, names[0])); }
+                if dims(&x.info.shape) != [cols, r] { return Err(format!("{n}: forma {:?}, esperado [{cols}, {r}]", x.info.shape)); }
+            }
+            let total: usize = rows.iter().sum();
+            let src: Vec<u8> = ts.iter().flat_map(|x| x.data.iter().copied()).collect();
+            let packed = ff::repack(ty, &src, total, cols).map_err(|m| format!("{}: {m}", names[0]))?;
+            Ok(Mat { buf: upload(&s, &packed).map_err(e)?, ty, rows: total })
+        };
+        // gate e up [NE -> nf], linhas reordenadas por fatia: [gate_j | up_j] para j em 0..KS
+        let mat_gu = |gn: &str, un: &str| -> Res<Mat> {
+            let (gt, ut) = (t(gn)?, t(un)?);
+            if gt.info.ty != ut.info.ty { return Err(format!("{un}: tipo {:?} difere de {gn}", ut.info.ty)); }
+            for (x, n) in [(&gt, gn), (&ut, un)] { if dims(&x.info.shape) != [NE, nf] { return Err(format!("{n}: forma {:?}, esperado [{NE}, {nf}]", x.info.shape)); } }
+            let ty = ty_from_gguf(gt.info.ty).filter(|&q| ff::supported(q)).ok_or(format!("{gn}: tipo {:?} sem GEMV", gt.info.ty))?;
+            let rb = ty.row_bytes(NE);
+            let mut src = Vec::with_capacity(2 * nf * rb);
+            for j in 0..KS { for d in [gt.data, ut.data] { src.extend_from_slice(&d[j * fc * rb..(j + 1) * fc * rb]); } }
+            let packed = ff::repack(ty, &src, 2 * nf, NE).map_err(|m| format!("{gn}: {m}"))?;
+            Ok(Mat { buf: upload(&s, &packed).map_err(e)?, ty, rows: 2 * nf })
+        };
+        // down [nf -> NE] em KS matrizes NE x fc (colunas [j*fc, (j+1)*fc) de cada linha), repacked e concatenadas
+        let mat_down = |n: &str| -> Res<Mat> {
+            let x = t(n)?;
+            if dims(&x.info.shape) != [nf, NE] { return Err(format!("{n}: forma {:?}, esperado [{nf}, {NE}]", x.info.shape)); }
+            let ty = ty_from_gguf(x.info.ty).filter(|&q| ff::supported(q)).ok_or(format!("{n}: tipo {:?} sem GEMV", x.info.ty))?;
+            let (rb, cb) = (ty.row_bytes(nf), ty.row_bytes(fc));
+            let mut packed = Vec::with_capacity(KS * ff::packed_len(ty, NE, fc));
+            for j in 0..KS {
+                let src: Vec<u8> = (0..NE).flat_map(|r| x.data[r * rb + j * cb..r * rb + (j + 1) * cb].iter().copied()).collect();
+                packed.extend(ff::repack(ty, &src, NE, fc).map_err(|m| format!("{n}: {m}"))?);
+            }
+            Ok(Mat { buf: upload(&s, &packed).map_err(e)?, ty, rows: NE })
+        };
+        let mut layers = Vec::with_capacity(nl);
+        for il in 0..nl {
+            let n = |x: &str| format!("blk.{il}.{x}.weight");
+            let swa = hp.swa_layers[il];
+            let cells = if swa { win } else { ctx };
+            let kvb = NKV * cells * HD * 2;
+            let (kc, vc) = (DevBuf::new(kvb).map_err(e)?, DevBuf::new(kvb).map_err(e)?);
+            s.memset(&kc, 0).map_err(e)?;
+            s.memset(&vc, 0).map_err(e)?;
+            layers.push(Layer {
+                attn_norm: vecf(&n("attn_norm"), NE)?,
+                qkv: mat(&[n("attn_q"), n("attn_k"), n("attn_v")], NE, &[NH * HD, NKV * HD, NKV * HD])?,
+                gate: mat(&[n("attn_gate")], NE, &[NH * HD])?,
+                qn: vecf(&n("attn_q_norm"), HD)?, kn: vecf(&n("attn_k_norm"), HD)?,
+                o: mat(&[n("attn_output")], NH * HD, &[NE])?,
+                post_attn: vecf(&n("post_attention_norm"), NE)?,
+                ffn_norm: vecf(&n("ffn_norm"), NE)?,
+                gu: mat_gu(&n("ffn_gate"), &n("ffn_up"))?,
+                down: mat_down(&n("ffn_down"))?,
+                post_ffw: vecf(&n("post_ffw_norm"), NE)?,
+                swa, cells, kc, vc,
+            });
+        }
+        let et = t("token_embd.weight")?;
+        let vocab = dims(&et.info.shape).get(1).copied().unwrap_or(0);
+        if et.info.ty != king_gguf::GgmlType::IQ4XS || dims(&et.info.shape) != [NE, vocab] {
+            return Err(format!("token_embd.weight: esperado IQ4_XS [{NE}, vocab], veio {:?} {:?}", et.info.ty, et.info.shape));
+        }
+        let embd = upload(&s, et.data).map_err(e)?;
+        let out_norm = vecf("output_norm.weight", NE)?;
+        let output = mat(&["output.weight".to_string()], NE, &[vocab])?;
+        let m = Module::load(cubin::MUSE).map_err(e)?;
+        let fm = Module::load(cubin::FORWARD).map_err(e)?;
+        let f = |n: &str| m.function(n).map_err(e);
+        let k = K { embed: f("muse_embed")?, norm: f("muse_norm")?, post: f("muse_post")?, qkv: f("muse_qkv")?, attn: f("muse_attn")?,
+                    attn_out: f("muse_attn_out")?, softcap: f("muse_softcap")?, argmax: fm.function("argmax_f32").map_err(e)? };
+        let nsp = ctx.max(win).div_ceil(ACH);
+        let b = |n: usize| DevBuf::new(n * 4).map_err(e);
+        let act = Acts {
+            x: b(NE)?, xn: b(NE)?, qkv: b(QKV)?, gate: b(NH * HD)?, q: b(NH * HD)?, pre: b(NH * HD)?, gated: b(NH * HD)?,
+            a: b(NE)?, gu: b(2 * nf)?, f: b(KS * NE)?, logits: b(vocab)?,
+            xa: b(ff::xq_words(NE))?, xo: b(ff::xq_words(NH * HD))?, xd: b(KS * ff::xq_words(nf / KS))?,
+            wm: b(NKV * nsp * NH / NKV)?, wl: b(NKV * nsp * NH / NKV)?, wacc: b(NKV * nsp * NH / NKV * HD)?,
+            tok: b(1)?, pos: b(1)?, amax: b(1)?,
+        };
+        s.sync().map_err(e)?;
+        Ok(Self { hp, ctx, vocab, s, fast: Fast::new().map_err(e)?, _m: m, _fm: fm, k, layers, embd, out_norm, output, act, graph: None })
+    }
+
+    fn go(&self, f: Function, grid: (u32, u32), block: u32, args: &mut [*mut c_void]) -> Res<()> {
+        // SAFETY: cada chamada passa os argumentos na ordem e nos tipos da assinatura do kernel em muse.cu / forward.cu.
+        unsafe { self.s.launch(f, Launch { grid: (grid.0, grid.1, 1), block: (block, 1, 1), smem: 0 }, args) }.map_err(e)
+    }
+
+    /// `y = w x` com x ja em imagem int8 (`xq`, de `quant`).
+    fn gemv(&self, w: &Mat, xq: &DevBuf, y: &DevBuf, cols: usize) -> Res<()> {
+        self.fast.gemv_xq(&self.s, w.ty, w.buf.ptr, 1, xq.ptr, false, y.ptr, w.rows, cols).map_err(e)
+    }
+
+
+    /// Enfileira o token inteiro (token e posicao lidos de `act.tok` / `act.pos`). `tap(il, self)` depois de cada camada
+    /// (so fora do graph: sincroniza para ler as ativacoes).
+    fn enqueue(&self, mut tap: Option<&mut dyn FnMut(usize, &Muse) -> Res<()>>) -> Res<()> {
+        let a = &self.act;
+        let (eps, epp) = (self.hp.rms_eps, MUSE_POST_NORM_EPS);
+        let (mut pos, mut x, mut xn, mut xa, mut xo) = (a.pos.ptr, a.x.ptr, a.xn.ptr, a.xa.ptr, a.xo.ptr);
+        let (mut tbl, mut tok, mut eps_, mut epp_) = (self.embd.ptr, a.tok.ptr, eps, epp);
+        self.go(self.k.embed, (1, 1), 1024, &mut [arg!(tbl), arg!(tok), arg!(eps_), arg!(x)])?;
+        let mut w0 = self.layers[0].attn_norm.ptr;
+        self.go(self.k.norm, (1, 1), 1024, &mut [arg!(x), arg!(w0), arg!(eps_), arg!(xn), arg!(xa)])?;
+        let scale = 1.0 / (HD as f32).sqrt();
+        for (il, l) in self.layers.iter().enumerate() {
+            self.gemv(&l.qkv, &a.xa, &a.qkv, NE)?;
+            self.gemv(&l.gate, &a.xa, &a.gate, NE)?;
+            let (mut qkv, mut qn, mut kn, mut rope, mut base) = (a.qkv.ptr, l.qn.ptr, l.kn.ptr, l.swa as i32, self.hp.rope_freq_base_swa);
+            let (mut kc, mut vc, mut cells, mut q) = (l.kc.ptr, l.vc.ptr, l.cells as u32, a.q.ptr);
+            self.go(self.k.qkv, ((NH + 2 * NKV) as u32, 1), HD as u32,
+                    &mut [arg!(qkv), arg!(qn), arg!(kn), arg!(pos), arg!(rope), arg!(base), arg!(eps_), arg!(kc), arg!(vc), arg!(cells), arg!(q)])?;
+            let nsp = l.cells.div_ceil(ACH);
+            let (mut sc, mut wm, mut wl, mut wacc) = (scale, a.wm.ptr, a.wl.ptr, a.wacc.ptr);
+            self.go(self.k.attn, (NKV as u32, nsp as u32), 256,
+                    &mut [arg!(q), arg!(kc), arg!(vc), arg!(pos), arg!(cells), arg!(sc), arg!(wm), arg!(wl), arg!(wacc)])?;
+            let (mut nsp_, mut gate, mut gated, mut pre) = (nsp as i32, a.gate.ptr, a.gated.ptr, a.pre.ptr);
+            self.go(self.k.attn_out, (NH as u32, 1), HD as u32,
+                    &mut [arg!(wm), arg!(wl), arg!(wacc), arg!(pos), arg!(cells), arg!(nsp_), arg!(gate), arg!(gated), arg!(pre), arg!(xo)])?;
+            self.gemv(&l.o, &a.xo, &a.a, NH * HD)?;
+            let (mut av, mut one, mut wp, mut wn) = (a.a.ptr, 1i32, l.post_attn.ptr, l.ffn_norm.ptr);
+            self.go(self.k.post, (1, 1), 1024, &mut [arg!(av), arg!(one), arg!(wp), arg!(epp_), arg!(x), arg!(wn), arg!(eps_), arg!(xn), arg!(xa)])?;
+            self.gemv(&l.gu, &a.xa, &a.gu, NE)?;
+            let fc = self.hp.n_ff as usize / KS;
+            self.fast.quant_x(&self.s, a.gu.ptr, 2 * fc, true, fc, KS, a.xd.ptr).map_err(e)?;
+            self.fast.gemv_xq(&self.s, l.down.ty, l.down.buf.ptr, KS, a.xd.ptr, true, a.f.ptr, NE, fc).map_err(e)?;
+            let next = self.layers.get(il + 1).map_or(self.out_norm.ptr, |n| n.attn_norm.ptr);
+            let (mut fv, mut ks, mut wp, mut wn) = (a.f.ptr, KS as i32, l.post_ffw.ptr, next);
+            self.go(self.k.post, (1, 1), 1024, &mut [arg!(fv), arg!(ks), arg!(wp), arg!(epp_), arg!(x), arg!(wn), arg!(eps_), arg!(xn), arg!(xa)])?;
+            if let Some(t) = tap.as_mut() { t(il, self)?; }
+        }
+        self.gemv(&self.output, &a.xa, &a.logits, NE)?;
+        let (mut lg, mut n, mut ls, mut cap) = (a.logits.ptr, self.vocab as i32, self.hp.logit_scale, self.hp.final_logit_softcapping);
+        self.go(self.k.softcap, (self.vocab.div_ceil(256) as u32, 1), 256, &mut [arg!(lg), arg!(n), arg!(ls), arg!(cap)])?;
+        let mut am = a.amax.ptr;
+        self.go(self.k.argmax, (1, 1), 1024, &mut [arg!(lg), arg!(n), arg!(am)])
+    }
+
+    fn set_input(&self, tok: u32, pos: usize) -> Res<()> {
+        if pos >= self.ctx { return Err(format!("muse: posicao {pos} passa do contexto {}", self.ctx)); }
+        if tok as usize >= self.vocab { return Err(format!("muse: token {tok} fora do vocabulario {}", self.vocab)); }
+        self.s.copy_htod(&self.act.tok, &[tok as i32]).map_err(e)?;
+        self.s.copy_htod(&self.act.pos, &[pos as u32]).map_err(e)
+    }
+
+    fn read_amax(&self) -> Res<u32> {
+        let mut id = [0i32];
+        self.s.copy_dtoh(&mut id, &self.act.amax).map_err(e)?;
+        self.s.sync().map_err(e)?;
+        Ok(id[0] as u32)
+    }
+
+    /// Um token na posicao `pos` sem graph, com `tap` por camada; devolve o argmax dos logits.
+    pub fn step_eager(&self, tok: u32, pos: usize, tap: Option<&mut dyn FnMut(usize, &Muse) -> Res<()>>) -> Res<u32> {
+        self.set_input(tok, pos)?;
+        self.enqueue(tap)?;
+        self.read_amax()
+    }
+
+    /// Um token na posicao `pos` pelo CUDA graph (gravado na primeira chamada); devolve o argmax. Os logits ficam em
+    /// `act.logits`.
+    pub fn step(&mut self, tok: u32, pos: usize) -> Res<u32> {
+        if self.graph.is_none() {
+            self.s.sync().map_err(e)?;
+            self.s.begin_capture().map_err(e)?;
+            let r = self.enqueue(None);
+            let g = self.s.end_capture().map_err(e)?;
+            r?;
+            self.graph = Some(g);
+        }
+        self.set_input(tok, pos)?;
+        self.graph.as_ref().unwrap().launch(&self.s).map_err(e)?;
+        self.read_amax()
+    }
+
+    /// Le `n` f32 de um buffer de ativacao (sincroniza).
+    pub fn read(&self, b: &DevBuf, n: usize) -> Res<Vec<f32>> { download(&self.s, b, n).map_err(e) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{compare, npy};
+
+    fn golden(step: &str, name: &str) -> Option<npy::Array> {
+        let p = format!("{}/{step}/{name}.npy", crate::golden_dir("muse64")?);
+        std::path::Path::new(&p).exists().then(|| npy::read(&p).unwrap_or_else(|e| panic!("{p}: {e}")))
+    }
+
+    /// `"key": [1, 2, 3]` do meta.json do tools/golden.
+    fn id_list(meta: &str, key: &str) -> Vec<u32> {
+        let i = meta.find(&format!("\"{key}\"")).unwrap_or_else(|| panic!("{key} ausente"));
+        let r = &meta[i..];
+        let (a, b) = (r.find('[').unwrap(), r.find(']').unwrap());
+        r[a + 1..b].split(',').map(|v| v.trim().parse().unwrap()).collect()
+    }
+
+    #[test]
+    fn dims_strips_trailing_ones() {
+        assert_eq!(dims(&[6656, 202048, 1, 1]), vec![6656, 202048]);
+        assert_eq!(dims(&[128, 1, 1, 1]), vec![128]);
+        assert_eq!(dims(&[1]), vec![1]);
+    }
+
+    /// Prompt do `golden/muse64` token a token (eager) e o passo 0 comparado camada a camada com o llama.cpp; depois o
+    /// mesmo pelo graph, que tem de dar os mesmos logits.
+    #[test]
+    fn matches_golden_muse64() {
+        let Some(path) = test_model() else { return };
+        let Some(dir) = crate::golden_dir("muse64") else { eprintln!("SKIP: sem golden muse64"); return };
+        let meta = std::fs::read_to_string(format!("{dir}/meta.json")).unwrap();
+        let (ids, gid) = (id_list(&meta, "prompt_ids"), id_list(&meta, "generated_ids"));
+        let dev = Device::new().unwrap();
+        let g = Gguf::open(&path).unwrap();
+        let mut m = Muse::load(&g, &dev, 4096).unwrap();
+        let mut next = 0;
+        for (p, &t) in ids.iter().enumerate() { next = m.step_eager(t, p, None).unwrap(); }
+        assert_eq!(next, gid[0], "primeiro token gerado");
+        let lg = m.read(&m.act.logits, m.vocab).unwrap();
+        let (mx, cos) = compare(&lg, &golden("step_prompt", "result_output").unwrap().data);
+        eprintln!("prompt result_output: max-abs {mx:.3e} cos {cos:.6}");
+        // passo 0: camada a camada
+        let mut worst = 1.0f64;
+        let mut tap = |il: usize, m: &Muse| -> Res<()> {
+            let a = &m.act;
+            let chk: [(&str, &DevBuf, usize); 7] = [
+                ("attn_gate_proj", &a.gate, NH * HD), ("Qcur_rope", &a.q, NH * HD), ("attn_out", &a.pre, NH * HD),
+                ("attn_gated", &a.gated, NH * HD), ("attn_o_proj", &a.a, NE), ("ffn_out", &a.f, KS * NE), ("l_out", &a.x, NE)];
+            for (name, b, n) in chk {
+                let Some(want) = golden("step_0", &format!("{name}-{il}")) else { continue };
+                let mut got = m.read(b, n)?;
+                for k in 1..n / want.data.len() { for i in 0..want.data.len() { got[i] += got[k * want.data.len() + i]; } }
+                got.truncate(want.data.len());
+                let (mx, cos) = compare(&got, &want.data);
+                worst = worst.min(cos);
+                if il < 4 || il % 13 == 12 || cos < 0.999 { eprintln!("L{il:2} {name:15} max-abs {mx:.3e} cos {cos:.6}"); }
+            }
+            Ok(())
+        };
+        let t0 = m.step_eager(gid[0], ids.len(), Some(&mut tap)).unwrap();
+        let lg = m.read(&m.act.logits, m.vocab).unwrap();
+        let (mx, cos) = compare(&lg, &golden("step_0", "result_output").unwrap().data);
+        eprintln!("step_0 result_output: max-abs {mx:.3e} cos {cos:.6}; pior cos das camadas {worst:.6}");
+        assert_eq!(t0, gid[1]);
+        assert!(cos > 0.999, "logits do passo 0: cos {cos}");
+        // graph: mesmo passo de novo (a celula e reescrita igual) -> mesmos logits, bit a bit
+        let t1 = m.step(gid[0], ids.len()).unwrap();
+        let lg2 = m.read(&m.act.logits, m.vocab).unwrap();
+        assert_eq!(t1, t0);
+        assert!(lg == lg2, "graph e eager divergem");
+        let t2 = m.step(gid[1], ids.len() + 1).unwrap();
+        assert_eq!(t2, gid[2]);
+    }
+
+    /// Greedy pelo graph contra o `golden/muse-greedy400` (llama.cpp, KV f16), com teacher forcing: cada passo recebe o
+    /// token do llama.cpp e o nosso argmax tem de dar o proximo dele. A conta nao e a mesma do llama.cpp (x quantizado
+    /// por bloco, ordem das somas: ~0,5 de max-abs nos logits), entao um empate apertado pode virar; exige >= 97% das 400
+    /// posicoes iguais e toda diferenca com margem < 0,25 (logits ate ~20, softcap). Mede o decode (graph + id).
+    #[test]
+    fn greedy_matches_golden() {
+        let Some(path) = test_model() else { return };
+        let Some(dir) = crate::golden_dir("muse-greedy400") else { eprintln!("SKIP: sem golden muse-greedy400"); return };
+        let js = std::fs::read_to_string(format!("{dir}/greedy.json")).unwrap();
+        let (ids, want) = (id_list(&js, "prompt_ids"), id_list(&js, "generated_ids"));
+        let dev = Device::new().unwrap();
+        let g = Gguf::open(&path).unwrap();
+        let mut m = Muse::load(&g, &dev, 4096).unwrap();
+        let t0 = std::time::Instant::now();
+        let mut next = 0;
+        for (p, &t) in ids.iter().enumerate() { next = m.step(t, p).unwrap(); }
+        let tp = t0.elapsed().as_secs_f64();
+        let (mut same, mut worst, mut td) = (0, 0f32, 0f64);
+        for i in 0..want.len() {
+            if i > 0 {
+                let t1 = std::time::Instant::now();
+                next = m.step(want[i - 1], ids.len() + i - 1).unwrap();
+                td += t1.elapsed().as_secs_f64();
+            }
+            if next == want[i] { same += 1; continue; }
+            let lg = m.read(&m.act.logits, m.vocab).unwrap();
+            let gap = lg[next as usize] - lg[want[i] as usize];
+            eprintln!("posicao {i}: nosso {next} ({:.4}), llama.cpp {} ({:.4}), margem {gap:.4}", lg[next as usize], want[i], lg[want[i] as usize]);
+            worst = worst.max(gap);
+        }
+        let n = want.len() - 1;
+        eprintln!("prompt {} tokens em {:.2} s ({:.1} t/s, token a token); decode {n} tokens em {td:.2} s = {:.2} t/s",
+                  ids.len(), tp, ids.len() as f64 / tp, n as f64 / td);
+        eprintln!("argmax igual ao llama.cpp em {same} de {}; maior margem nas diferencas {worst:.4}", want.len());
+        assert!(same * 100 >= want.len() * 97, "so {same} de {} iguais", want.len());
+        assert!(worst < 0.25, "diferenca com margem {worst}: nao e empate");
+    }
+}

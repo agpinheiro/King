@@ -1,0 +1,26 @@
+//! Decode do Muse Glimmer pelo CUDA graph: `muse_bench <gguf> [tokens=128] [ctx=4096]`. Prompt fixo (BOS + alguns ids),
+//! depois greedy; imprime t/s do decode. Para o nsys: `--cuda-graph-trace=node`.
+use king_cuda::Device;
+use king_gguf::Gguf;
+use king_model::muse::Muse;
+use std::time::Instant;
+
+fn main() -> Result<(), String> {
+    let a: Vec<String> = std::env::args().collect();
+    let path = a.get(1).ok_or("uso: muse_bench <gguf> [tokens] [ctx]")?;
+    let n: usize = a.get(2).map_or(Ok(128), |v| v.parse()).map_err(|e| format!("tokens: {e}"))?;
+    let ctx: usize = a.get(3).map_or(Ok(4096), |v| v.parse()).map_err(|e| format!("ctx: {e}"))?;
+    let dev = Device::new().map_err(|e| e.to_string())?;
+    let g = Gguf::open(path).map_err(|e| e.to_string())?;
+    let t = Instant::now();
+    let mut m = Muse::load(&g, &dev, ctx)?;
+    eprintln!("carga {:.1} s", t.elapsed().as_secs_f64());
+    let prompt = [200000u32, 200022, 1556, 200023, 3668, 373, 290, 7963, 323, 11698];
+    let mut tok = 0;
+    for (p, &x) in prompt.iter().enumerate() { tok = m.step(x, p)?; }
+    let t = Instant::now();
+    for i in 0..n { tok = m.step(tok, prompt.len() + i)?; }
+    let s = t.elapsed().as_secs_f64();
+    println!("decode {n} tokens: {:.2} ms/token, {:.2} t/s", s * 1e3 / n as f64, n as f64 / s);
+    Ok(())
+}

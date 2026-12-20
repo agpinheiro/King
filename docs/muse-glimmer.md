@@ -7,7 +7,7 @@ UD-IQ4_XS, `E:/models/Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf`) e o drafter DFlash2
 ## Arquitetura (`src/models/muse-glimmer.cpp` do llama.cpp)
 
 - Denso, 52 camadas, largura 6656, SwiGLU 19968, vocabulário 202.048.
-- Atenção: 32 cabeças de query, 2 de KV, dim 128. Camadas `il % 4 != 3` (39) com janela de 2048 e RoPE NeoX
+- Atenção: 32 cabeças de query, 2 de KV, dim 128. Camadas `il % 4 != 3` (39) com janela de 2048 e RoPE NORM (pares vizinhos, `LLAMA_ROPE_TYPE_NORM`)
   θ = 500k; as outras 13 globais, sem RoPE. RMS norm em Q e K por cabeça (o peso do `attn_q_norm` já traz o
   `qk_scale_factor`), escala `1/sqrt(128)`. Gate: `attn_gate` (de `attn_norm(x)`) → sigmoid × saída da atenção, antes
   do `attn_output`.
@@ -50,6 +50,8 @@ golden.exe greedy -m <muse.gguf> -f muse-greedy.txt -o ..\..\golden\muse-greedy4
 
 ## Testes
 
+Decode: `cargo run --release -p king-model --example muse_bench -- <muse.gguf> [tokens] [ctx]`.
+
 `KING_MUSE_MODEL=<muse.gguf> KING_MUSE_DRAFT=<dflash.gguf> cargo test -p king-gguf -p king-tok`: hparams e tabela de
 tensores contra o gguf-py; tokenizer contra `llama-tokenize --ids --no-bos` (`tests/fixtures/muse/`), com duas
 divergências do llama.cpp documentadas em `crates/king-tok/tests/muse.rs`.
@@ -58,8 +60,17 @@ divergências do llama.cpp documentadas em `crates/king-tok/tests/muse.rs`.
 
 - [x] F0 referência: llama.cpp medido, goldens, fixtures do tokenizer.
 - [x] F1 carga: `MuseHparams` / `DflashHparams`, tokenizer `inkling2` (`Tokenizer::for_pre`).
-- [ ] F2 decode em CUDA graph: GEMV existentes + IQ3_S, QK-norm+RoPE, atenção com gate (anel de janela e global),
-  cabeça com softcap; comparar com `golden/muse64`.
+- [x] F2 decode em CUDA graph (`src/muse.rs`, `kernels/muse.cu`): **43,9 t/s** (22,8 ms/token, ~670 GB/s; o
+  llama.cpp faz 44,5). Contra o `golden/muse64`: logits do passo 0 com cos 0,999994, pior camada 0,99898; graph =
+  eager bit a bit. Greedy de 400 com teacher forcing: argmax igual em 398, as duas diferenças são empates (margem
+  0,06 e 0,20). Testes: `KING_MUSE_MODEL=<muse.gguf> KING_GOLDEN=golden cargo test --release -p king-model --lib muse::`.
+  - GEMV: `gemv_fast` com IQ3_S (unidade de 112 B) e o modo `_seg` para linhas de 26/78 unidades (nem múltiplo nem
+    divisor de 32); J sem o teto de 16 no `_seg`, uma onda de ~164 blocos.
+  - x quantizado uma vez (`_xq`, `xq8.cuh`): a norma e a saída da atenção já gravam a imagem int8 da smem e o GEMV só
+    a copia, antes dos pesos (cada bloco quantizava o x inteiro atrás dos pesos: 15–50 µs por GEMV; 35,5 → 41,4 t/s).
+  - down em 3 fatias de K (6656 colunas cada) para caber 2 blocos por SM; a soma das fatias fica no `muse_post`.
+  - Onde ainda falta banda: gate/up 821 GB/s e cabeça 864 (no teto); down 693; GEMV pequenos (q/k/v, gate, o) pagam
+    ~10 µs de rampa cada; o gate IQ3_S (32 camadas) fica em ~330 GB/s, limitado pela conta. Resto é F6.
 - [ ] F3 prefill em chunks (mmq + flash attention), alinhado à janela.
 - [ ] F4 DFlash2 parametrizado (dimensões do Muse), verificação de 16 linhas, `spec.rs`.
 - [ ] F5 `king-server` escolhe o caminho por `general.architecture`; template e parser `<atem:...>`.

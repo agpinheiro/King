@@ -122,17 +122,18 @@ extern "C" __global__ void __launch_bounds__(1024) muse_post(const float* a, int
 // rope_norm: theta = pos * (base^(-2/128))^i) so se `rope`; q vai para qo, k e v para a celula pos % cells.
 // Decode: posp (escalar do dispositivo), grid.y = 1. Prefill (posp nulo): token y = blockIdx.y na posicao p0 + y, linhas
 // de QKV no qkv e de 4096 no qo, k e v na celula y de kc/vc com `cells` = T (o scratch do chunk). qkv = soma de `np`
-// parciais qkv[i*pst + ...] (split-K do mmq; decode: np = 1).
+// parciais qkv[i*pst + ...] (split-K do mmq; decode: np = 1). p0p (prefill): p0 lido do dispositivo (o graph do verify).
 __device__ __forceinline__ float psum(const float* a, int np, size_t pst, size_t i) {
     float v = a[i];
     for (int k = 1; k < np; k++) v += a[k * pst + i];
     return v;
 }
 extern "C" __global__ void __launch_bounds__(HD) muse_qkv(const float* qkv, int np, unsigned pst, const float* qw, const float* kw, const unsigned* posp,
-                                                         unsigned p0, int rope, float base, float eps, __half* kc, __half* vc, unsigned cells, float* qo) {
+                                                         unsigned p0, const unsigned* p0p, int rope, float base, float eps, __half* kc, __half* vc,
+                                                         unsigned cells, float* qo) {
     __shared__ float sm[4];
     const int b = blockIdx.x, t = threadIdx.x, ty = blockIdx.y;
-    const unsigned pos = posp ? *posp : p0 + ty, cell = posp ? pos % cells : ty;
+    const unsigned pos = posp ? *posp : (p0p ? *p0p : p0) + ty, cell = posp ? pos % cells : ty;
     qkv += (size_t)ty * (NH + 2 * NKV) * HD; qo += (size_t)ty * NH * HD;
     if (b >= NH + NKV) {
         const int h = b - NH - NKV;
@@ -265,7 +266,7 @@ extern "C" __global__ void muse_softcap(float* x, int n, float scale, float cap)
 // gate = soma de `gn` parciais gate[i*gst + ...] (split-K do mmq).
 // grid (NKV, ceil(T / FB_W), nsplit), FB_W * 32 threads. nsplit > 1 (poucos tokens: o verify tem 8 blocos para 82 SMs): o
 // bloco z faz a fatia z dos tiles de chaves e grava o parcial (o normalizado, m, l) em po [z][T][NH][128] / pml
-// [z][T][NH][2]; o `muse_fa_merge` junta e aplica o gate.
+// [z][T][NH][2]; o `muse_fa_merge` junta e aplica o gate (fatia sem chave: l = 0). p0p nao nulo: p0 lido dele (o graph do verify).
 #define FB_W 4
 #define FB_TC 16
 #define FB_KS 136  // stride (halves) das linhas de K/V: 272 B, ldmatrix sem conflito de banco
@@ -287,9 +288,10 @@ __device__ __forceinline__ void cp16(void* s, const void* g) {
 }
 
 extern "C" __global__ void __launch_bounds__(FB_W * 32) muse_fa(const float* q, const __half* kf, const __half* vf, int T, const __half* kc,
-                                                               const __half* vc, unsigned cells, int p0, float scale, const float* gate,
+                                                               const __half* vc, unsigned cells, int p0, const int* p0p, float scale, const float* gate,
                                                                int gn, unsigned gst, float* out, float* pre, int nsplit, float* po,
                                                                float* pml) {
+    if (p0p) p0 = *p0p;   // o graph do verify: p0 no dispositivo
     __shared__ __align__(16) __half Ks[FB_TC * FB_KS], Vs[FB_TC * FB_KS];
     const int kvh = blockIdx.x, w = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, c = lane & 3;
     const int tb0 = blockIdx.y * FB_W, t = tb0 + w, tl = min(tb0 + FB_W, T) - 1;

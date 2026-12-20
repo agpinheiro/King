@@ -843,6 +843,10 @@ static __device__ __forceinline__ void few_mma_k16(int (&C)[4], const int (&a)[2
         : "+r"(C[0]), "+r"(C[1]), "+r"(C[2]), "+r"(C[3]) : "r"(a[0]), "r"(a[1]), "r"(b));
 }
 
+// float(v) exato para |v| < 2^22 sem I2F (na sm_86, 16 por ciclo por SM, na fila do LDS): um IADD e um FADD. O C da mma
+// (|C| <= 32*127*127) e as escalas cabem. No few a 16 colunas: gate+up de 583 para 591 GB/s.
+static __device__ __forceinline__ float i2f_small(const int v) { return __int_as_float(v + 0x4B400000) - 12582912.0f; }
+
 // sum_d += d * (C * ls) do sub-bloco s para todos os grupos de colunas; ls = escalas das duas linhas
 template <bool DS4, int NCG>
 static __device__ __forceinline__ void few_mma_add(const int (&lo)[2], const int (&hi)[2], const int (&ls)[2], const few_y (&yf)[NCG], const int s, float (&sum_d)[NCG][4]) {
@@ -851,10 +855,11 @@ static __device__ __forceinline__ void few_mma_add(const int (&lo)[2], const int
         int C[4];
         few_mma(C, lo, hi, few_b(yf[c], s));
         const float2 d = few_d<DS4>(yf[c], s);
-        sum_d[c][0] += d.x * float(C[0] * ls[0]);
-        sum_d[c][1] += d.y * float(C[1] * ls[0]);
-        sum_d[c][2] += d.x * float(C[2] * ls[1]);
-        sum_d[c][3] += d.y * float(C[3] * ls[1]);
+        const float l0 = i2f_small(ls[0]), l1 = i2f_small(ls[1]);
+        sum_d[c][0] += (d.x * l0) * i2f_small(C[0]);
+        sum_d[c][1] += (d.y * l0) * i2f_small(C[1]);
+        sum_d[c][2] += (d.x * l1) * i2f_small(C[2]);
+        sum_d[c][3] += (d.y * l1) * i2f_small(C[3]);
     }
 }
 // escala por 16 valores (Q6_K): um mma k=16 por metade do sub-bloco; os bytes 0 e 1 de sc[r] sao as escalas das metades
@@ -923,8 +928,8 @@ static __device__ __forceinline__ void few_dot_q45_K(const char* const (&x)[2], 
             }
         }
         const int ls[2] = {(sc[0][s / 4] >> (8 * (s % 4))) & 0xFF, (sc[1][s / 4] >> (8 * (s % 4))) & 0xFF};
-        const float m0 = (mn[0][s / 4] >> (8 * (s % 4))) & 0xFF;
-        const float m1 = (mn[1][s / 4] >> (8 * (s % 4))) & 0xFF;
+        const float m0 = i2f_small((mn[0][s / 4] >> (8 * (s % 4))) & 0xFF);
+        const float m1 = i2f_small((mn[1][s / 4] >> (8 * (s % 4))) & 0xFF);
         few_mma_add<true>(lo, hi, ls, yf, s, sum_d);
 #pragma unroll
         for (int c = 0; c < NCG; ++c) {

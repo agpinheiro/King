@@ -71,7 +71,24 @@ divergências do llama.cpp documentadas em `crates/king-tok/tests/muse.rs`.
   - down em 3 fatias de K (6656 colunas cada) para caber 2 blocos por SM; a soma das fatias fica no `muse_post`.
   - Onde ainda falta banda: gate/up 821 GB/s e cabeça 864 (no teto); down 693; GEMV pequenos (q/k/v, gate, o) pagam
     ~10 µs de rampa cada; o gate IQ3_S (32 camadas) fica em ~330 GB/s, limitado pela conta. Resto é F6.
-- [ ] F3 prefill em chunks (mmq + flash attention), alinhado à janela.
+- [x] F3 prefill em chunks (`Muse::prefill`, chunk de 512, `QR_MUSE_CHUNK` troca, até a janela de 2048): **pp512
+  1306 t/s, pp4096 1287** (1332 com chunk 2048); o llama.cpp faz hoje 1472 / 1421 (`llama-bench -fa 1`, mesma
+  sessão). `muse_bench <gguf> 1 4608 <pp>` mede. Contra o `golden/muse64` em chunks de 20: todas as camadas em todos
+  os 56 tokens com cos ≥ 0,99949, logits 0,999982, e o decode segue do cache (passo 0 com cos 0,999994). Contra o
+  `golden/muse-long` (o prompt repetido até 2586 tokens, passa da janela; `tools/golden --only` grava só os tensores
+  pedidos): logits com cos 0,99961 e o mesmo argmax; o decode token a token dá 0,99834 no mesmo prompt. Nas camadas
+  fundas desse texto repetido os dois se afastam do llama.cpp (cos ~0,93 na L31): sensibilidade do texto, não bug (a
+  camada 0 do último token, já depois da volta do anel SWA, bate com 0,999999).
+  - mmq com IQ3_S (`load_tiles_iq3_s` do llama.cpp sobre o layout repacked; o endereço por unidade já servia para as
+    linhas de 26/78 unidades).
+  - Atenção `muse_fa`: mma f16 m16n8k16, um warp por (cabeça kv, token) com as 16 cabeças q nas 16 linhas, 4 tokens
+    por bloco dividindo cada tile de 16 chaves. Chaves antes do chunk vêm do cache, as do chunk do scratch f16; o
+    chunk entra no cache (`muse_kv_put`) depois da atenção, porque no anel SWA ele sobrescreve células que ainda lê.
+  - Sem `mmq_reduce`: as parciais do split-K (`Mmq::mm_parts`) somam no consumidor (qkv, gate, `muse_post`) e as 3
+    fatias de K do down saem numa launch (`Mmq::mm_batch`, o modo lote do mmq: `mat_bytes` != 0 sem MoE); 1251 → 1287.
+  - Onde falta: o gate/up (Q4_K, 48 camadas) leva 3,51 ms por chunk contra 3,31 do llama.cpp no mesmo kernel; o
+    layout em planos de 16 B lê o dobro de setores por tile. `muse_post` 181 µs por chamada (lê as parciais) contra
+    44 do `rms_norm` dele; ~10 ms por chunk de lacunas entre launches (o llama.cpp grava o chunk num graph).
 - [ ] F4 DFlash2 parametrizado (dimensões do Muse), verificação de 16 linhas, `spec.rs`.
 - [ ] F5 `king-server` escolhe o caminho por `general.architecture`; template e parser `<atem:...>`.
 - [ ] F6 megakernel para o denso, depois de F2–F5 medidos.

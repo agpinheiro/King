@@ -53,6 +53,7 @@ struct dump_state {
     size_t bytes = 0;
 };
 static dump_state g_dump;
+static std::vector<std::string> g_only;   // --only: dump just these names (exact, before the "#n" suffix)
 
 static std::string sanitize(const char * s) {
     std::string r(s);
@@ -65,6 +66,7 @@ static std::string sanitize(const char * s) {
 static bool eval_cb(struct ggml_tensor * t, bool ask, void *) {
     if (!g_dump.active) return false;              // outside dump steps: normal scheduling, no splits
     if (t->name[0] == 0) return false;             // anonymous op, not interesting
+    if (!g_only.empty() && std::find(g_only.begin(), g_only.end(), sanitize(t->name)) == g_only.end()) return false;
     if (ask) return true;
 
     const char * descr = nullptr;
@@ -162,6 +164,7 @@ static void usage(const char * a0) {
         "  --kv TYPE             KV cache type: f16 (default), q8_0, q4_0\n"
         "  --ubatch N            n_batch = n_ubatch (default 2048); prompt must fit in one batch\n"
         "  --threads N           CPU threads (default 8)\n"
+        "  --only LIST           dump mode: comma list of tensor names to dump (e.g. l_out-31,result_output); default all\n"
         "  --stop-eog            stop at an end-of-generation token (default: keep going)\n"
         "  -h, --help\n"
         "Decode step k feeds generated token k (g_k) and produces g_(k+1). Prompt step = the prompt batch.\n"
@@ -192,6 +195,10 @@ int main(int argc, char ** argv) {
         else if (a == "--ubatch") ubatch = atoi(next());
         else if (a == "--tokenwise") tokenwise = true;
         else if (a == "--threads") threads = atoi(next());
+        else if (a == "--only") {
+            std::string l = next();
+            for (size_t i = 0; i <= l.size();) { size_t j = l.find(',', i); if (j == std::string::npos) j = l.size(); if (j > i) g_only.push_back(l.substr(i, j - i)); i = j + 1; }
+        }
         else if (a == "--stop-eog") stop_eog = true;
         else { fprintf(stderr, "golden: unknown argument %s\n", a.c_str()); usage(argv[0]); return 2; }
     }

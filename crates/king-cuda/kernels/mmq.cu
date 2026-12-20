@@ -4,7 +4,7 @@
 // quantize.cu), caminho Turing/Ampere. Copyright (c) 2023-2026 The ggml authors. Licenca MIT (ver THIRD_PARTY.md).
 //
 // O que mudou em relacao ao original:
-// - so os tipos do King (Q8_0, Q4_K, Q5_K, Q6_K, IQ4_XS) e so o caminho MMA (sm_80+; I = 128, 8 warps, ITER_K = 256);
+// - so os tipos do King (Q8_0, Q4_K, Q5_K, Q6_K, IQ3_S, IQ4_XS) e so o caminho MMA (sm_80+; I = 128, 8 warps, ITER_K = 256);
 // - os loaders de tile leem o layout repacked do King (gemv_fast.rs::repack: unidades de 1 bloco, ou 2 no Q8_0, em
 //   tiles de 32 unidades com cada pedaco de 16 B num plano lane-major) em vez dos blocos do GGUF. Mesmos bits;
 //   so o endereco de cada int muda (`kaddr`). A conversao para int8 + escalas na smem e a do llama.cpp;
@@ -13,6 +13,7 @@
 // - a ativacao e quantizada para block_q8_1_mmq pelo `quantize_mmq_q8_1` do llama.cpp, com gather/swiglu opcionais.
 #include <stdint.h>
 #include <cuda_fp16.h>
+#include "iq3s_grid.cuh"
 
 #define WARP 32
 #define NWARPS 8
@@ -40,6 +41,7 @@ template <> struct KL<8>  { enum { QK = 32,  BPU = 2, UB = 68,  NCH = 4,  TL = 4
 template <> struct KL<12> { enum { QK = 256, BPU = 1, UB = 144, NCH = 9,  TL = 0 }; };  // bloco do ggml
 template <> struct KL<13> { enum { QK = 256, BPU = 1, UB = 176, NCH = 11, TL = 0 }; };  // bloco do ggml
 template <> struct KL<14> { enum { QK = 256, BPU = 1, UB = 210, NCH = 13, TL = 2 }; };  // bloco do ggml (d na cauda)
+template <> struct KL<21> { enum { QK = 256, BPU = 1, UB = 112, NCH = 7,  TL = 0 }; };  // [qs qh signs scales d 0 0]
 template <> struct KL<23> { enum { QK = 256, BPU = 1, UB = 136, NCH = 8,  TL = 8 }; };  // [qs | d sh sl]
 
 // Byte `o` da unidade `u` (contada desde `w`) no layout do King. `o` nunca cruza um pedaco de 16 B nas leituras abaixo.
@@ -228,6 +230,34 @@ static __device__ __forceinline__ void load_tiles_q6_K(const char* w, int* x_til
     for (int i0 = 0; i0 < MMQ_I; i0 += NWARPS * rows_per_warp) {
         const int i = min((i0 + (int)threadIdx.y * rows_per_warp + (int)threadIdx.x / (MMQ_TILE_NE_K / 8)) % MMQ_I, i_max);
         x_sc[i * SRAM_STRIDE + threadIdx.x % 4] = kint<14>(w, ROWU(i) + kb0, 192 + 4 * (threadIdx.x % (MMQ_TILE_NE_K / 8)));
+    }
+}
+
+static __device__ __forceinline__ void load_tiles_iq3_s(const char* w, int* x_tile, int row0, int i_max, int u_row, int kb0) {
+    int* x_qs = x_tile;
+    float* x_df = (float*)(x_qs + MMQ_TILE_NE_K * 2);
+    constexpr int threads_per_row = 8, nrows = WARP / threads_per_row;  // (MMQ_ITER_K / (4 * QR3_S)) / 2
+    const int kqsx = threadIdx.x % threads_per_row;
+#pragma unroll
+    for (int i0 = 0; i0 < MMQ_I; i0 += NWARPS * nrows) {
+        const int i = min(i0 + (int)threadIdx.y * nrows + (int)threadIdx.x / threads_per_row, i_max);
+        const long long u = ROWU(i) + kb0;
+        const int2 qs_packed = make_int2(kint<21>(w, u, 8 * kqsx), kint<21>(w, u, 8 * kqsx + 4));
+        const uint8_t* qs = (const uint8_t*)&qs_packed;
+        const int qh = *(const uint8_t*)kaddr<21>(w, u, 64 + kqsx);
+        const int signs_packed_32 = kint<21>(w, u, 72 + 4 * kqsx);
+        const uint8_t* signs_packed_8 = (const uint8_t*)&signs_packed_32;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const int2 grid_pos = make_int2(iq3s_grid[qs[2 * l + 0] | ((qh << (8 - 2 * l)) & 0x100)],
+                                            iq3s_grid[qs[2 * l + 1] | ((qh << (7 - 2 * l)) & 0x100)]);
+            const int signs0 = __vcmpne4(((signs_packed_8[l] & 0x03) << 7) | ((signs_packed_8[l] & 0x0C) << 21), 0x00000000);
+            const int signs1 = __vcmpne4(((signs_packed_8[l] & 0x30) << 3) | ((signs_packed_8[l] & 0xC0) << 17), 0x00000000);
+            x_qs[i * SRAM_STRIDE + 8 * kqsx + (2 * l + 0)] = __vsub4(grid_pos.x ^ signs0, signs0);
+            x_qs[i * SRAM_STRIDE + 8 * kqsx + (2 * l + 1)] = __vsub4(grid_pos.y ^ signs1, signs1);
+        }
+        const int ls = 1 + 2 * ((*(const uint8_t*)kaddr<21>(w, u, 104 + kqsx / 2) >> (((2 * kqsx) << 1) & 0x04)) & 0x0F);
+        x_df[i * SRAM_STRIDE + kqsx] = ls * khalf<21>(w, u, 108);
     }
 }
 
@@ -455,6 +485,8 @@ template <> struct T_<8>  { template <int J> static __device__ __forceinline__ v
                             template <int J> static __device__ __forceinline__ void dot(const int* x, const int* y, float* s, int k, int jm) { vec_dot_q8_0_q8_1_mma<J, false>(x, y, s, k, jm); } };
 template <> struct T_<23> { template <int J> static __device__ __forceinline__ void load(const char* w, int* t, int r, int im, int ur, int kb) { load_tiles_iq4_xs(w, t, r, im, ur, kb); }
                             template <int J> static __device__ __forceinline__ void dot(const int* x, const int* y, float* s, int k, int jm) { vec_dot_q8_0_q8_1_mma<J, false>(x, y, s, k, jm); } };
+template <> struct T_<21> { template <int J> static __device__ __forceinline__ void load(const char* w, int* t, int r, int im, int ur, int kb) { load_tiles_iq3_s(w, t, r, im, ur, kb); }
+                            template <int J> static __device__ __forceinline__ void dot(const int* x, const int* y, float* s, int k, int jm) { vec_dot_q8_0_q8_1_mma<J, false>(x, y, s, k, jm); } };
 template <> struct T_<12> { template <int J> static __device__ __forceinline__ void load(const char* w, int* t, int r, int im, int ur, int kb) { load_tiles_q4_K(w, t, r, im, ur, kb); }
                             template <int J> static __device__ __forceinline__ void dot(const int* x, const int* y, float* s, int k, int jm) { vec_dot_q8_1_q8_1_mma<J>(x, y, s, k, jm); } };
 template <> struct T_<13> { template <int J> static __device__ __forceinline__ void load(const char* w, int* t, int r, int im, int ur, int kb) { load_tiles_q5_K(w, t, r, im, ur, kb); }
@@ -563,7 +595,15 @@ static __device__ __forceinline__ void mmq_body(const char* __restrict__ w, long
     constexpr int YPAD = (J * MMQ_TILE_Y_K + NWARPS * WARP - 1) / (NWARPS * WARP) * (NWARPS * WARP);
     int* tile_x = tile_y + YPAD;
     // MoE: tiles de linha mais internos (blocos vizinhos dividem o y do grupo na L2)
-    const int jt = MOE ? blockIdx.y : blockIdx.x, it = MOE ? blockIdx.x : blockIdx.y, z = blockIdx.z, S = gridDim.z;
+    // denso com mat_bytes != 0: lote de gridDim.z matrizes (a z em w + z*mat_bytes, o y dela logo depois do y da z-1, saida em
+    // dst + z*ncols*ldd), K inteiro em cada; senao gridDim.z = fatias de K (split-K, parciais em tmp)
+    const bool BAT = !MOE && mat_bytes != 0;
+    const int jt = MOE ? blockIdx.y : blockIdx.x, it = MOE ? blockIdx.x : blockIdx.y, z = BAT ? 0 : blockIdx.z, S = BAT ? 1 : gridDim.z;
+    if (BAT) {
+        w += (long long)blockIdx.z * mat_bytes;
+        y += (long long)blockIdx.z * (nkb * QK / QK8_1_MMQ) * ycols * (int)(sizeof(block_q8_1_mmq) / sizeof(int));
+        dst += (long long)blockIdx.z * ncols * ldd;
+    }
     int col_low = jt * J, j_sup = min(J, ncols - col_low);
     if (MOE) {
         if (jt >= *ngp) return;
@@ -627,6 +667,7 @@ MMQ_K(q8_0, 8, 32) MMQ_K(q8_0, 8, 64) MMQ_K(q8_0, 8, 128)
 MMQ_K(q5_k, 13, 32) MMQ_K(q5_k, 13, 64) MMQ_K(q5_k, 13, 128)
 MMQ_K(q6_k, 14, 32) MMQ_K(q6_k, 14, 64) MMQ_K(q6_k, 14, 128)
 MMQ_KH(q6_k, 14, 32) MMQ_KH(q6_k, 14, 64) MMQ_KH(q6_k, 14, 128)
+MMQ_K(iq3_s, 21, 32) MMQ_K(iq3_s, 21, 64) MMQ_K(iq3_s, 21, 128)
 MMQ_KM(iq4_xs, 23, 16) MMQ_KM(iq4_xs, 23, 32) MMQ_KM(iq4_xs, 23, 64) MMQ_KM(iq4_xs, 23, 128)
 MMQ_KM(q4_k, 12, 16) MMQ_KM(q4_k, 12, 32) MMQ_KM(q4_k, 12, 64) MMQ_KM(q4_k, 12, 128)
 

@@ -18,6 +18,7 @@ fn kname(ty: GgmlType) -> Option<&'static str> {
         GgmlType::Q5K => "q5_k",
         GgmlType::Q6K => "q6_k",
         GgmlType::IQ4XS => "iq4_xs",
+        GgmlType::IQ3S => "iq3_s",
         _ => return None,
     })
 }
@@ -60,7 +61,7 @@ impl Mmq {
     pub fn new(nsm: usize) -> king_cuda::Result<Self> {
         let m = Module::load(cubin::MMQ)?;
         let mut f = HashMap::new();
-        for ty in [GgmlType::Q8_0, GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K, GgmlType::IQ4XS] {
+        for ty in [GgmlType::Q8_0, GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K, GgmlType::IQ4XS, GgmlType::IQ3S] {
             for &j in widths(ty) {
                 // Q4_K e IQ4_XS (experts) tem tambem a variante MoE `_m`
                 let vs: &[&str] = match ty { GgmlType::Q4K | GgmlType::IQ4XS => &["j", "m"], GgmlType::Q6K => &["j", "h"], _ => &["j"] };
@@ -100,9 +101,24 @@ impl Mmq {
 
     /// Lancamento cru. `w` = matriz `rows x cols` repacked (ou a primeira de varias, `mat_bytes` cada, com `moe`).
     /// `moe = Some((gid, gcl, ngp, maxt))`: tiles por expert do `group` (maxt = `max_tiles`), colunas compactas do y.
-    /// `split` > 1 exige `tmp` com split*ncols*rows floats.
+    /// `split` > 1 exige `tmp` com split*ncols*rows floats (somados no `dst` pelo `mmq_reduce`).
+    /// Sem `moe` e com `mat_bytes` != 0: lote de `split` matrizes (ver `mm_batch`), sem reduce.
     #[allow(clippy::too_many_arguments)]
     pub fn launch(&self, s: &Stream, ty: GgmlType, j: usize, w: u64, mat_bytes: usize, rows: usize, cols: usize, y: u64, ncols: usize, ycols: usize,
+                  dst: u64, ldd: usize, moe: Option<(u64, u64, u64, usize)>, cmap: u64, tmp: u64, split: usize, perm4: usize) -> king_cuda::Result<()> {
+        self.launch_raw(s, ty, j, w, mat_bytes, rows, cols, y, ncols, ycols, dst, ldd, moe, cmap, tmp, split, perm4)?;
+        if split > 1 && (moe.is_some() || mat_bytes == 0) {
+            let (mut tmp, mut sp, mut nc, mut rr, mut dst, mut ldd, mut p4) = (tmp, split as i32, ncols as i32, rows as i32, dst, ldd as i32, perm4 as i32);
+            let cfg = Launch { grid: (rows.div_ceil(256) as u32, ncols as u32, 1), block: (256, 1, 1), smem: 0 };
+            // SAFETY: mmq_reduce(const float*, int, int, int, float*, int, int).
+            unsafe { s.launch(self.reduce, cfg, &mut [arg!(tmp), arg!(sp), arg!(nc), arg!(rr), arg!(dst), arg!(ldd), arg!(p4)])? };
+        }
+        Ok(())
+    }
+
+    /// O `launch` sem o reduce do split-K.
+    #[allow(clippy::too_many_arguments)]
+    fn launch_raw(&self, s: &Stream, ty: GgmlType, j: usize, w: u64, mat_bytes: usize, rows: usize, cols: usize, y: u64, ncols: usize, ycols: usize,
                   dst: u64, ldd: usize, moe: Option<(u64, u64, u64, usize)>, cmap: u64, tmp: u64, split: usize, perm4: usize) -> king_cuda::Result<()> {
         let (qkb, uel) = qk(ty);
         let name = format!("mmq_{1}_{0}{j}", if moe.is_some() { "m" } else { "j" }, kname(ty).ok_or_else(|| king_cuda::Error { code: -1, msg: format!("mmq: {ty:?}") })?);
@@ -118,14 +134,7 @@ impl Mmq {
         let (mut gid, mut gcl, mut ngp, mut cmap, mut tmp, mut p4) = (gid, gcl, ngp, cmap, tmp, perm4 as i32);
         // SAFETY: mmq_<ty>_j<J>(w, mat_bytes, y, dst, ldd, rows, u_row, nkb, ncols, ycols, gid, gcl, ngp, cmap, tmp, perm4).
         unsafe { s.launch(func, cfg, &mut [arg!(w), arg!(mb), arg!(y), arg!(dst), arg!(ldd), arg!(rows_), arg!(ur), arg!(nkb), arg!(nc), arg!(yc),
-                                           arg!(gid), arg!(gcl), arg!(ngp), arg!(cmap), arg!(tmp), arg!(p4)])? };
-        if split > 1 {
-            let (mut tmp, mut sp, mut nc, mut rr, mut dst, mut ldd, mut p4) = (tmp, split as i32, ncols as i32, rows as i32, dst, ldd as i32, perm4 as i32);
-            let cfg = Launch { grid: (rows.div_ceil(256) as u32, ncols as u32, 1), block: (256, 1, 1), smem: 0 };
-            // SAFETY: mmq_reduce(const float*, int, int, int, float*, int, int).
-            unsafe { s.launch(self.reduce, cfg, &mut [arg!(tmp), arg!(sp), arg!(nc), arg!(rr), arg!(dst), arg!(ldd), arg!(p4)])? };
-        }
-        Ok(())
+                                           arg!(gid), arg!(gcl), arg!(ngp), arg!(cmap), arg!(tmp), arg!(p4)]) }
     }
 
     /// Matmul denso: `y` ja quantizado (`ncols` colunas, `quant` com ycols = ncols). Split-K quando ha poucos tiles,
@@ -140,6 +149,32 @@ impl Mmq {
         };
         let split = if split > 1 && split * ncols * rows > tmp.1 { 1 } else { split };
         self.launch(s, ty, j, w, 0, rows, cols, y, ncols, ncols, dst, ldd, None, 0, tmp.0, split, perm4)
+    }
+
+    /// `nmat` matmuls densos numa launch: a matriz z (`rows x cols`) em `w + z*mat_bytes`, o y dela (de `quant` com
+    /// ycols = ncols) em `y + z*ncols*cols/128*144` (os y das matrizes um atras do outro), a saida em `dst + z*ncols*ldd`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mm_batch(&self, s: &Stream, ty: GgmlType, w: u64, mat_bytes: usize, nmat: usize, rows: usize, cols: usize, y: u64, ncols: usize,
+                    dst: u64, ldd: usize) -> king_cuda::Result<()> {
+        assert!(mat_bytes > 0 && nmat > 0);
+        self.launch(s, ty, pick_j(ty, ncols), w, mat_bytes, rows, cols, y, ncols, ncols, dst, ldd, None, 0, 0, nmat, 0)
+    }
+
+    /// Como o `mm`, mas sem o reduce: com split-K as `S` parciais ficam em `tmp` ([S][ncols][rows], somar no consumidor).
+    /// Devolve (onde esta o resultado, S): (`dst`, 1) sem split. `max_parts` limita S.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mm_parts(&self, s: &Stream, ty: GgmlType, w: u64, rows: usize, cols: usize, y: u64, ncols: usize, dst: u64, ldd: usize,
+                    tmp: (u64, usize), max_parts: usize) -> king_cuda::Result<(u64, usize)> {
+        let j = pick_j(ty, ncols);
+        let tiles = ncols.div_ceil(j) * rows.div_ceil(MMQ_I);
+        let split = pick_split(tiles, cols / 256, (tmp.1 / (ncols * rows).max(1)).min(max_parts), self.nsm);
+        if split <= 1 {
+            self.launch(s, ty, j, w, 0, rows, cols, y, ncols, ncols, dst, ldd, None, 0, 0, 1, 0)?;
+            return Ok((dst, 1));
+        }
+        assert!(ldd == rows, "mm_parts: parciais com linha de {rows}, saida pedia {ldd}");
+        self.launch_raw(s, ty, j, w, 0, rows, cols, y, ncols, ncols, dst, ldd, None, 0, tmp.0, split, 0)?;
+        Ok((tmp.0, split))
     }
 
     /// hc_up com o hc_pre fundido (`mmq_*_h*`, so Q6_K): o mesmo matmul do `mm` com perm4 = rows / 4, mas em vez do gate
@@ -199,6 +234,7 @@ mod tests {
             GgmlType::Q5K => (176, &[0, 2]),
             GgmlType::Q6K => (210, &[208]),
             GgmlType::IQ4XS => (136, &[0]),
+            GgmlType::IQ3S => (110, &[0]),
             _ => unreachable!(),
         };
         for b in v.chunks_mut(bs) { for &o in hs { b[o..o + 2].copy_from_slice(&r.h()); } }
@@ -225,8 +261,10 @@ mod tests {
         let mq = Mmq::new(d.attr(king_cuda::ATTR_SM_COUNT).unwrap() as usize).unwrap();
         let mut r = Rng(12345);
         // linhas fora de multiplo de 128 e colunas fora de multiplo de J exercitam os limites
-        for ty in [GgmlType::Q8_0, GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K, GgmlType::IQ4XS] {
-            let (rows, cols) = (300, 1024);
+        // 6656 (Muse): 26 unidades por linha, linhas cruzando tiles de 32 unidades
+        for (ty, cols) in [(GgmlType::Q8_0, 1024), (GgmlType::Q4K, 1024), (GgmlType::Q5K, 1024), (GgmlType::Q6K, 1024), (GgmlType::IQ4XS, 1024),
+                           (GgmlType::IQ3S, 1024), (GgmlType::IQ3S, 6656), (GgmlType::Q5K, 6656)] {
+            let rows = 300;
             let src = rand_mat(ty, rows, cols, &mut r);
             let w = upload(&s, &repack(ty, &src, rows, cols).unwrap()).unwrap();
             for &ncols in &[5usize, 37, 130] {
@@ -247,6 +285,46 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// `mm_batch` (3 matrizes numa launch, cada uma com o seu y) e `mm_parts` (parciais do split-K somadas aqui) contra a
+    /// referencia; 26 unidades por linha (K = 6656, o do Muse).
+    #[test]
+    fn mm_batch_and_parts_match_reference() {
+        let d = Device::new().unwrap();
+        let s = Stream::new().unwrap();
+        let mq = Mmq::new(d.attr(king_cuda::ATTR_SM_COUNT).unwrap() as usize).unwrap();
+        let mut r = Rng(777);
+        let (ty, rows, cols, nc) = (GgmlType::Q4K, 300, 6656, 37);
+        let srcs: Vec<Vec<u8>> = (0..3).map(|_| rand_mat(ty, rows, cols, &mut r)).collect();
+        let packed: Vec<u8> = srcs.iter().flat_map(|m| repack(ty, m, rows, cols).unwrap()).collect();
+        let mb = packed_len(ty, rows, cols);
+        let w = upload(&s, &packed).unwrap();
+        let xs: Vec<Vec<Vec<f32>>> = (0..3).map(|_| (0..nc).map(|_| (0..cols).map(|_| r.f()).collect()).collect()).collect();
+        let ys = cols / 128 * nc * YB;
+        let y = DevBuf::new(3 * ys + y_bytes(0, 0)).unwrap();
+        for (z, x) in xs.iter().enumerate() {
+            let xb = upload(&s, &x.concat()).unwrap();
+            mq.quant(&s, ty, xb.ptr, cols, cols, nc, nc, y.ptr + (z * ys) as u64, None, 0).unwrap();
+            s.sync().unwrap();
+        }
+        let dst = DevBuf::new(3 * nc * rows * 4).unwrap();
+        mq.mm_batch(&s, ty, w.ptr, mb, 3, rows, cols, y.ptr, nc, dst.ptr, rows).unwrap();
+        let got = download(&s, &dst, 3 * nc * rows).unwrap();
+        for z in 0..3 {
+            let e = rel(&got[z * nc * rows..(z + 1) * nc * rows], &reference(ty, &srcs[z], rows, cols, &xs[z]));
+            eprintln!("mm_batch matriz {z}: rel {e:.2e}");
+            assert!(e < 2e-2, "mm_batch {z}: rel {e}");
+        }
+        // mm_parts na matriz 0: soma das S parciais = referencia
+        let tmp = DevBuf::new(8 * nc * rows * 4).unwrap();
+        let (at, np) = mq.mm_parts(&s, ty, w.ptr, rows, cols, y.ptr, nc, dst.ptr, rows, (tmp.ptr, 8 * nc * rows), 8).unwrap();
+        assert!(np > 1 && at == tmp.ptr, "37 colunas x 300 linhas deviam ir com split");
+        let p = download(&s, &tmp, np * nc * rows).unwrap();
+        let sum: Vec<f32> = (0..nc * rows).map(|i| (0..np).map(|k| p[k * nc * rows + i]).sum()).collect();
+        let e = rel(&sum, &reference(ty, &srcs[0], rows, cols, &xs[0]));
+        eprintln!("mm_parts: {np} parciais, rel {e:.2e}");
+        assert!(e < 2e-2, "mm_parts: rel {e}");
     }
 
     /// `mm_hc` (hc_up com o hc_pre no fim) contra o `mm` que grava o gate (perm4) e o hc_pre na CPU, com tiles de coluna

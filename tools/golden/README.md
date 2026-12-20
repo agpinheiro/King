@@ -29,7 +29,8 @@ python -I compare.py ref64\step_prompt ref64b\step_prompt --cos-min 1.0     (and
 ```
 
 Options: `-m`, `-f`, `-o`, `-c` (4096), `-n`, `--dump-steps`, `--kv f16|q8_0|q4_0`, `--ubatch` (2048; prompt must fit one
-batch), `--threads`, `--stop-eog`. Flash attention on, 1 sequence, argmax with lowest-id tie-break.
+batch), `--threads`, `--stop-eog`, `--only a,b,...` (dump just those tensor names, e.g. `l_out-31,result_output`:
+long prompts would write tens of GiB otherwise). Flash attention on, 1 sequence, argmax with lowest-id tie-break.
 The prompt is tokenized with `add_special = true, parse_special = true` (put chat-template tokens such as `<|im_start|>` literally in the file).
 
 ## Outputs

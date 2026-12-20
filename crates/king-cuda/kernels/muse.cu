@@ -1,7 +1,8 @@
-// Muse Glimmer 1.5 (muse-glimmer, llama.cpp src/models/muse-glimmer.cpp): kernels do decode de 1 token (F2).
+// Muse Glimmer 1.5 (muse-glimmer, llama.cpp src/models/muse-glimmer.cpp): kernels do decode de 1 token (F2) e do
+// prefill em chunks (F3: os kernels por token com grid de T blocos, a atencao `muse_fa` com tensor cores).
 // Formas fixas: n_embd 6656, 32 heads q, 2 heads kv (GQA 16), head 128. KV f16, layout [kv_head][cell][128];
 // camada SWA = anel de `cells` = janela (a celula de pos e pos % cells), global = cells >= contexto.
-// Posicao e token vem de escalares do dispositivo (o decode inteiro e gravado num CUDA graph).
+// No decode posicao e token vem de escalares do dispositivo (o decode inteiro e gravado num CUDA graph).
 #include <cuda_fp16.h>
 #include <math.h>
 #include "xq8.cuh"
@@ -28,11 +29,12 @@ __device__ float bsum(float v, float* sm) {
 
 __constant__ float IQ4NL[16] = {-127.f, -104.f, -83.f, -65.f, -49.f, -35.f, -22.f, -10.f, 1.f, 13.f, 25.f, 38.f, 53.f, 69.f, 89.f, 113.f};
 
-// x = rms_norm(token_embd[*tokp]) sem peso (embd_norm). token_embd IQ4_XS: 26 blocos de 136 B por linha.
-// 1 bloco de 1024 threads.
+// x = rms_norm(token_embd[tokp[b]]) sem peso (embd_norm), b = bloco (token). token_embd IQ4_XS: 26 blocos de 136 B
+// por linha. Blocos de 1024 threads, um por token.
 extern "C" __global__ void __launch_bounds__(1024) muse_embed(const unsigned char* tbl, const int* tokp, float eps, float* x) {
     __shared__ float sm[32];
-    const unsigned char* row = tbl + (size_t)(*tokp) * (NE / 256) * 136;
+    const unsigned char* row = tbl + (size_t)tokp[blockIdx.x] * (NE / 256) * 136;
+    x += (size_t)blockIdx.x * NE;
     float v[PER], ss = 0.f;
 #pragma unroll
     for (int k = 0; k < PER; k++) {
@@ -54,19 +56,20 @@ extern "C" __global__ void __launch_bounds__(1024) muse_embed(const unsigned cha
     for (int k = 0; k < PER; k++) { const int e = threadIdx.x + 1024 * k; if (e < NE) x[e] = v[k] * r; }
 }
 
-// Saida de norma (out[e] e a imagem int8 xq dos GEMV `_xq`): o warp tem o sub-bloco de 32 de e = threadIdx.x + 1024*k
-// (NE = 6,5*1024: em k = 6 os warps 16-31 ficam inteiros de fora).
+// Saida de norma (out[e] e, se xq, a imagem int8 dos GEMV `_xq`): o warp tem o sub-bloco de 32 de e = threadIdx.x +
+// 1024*k (NE = 6,5*1024: em k = 6 os warps 16-31 ficam inteiros de fora).
 __device__ __forceinline__ void put_out(const float* v, float* out, float* xq) {
 #pragma unroll
     for (int k = 0; k < PER; k++) {
         const int e = threadIdx.x + 1024 * k;
-        if (e < NE) { out[e] = v[k]; xq8_put(v[k], e / 32, NE / 256, xq); }
+        if (e < NE) { out[e] = v[k]; if (xq) xq8_put(v[k], e / 32, NE / 256, xq); }
     }
 }
 
-// out = rms_norm(x) * w (+ imagem xq). 1 bloco de 1024.
+// out = rms_norm(x) * w (+ imagem xq, so com 1 bloco). Blocos de 1024, um por token (linhas de NE).
 extern "C" __global__ void __launch_bounds__(1024) muse_norm(const float* x, const float* w, float eps, float* out, float* xq) {
     __shared__ float sm[32];
+    x += (size_t)blockIdx.x * NE; out += (size_t)blockIdx.x * NE;
     float v[PER], wv[PER], ss = 0.f;
 #pragma unroll
     for (int k = 0; k < PER; k++) {
@@ -80,11 +83,13 @@ extern "C" __global__ void __launch_bounds__(1024) muse_norm(const float* x, con
 }
 
 // Fim de um sub-bloco: x += rms_norm(a, eps_post) * w_post; out = rms_norm(x, eps) * w_next (norma do proximo) e a
-// imagem xq de out. a = soma de `na` <= 3 parciais a[i*NE + e], em ordem (o down do FFN vem em 3 fatias de K).
-// 1 bloco de 1024; todas as leituras saem juntas no inicio (uma volta de L2 so, nao uma por fase).
-extern "C" __global__ void __launch_bounds__(1024) muse_post(const float* a, int na, const float* wp, float eps_post, float* x,
+// imagem xq de out (so com 1 bloco). a = soma de `na` <= 8 parciais a[i*ast + e], em ordem (o down do FFN vem em 3
+// fatias de K; no prefill, as parciais do split-K do mmq). Blocos de 1024, um por token (linhas de NE); todas as leituras saem juntas no inicio (uma volta de L2
+// so, nao uma por fase).
+extern "C" __global__ void __launch_bounds__(1024) muse_post(const float* a, int na, int ast, const float* wp, float eps_post, float* x,
                                                              const float* wn, float eps, float* out, float* xq) {
     __shared__ float sm[32];
+    a += (size_t)blockIdx.x * NE; x += (size_t)blockIdx.x * NE; out += (size_t)blockIdx.x * NE;
     float v[PER], xv[PER], wpv[PER], wnv[PER], ss = 0.f;
 #pragma unroll
     for (int k = 0; k < PER; k++) {
@@ -92,7 +97,7 @@ extern "C" __global__ void __launch_bounds__(1024) muse_post(const float* a, int
         const bool in = e < NE;
         v[k] = 0.f;
 #pragma unroll
-        for (int i = 0; i < 3; i++) if (in && i < na) v[k] += a[i * NE + e];
+        for (int i = 0; i < 8; i++) if (in && i < na) v[k] += a[(size_t)i * ast + e];
         xv[k] = in ? x[e] : 0.f; wpv[k] = in ? wp[e] : 0.f; wnv[k] = in ? wn[e] : 0.f;
     }
 #pragma unroll
@@ -115,18 +120,27 @@ extern "C" __global__ void __launch_bounds__(1024) muse_post(const float* a, int
 // qkv = [q 4096 | k 256 | v 256] (saida do GEMV fundido). Blocos [0,32) q, [32,34) k, [34,36) v; 128 threads.
 // q e k: rms_norm por cabeca com o peso (o de q carrega o qk_scale_factor), RoPE NORM (pares vizinhos, como o ggml
 // rope_norm: theta = pos * (base^(-2/128))^i) so se `rope`; q vai para qo, k e v para a celula pos % cells.
-extern "C" __global__ void __launch_bounds__(HD) muse_qkv(const float* qkv, const float* qw, const float* kw, const unsigned* posp,
-                                                         int rope, float base, float eps, __half* kc, __half* vc, unsigned cells, float* qo) {
+// Decode: posp (escalar do dispositivo), grid.y = 1. Prefill (posp nulo): token y = blockIdx.y na posicao p0 + y, linhas
+// de QKV no qkv e de 4096 no qo, k e v na celula y de kc/vc com `cells` = T (o scratch do chunk). qkv = soma de `np`
+// parciais qkv[i*pst + ...] (split-K do mmq; decode: np = 1).
+__device__ __forceinline__ float psum(const float* a, int np, size_t pst, size_t i) {
+    float v = a[i];
+    for (int k = 1; k < np; k++) v += a[k * pst + i];
+    return v;
+}
+extern "C" __global__ void __launch_bounds__(HD) muse_qkv(const float* qkv, int np, unsigned pst, const float* qw, const float* kw, const unsigned* posp,
+                                                         unsigned p0, int rope, float base, float eps, __half* kc, __half* vc, unsigned cells, float* qo) {
     __shared__ float sm[4];
-    const int b = blockIdx.x, t = threadIdx.x;
-    const unsigned pos = *posp, cell = pos % cells;
+    const int b = blockIdx.x, t = threadIdx.x, ty = blockIdx.y;
+    const unsigned pos = posp ? *posp : p0 + ty, cell = posp ? pos % cells : ty;
+    qkv += (size_t)ty * (NH + 2 * NKV) * HD; qo += (size_t)ty * NH * HD;
     if (b >= NH + NKV) {
         const int h = b - NH - NKV;
-        vc[((size_t)h * cells + cell) * HD + t] = __float2half(qkv[NH * HD + NKV * HD + h * HD + t]);
+        vc[((size_t)h * cells + cell) * HD + t] = __float2half(psum(qkv, np, pst, NH * HD + NKV * HD + h * HD + t));
         return;
     }
     const bool isq = b < NH;
-    const float x = isq ? qkv[b * HD + t] : qkv[NH * HD + (b - NH) * HD + t];
+    const float x = psum(qkv, np, pst, isq ? b * HD + t : NH * HD + (b - NH) * HD + t);
     float y = x * rsqrtf(bsum(x * x, sm) / HD + eps) * (isq ? qw[t] : kw[t]);
     if (rope) {
         const float theta = (float)pos * powf(powf(base, -2.0f / HD), (float)(t / 2));
@@ -239,4 +253,146 @@ extern "C" __global__ void muse_softcap(float* x, int n, float scale, float cap)
     if (i >= n) return;
     const float v = x[i] * scale;
     x[i] = cap > 0.f ? cap * tanhf(v * (1.f / cap)) : v;
+}
+
+// ---------------------------------------------------------------- prefill: atencao de T tokens com tensor cores (mma f16)
+// No estilo do pf_fa do prefill.cu (fattn-mma-f16 do llama.cpp, MIT; ver THIRD_PARTY.md): um warp por (cabeca kv, token),
+// as 16 linhas da mma m16n8k16 sao as 16 cabecas q do grupo (GQA 16). O bloco tem FB_W tokens seguidos da mesma cabeca kv
+// e carrega junto (cp.async) cada tile de FB_TC chaves de K e V em f16, que todos os warps usam; S = Q K^T e O += P V em
+// registradores, softmax online. Chave na posicao kp: kp < p0 vem do cache (celula kp % cells, antes do chunk entrar
+// nele), kp >= p0 do scratch do chunk kf/vf [NKV][T][128] (do muse_qkv). Vale para o token em p se p - cells < kp <= p
+// (SWA: cells = janela; global: cells >= contexto). Saida: out = o * sigmoid(gate), pre (se nao nulo) = o; [T][4096].
+// gate = soma de `gn` parciais gate[i*gst + ...] (split-K do mmq).
+// grid (NKV, ceil(T / FB_W)), FB_W * 32 threads.
+#define FB_W 4
+#define FB_TC 16
+#define FB_KS 136  // stride (halves) das linhas de K/V: 272 B, ldmatrix sem conflito de banco
+__device__ __forceinline__ void mma_f16(float (&d)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ void ldsm4(unsigned (&r)[4], const __half* p) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"((unsigned)__cvta_generic_to_shared(p)));
+}
+__device__ __forceinline__ void ldsm4t(unsigned (&r)[4], const __half* p) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"((unsigned)__cvta_generic_to_shared(p)));
+}
+__device__ __forceinline__ unsigned h2u(float a, float b) { const __half2 h = __floats2half2_rn(a, b); return *(const unsigned*)&h; }
+__device__ __forceinline__ void cp16(void* s, const void* g) {
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 16;" :: "r"((unsigned)__cvta_generic_to_shared(s)), "l"(g));
+}
+
+extern "C" __global__ void __launch_bounds__(FB_W * 32) muse_fa(const float* q, const __half* kf, const __half* vf, int T, const __half* kc,
+                                                               const __half* vc, unsigned cells, int p0, float scale, const float* gate,
+                                                               int gn, unsigned gst, float* out, float* pre) {
+    __shared__ __align__(16) __half Ks[FB_TC * FB_KS], Vs[FB_TC * FB_KS];
+    const int kvh = blockIdx.x, w = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, c = lane & 3;
+    const int tb0 = blockIdx.y * FB_W, t = tb0 + w, tl = min(tb0 + FB_W, T) - 1;
+    const bool live = t < T;
+    const int p = p0 + min(t, tl), win = (int)min(cells, 0x7fffffffu);
+    const int hi = p0 + tl, lo = max(0, p0 + tb0 - win + 1);   // chaves do bloco: as de todos os seus tokens
+    unsigned qa[8][4];
+    {
+        const float* q0 = q + (size_t)min(t, tl) * NH * HD + (kvh * GQA + g) * HD + 2 * c;
+        const float* q1 = q0 + 8 * HD;
+#pragma unroll
+        for (int ks = 0; ks < 8; ks++) {
+            const float2 a0 = *(const float2*)(q0 + 16 * ks), a1 = *(const float2*)(q1 + 16 * ks);
+            const float2 a2 = *(const float2*)(q0 + 16 * ks + 8), a3 = *(const float2*)(q1 + 16 * ks + 8);
+            qa[ks][0] = h2u(a0.x * scale, a0.y * scale); qa[ks][1] = h2u(a1.x * scale, a1.y * scale);
+            qa[ks][2] = h2u(a2.x * scale, a2.y * scale); qa[ks][3] = h2u(a3.x * scale, a3.y * scale);
+        }
+    }
+    float o[16][4];
+#pragma unroll
+    for (int i = 0; i < 16; i++) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.f;
+    float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f};
+    const int lr = lane & 7, lj = lane >> 3;   // ldmatrix: linha e matriz que esta lane enderessa
+    for (int c0 = lo; c0 <= hi; c0 += FB_TC) {
+        // tile: 16 linhas x (K, V) x 16 pedacos de 16 B; chaves alem de hi repetem hi (valores validos, mascarados)
+#pragma unroll
+        for (int it = 0; it < 2 * FB_TC * 16 / (FB_W * 32); it++) {
+            const int i = threadIdx.x + FB_W * 32 * it, kv = i >> 8, r = (i >> 4) & 15, ch = i & 15;
+            const int kp = min(c0 + r, hi);
+            const __half* src = kp < p0 ? (kv ? vc : kc) + ((size_t)kvh * cells + (unsigned)kp % cells) * HD
+                                        : (kv ? vf : kf) + ((size_t)kvh * T + (kp - p0)) * HD;
+            cp16((kv ? Vs : Ks) + r * FB_KS + ch * 8, src + ch * 8);
+        }
+        asm volatile("cp.async.wait_all;" ::: "memory");
+        __syncthreads();
+        if (live && c0 <= p && c0 + FB_TC - 1 > p - win) {
+            float s[2][4] = {};
+#pragma unroll
+            for (int ks = 0; ks < 8; ks++) {
+                unsigned kb[4];
+                ldsm4(kb, Ks + ((lj >> 1) * 8 + lr) * FB_KS + 16 * ks + (lj & 1) * 8);
+                mma_f16(s[0], qa[ks], kb[0], kb[1]);
+                mma_f16(s[1], qa[ks], kb[2], kb[3]);
+            }
+            float mx[2] = {-INFINITY, -INFINITY};
+#pragma unroll
+            for (int nt = 0; nt < 2; nt++)
+#pragma unroll
+                for (int e = 0; e < 4; e++) {
+                    const int kp = c0 + nt * 8 + 2 * c + (e & 1);
+                    if (kp > p || kp <= p - win) s[nt][e] = -INFINITY;
+                    mx[e >> 1] = fmaxf(mx[e >> 1], s[nt][e]);
+                }
+            float corr[2];
+#pragma unroll
+            for (int r = 0; r < 2; r++) {
+                mx[r] = fmaxf(mx[r], __shfl_xor_sync(0xffffffffu, mx[r], 1));
+                mx[r] = fmaxf(mx[r], __shfl_xor_sync(0xffffffffu, mx[r], 2));
+                const float mn = fmaxf(m[r], mx[r]);
+                corr[r] = __expf(m[r] - mn);
+                m[r] = mn;
+            }
+            float ls[2] = {0.f, 0.f};
+#pragma unroll
+            for (int nt = 0; nt < 2; nt++)
+#pragma unroll
+                for (int e = 0; e < 4; e++) { s[nt][e] = __expf(s[nt][e] - m[e >> 1]); ls[e >> 1] += s[nt][e]; }
+            l[0] = l[0] * corr[0] + ls[0]; l[1] = l[1] * corr[1] + ls[1];
+#pragma unroll
+            for (int i = 0; i < 16; i++) { o[i][0] *= corr[0]; o[i][1] *= corr[0]; o[i][2] *= corr[1]; o[i][3] *= corr[1]; }
+            const unsigned pa[4] = {h2u(s[0][0], s[0][1]), h2u(s[0][2], s[0][3]), h2u(s[1][0], s[1][1]), h2u(s[1][2], s[1][3])};
+#pragma unroll
+            for (int n0 = 0; n0 < 8; n0++) {
+                unsigned vb[4];
+                ldsm4t(vb, Vs + ((lj & 1) * 8 + lr) * FB_KS + 16 * n0 + (lj >> 1) * 8);
+                mma_f16(o[2 * n0], pa, vb[0], vb[1]);
+                mma_f16(o[2 * n0 + 1], pa, vb[2], vb[3]);
+            }
+        }
+        __syncthreads();   // tile consumido por todos antes do proximo
+    }
+    if (!live) return;
+#pragma unroll
+    for (int r = 0; r < 2; r++) { l[r] += __shfl_xor_sync(0xffffffffu, l[r], 1); l[r] += __shfl_xor_sync(0xffffffffu, l[r], 2); l[r] = 1.f / l[r]; }
+#pragma unroll
+    for (int r = 0; r < 2; r++) {
+        const size_t row = (size_t)t * NH * HD + (kvh * GQA + g + 8 * r) * HD + 2 * c;
+#pragma unroll
+        for (int i = 0; i < 16; i++) {
+            const size_t k = row + 8 * i;
+            float2 gv = *(const float2*)(gate + k);
+            for (int z = 1; z < gn; z++) { const float2 u = *(const float2*)(gate + (size_t)z * gst + k); gv.x += u.x; gv.y += u.y; }
+            const float a0 = o[i][2 * r] * l[r], a1 = o[i][2 * r + 1] * l[r];
+            if (pre) *(float2*)(pre + k) = make_float2(a0, a1);
+            *(float2*)(out + k) = make_float2(a0 / (1.f + __expf(-gv.x)), a1 / (1.f + __expf(-gv.y)));
+        }
+    }
+}
+
+// K/V do chunk (scratch [NKV][T][128]) para o cache: token y na celula (p0 + y) % cells. grid (T, NKV), 32 threads (16
+// pedacos de 16 B de K, 16 de V). Depois do muse_fa (num anel SWA o chunk sobrescreve celulas que ele ainda le).
+extern "C" __global__ void __launch_bounds__(32) muse_kv_put(const __half* kf, const __half* vf, int T, unsigned p0, __half* kc, __half* vc,
+                                                             unsigned cells) {
+    const int y = blockIdx.x, h = blockIdx.y, ch = threadIdx.x & 15;
+    const bool v = threadIdx.x >= 16;
+    const uint4* src = (const uint4*)((v ? vf : kf) + ((size_t)h * T + y) * HD) + ch;
+    uint4* dst = (uint4*)((v ? vc : kc) + ((size_t)h * cells + (p0 + y) % cells) * HD) + ch;
+    *dst = *src;
 }

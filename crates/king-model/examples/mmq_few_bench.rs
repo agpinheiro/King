@@ -5,7 +5,7 @@
 //! regra do server do usuario no ar); a cabeca de 757 MB usa metade das linhas. Pesos: bytes aleatorios com escala half finita.
 //! "lote": o down em 3 fatias de K (3 matrizes de 6656 colunas numa launch).
 use king_cuda::{DevBuf, Device, Event, Stream};
-use king_model::gemv_fast::{packed_len, repack};
+use king_model::gemv_fast::{l16_on, packed_len, repack, repack_l16};
 use king_model::mmq::{self, Mmq};
 use king_model::upload;
 use king_quant::GgmlType;
@@ -46,7 +46,8 @@ fn main() {
     let d = Device::new().unwrap();
     let nsm = d.attr(king_cuda::ATTR_SM_COUNT).unwrap() as usize;
     let s = Stream::new().unwrap();
-    let mq = Mmq::new(nsm).unwrap();
+    let mut mq = Mmq::new(nsm).unwrap();
+    mq.lay16 = l16_on();
     // (nome, tipo, linhas, K, matrizes por launch)
     let shapes: [(&str, GgmlType, usize, usize, usize); 9] = [
         ("Q4_K gate+up 39936x6656", GgmlType::Q4K, 39936, 6656, 1),
@@ -68,7 +69,7 @@ fn main() {
         assert!(n * mb * nmat <= LIMIT, "{name}: {} MiB passa do limite", n * mb * nmat >> 20);
         let mut host = rand_bytes(ty.row_bytes(cols) * rows, 7);
         fix_scales(ty, &mut host);
-        let one = repack(ty, &host, rows, cols).unwrap();
+        let one = if mq.lay16 && rows % 16 == 0 { repack_l16(ty, &host, rows, cols) } else { repack(ty, &host, rows, cols) }.unwrap();
         let all: Vec<u8> = (0..n * nmat).flat_map(|_| one.iter().copied()).collect();
         let w = upload(&s, &all).unwrap();
         drop((all, host, one));

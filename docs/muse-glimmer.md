@@ -194,3 +194,9 @@ divergências do llama.cpp documentadas em `crates/king-tok/tests/muse.rs`.
     `act.p0`. O lattice sai bit a bit igual ao do caminho direto (`matches_golden_round0` confere). `propose(15)` isolado:
     5,0–5,3 → 4,85–4,92 ms (o ~1 ms estimado não existia: no laço do spec os launches já se sobrepunham à GPU). Spec
     (code/conv/prose/struct, duas rodadas alternadas): 124,7/76,6/56,6/180,2 → 126,2/77,1/57,1/182,4 t/s, ~+1%.
+  - Estágio do few no verify (2026-12-21): o perfil do verify de 16 (nsys) dá 30,3 ms de GPU, 27 ms deles no few
+    (`few_q4_k_c2t2` 20,2, Q5_K 3,6, IQ3_S 3,1). Variantes de NU × estágios (c2t2 u1s3/u2s2, c2t1 u2s3/u4s2/u1s3/u1s4) no
+    `mmq_few_bench 16` com L16: nenhuma passa do padrão fora do ruído (±5% entre rodadas); a melhor (c2t1u4s2) no verify
+    real: 31,3–31,5 ms contra 31,5–32,2, dentro do ruído do verify de 8, onde nem entra. Ficou o padrão. O few lê a ~700 GB/s
+    com 1 coluna e com 16 (gate+up 699/702, cabeça 696/612–675, down 712/573–632): o limite não é a conta nem a forma do
+    estágio, é o padrão de leitura; o mesmo ~725 GB/s efetivo do decode. O `mmq_few_bench` agora usa o L16 (`QR_L16=0`: linear).

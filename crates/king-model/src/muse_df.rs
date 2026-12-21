@@ -186,7 +186,7 @@ impl MuseDraft {
             let ty = ty_from_gguf(ts[0].info.ty).filter(|&q| ff::supported(q) && mmq::supported(q)).ok_or(format!("{}: tipo sem mmq", names[0]))?;
             let src: Vec<u8> = ts.iter().flat_map(|x| x.data.iter().copied()).collect();
             let total: usize = rows.iter().sum();
-            let packed = ff::repack_l16(ty, &src, total, cols).map_err(|m| format!("{}: {m}", names[0]))?;
+            let packed = ff::repack_muse(ty, &src, total, cols).map_err(|m| format!("{}: {m}", names[0]))?;
             Ok(Mat { buf: upload(s, &packed).map_err(e)?, ty, rows: total })
         };
         let mut layers = Vec::with_capacity(NL);
@@ -236,7 +236,7 @@ impl MuseDraft {
         };
         s.sync().map_err(e)?;
         let mut mmq = Mmq::new(dev.attr(king_cuda::ATTR_SM_COUNT).map_err(e)? as usize).map_err(e)?;
-        mmq.lay16 = true;
+        mmq.lay16 = ff::l16_on();
         Ok(Self { eps: hp.rms_eps, theta: hp.rope_freq_base, hp, mask, vocab, _m: m, k, mmq, layers, fc, enc_norm, out_norm, kv_all,
                   sel_hidden, sel_pred, sel_succ, act, n_pos: 0, last: None })
     }

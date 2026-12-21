@@ -42,6 +42,10 @@ pub fn repack(ty: GgmlType, src: &[u8], rows: usize, cols: usize) -> Result<Vec<
 /// `repack` com as unidades na ordem "L16": blocos de 16 linhas e, dentro deles, iu-major ([iu][linha]); um tile de 32
 /// unidades fica sendo 2 iu das mesmas 16 linhas, e o few (mma de 16 linhas) le o estagio inteiro de um trecho contiguo
 /// (gate+up de 590 para 712 GB/s). Pede `rows` multiplo de 16 e um numero par de unidades por linha.
+/// Layout L16 nas matrizes do Muse e do drafter (`QR_L16=0` volta ao layout antigo, so para comparar).
+pub fn l16_on() -> bool { std::env::var("QR_L16").map_or(true, |v| v != "0") }
+/// `repack_l16` ou `repack` conforme `l16_on`.
+pub fn repack_muse(ty: GgmlType, src: &[u8], rows: usize, cols: usize) -> Result<Vec<u8>, String> { repack_in(ty, src, rows, cols, l16_on()) }
 pub fn repack_l16(ty: GgmlType, src: &[u8], rows: usize, cols: usize) -> Result<Vec<u8>, String> { repack_in(ty, src, rows, cols, true) }
 
 /// Posicao (em unidades) da unidade `iu` da linha `row` no layout L16 ou no linear.
@@ -341,6 +345,11 @@ impl Fast {
         self.launch1(s, ty, w, 0, nmat, xq, if per_mat { xq_words(cols) } else { 0 }, 1, y, rows, cols, false, true, false)
     }
 
+    /// `gemv_xq` ou `gemv16_xq` conforme `l16_on` (matrizes do `repack_muse`).
+    pub fn gemv_muse_xq(&self, s: &Stream, ty: GgmlType, w: u64, nmat: usize, xq: u64, per_mat: bool, y: u64, rows: usize, cols: usize) -> king_cuda::Result<()> {
+        if l16_on() { self.gemv16_xq(s, ty, w, nmat, xq, per_mat, y, rows, cols) } else { self.gemv_xq(s, ty, w, nmat, xq, per_mat, y, rows, cols) }
+    }
+
     /// `gemv_xq` para matrizes em `repack_l16`.
     pub fn gemv16_xq(&self, s: &Stream, ty: GgmlType, w: u64, nmat: usize, xq: u64, per_mat: bool, y: u64, rows: usize, cols: usize) -> king_cuda::Result<()> {
         self.launch1(s, ty, w, 0, nmat, xq, if per_mat { xq_words(cols) } else { 0 }, 1, y, rows, cols, false, true, true)
@@ -517,7 +526,7 @@ mod tests {
     #[test] fn l16_rows_synthetic() {
         let _dev = Device::new().unwrap();
         let (f, s) = (Fast::new().unwrap(), Stream::new().unwrap());
-        for (ty, units, rows) in [(GgmlType::Q4K, 26, 48), (GgmlType::IQ3S, 78, 32), (GgmlType::IQ3S, 26, 16), (GgmlType::Q6K, 26, 80), (GgmlType::Q5K, 78, 32), (GgmlType::Q5K, 16, 64), (GgmlType::IQ4XS, 26, 32)] {
+        for (ty, units, rows) in [(GgmlType::Q4K, 26, 48), (GgmlType::IQ3S, 78, 32), (GgmlType::IQ3S, 26, 16), (GgmlType::Q6K, 26, 80), (GgmlType::Q4K, 26, 16 * 700), (GgmlType::Q6K, 26, 16 * 900), (GgmlType::IQ3S, 26, 16 * 650), (GgmlType::Q5K, 78, 32), (GgmlType::Q5K, 16, 64), (GgmlType::IQ4XS, 26, 32)] {
             let (cols, bb, nmat) = (units * 256, ty.row_bytes(256), 3);
             let mut st = 4242u32;
             let mut src: Vec<u8> = (0..nmat * rows * units * bb).map(|_| { st ^= st << 13; st ^= st >> 17; st ^= st << 5; st as u8 }).collect();
@@ -529,10 +538,18 @@ mod tests {
             let xin = rand_vec(nmat * cols, 5);
             let (dw, dx, dq) = (upload(&s, &packed).unwrap(), upload(&s, &xin).unwrap(), DevBuf::new(nmat * xq_words(cols) * 4).unwrap());
             f.quant_x(&s, dx.ptr, cols, false, cols, nmat, dq.ptr).unwrap();
+            let old: Vec<u8> = (0..nmat).flat_map(|z| repack(ty, &src[z * rows * rb..(z + 1) * rows * rb], rows, cols).unwrap()).collect();
+            let dold = upload(&s, &old).unwrap();
             for n in [1, nmat] {
                 let dy = DevBuf::new(n * rows * 4).unwrap();
                 f.gemv16_xq(&s, ty, dw.ptr, n, dq.ptr, n > 1, dy.ptr, rows, cols).unwrap();
                 let got = download(&s, &dy, n * rows).unwrap();
+                // o mesmo x e os mesmos pesos no layout antigo: so a ordem da soma muda (f32)
+                let dz = DevBuf::new(n * rows * 4).unwrap();
+                f.gemv_xq(&s, ty, dold.ptr, n, dq.ptr, n > 1, dz.ptr, rows, cols).unwrap();
+                let e0 = rel(&got, &download(&s, &dz, n * rows).unwrap());
+                eprintln!("l16 {ty:?} {rows}x{cols} n {n}: contra o layout antigo rel {e0:.2e}");
+                assert!(e0 <= 1e-5, "{ty:?} {rows}x{cols}: L16 difere do layout antigo, rel {e0}");
                 for z in 0..n {
                     let x = &xin[z * cols..(z + 1) * cols];
                     let want: Vec<f32> = (0..rows).map(|r| king_quant::dot_row(ty, &src[(z * rows + r) * rb..(z * rows + r + 1) * rb], x).unwrap()).collect();

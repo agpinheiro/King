@@ -15,6 +15,10 @@ Runner próprio em Rust + CUDA, sem runtime C++ no meio e sem crate de binding.
 O nome vem do King de *One Punch Man*: o "King Engine" é o barulho que o coração dele faz e que
 todo mundo confunde com poder. Aqui o motor existe de verdade.
 
+O King roda exatamente dois modelos: o **Qwen4-35B-A3B** (o principal; os números são dele, fora da seção do Muse) e o
+**[Muse Glimmer 1.5 30B](#muse-glimmer-15-30b)** (denso, só no servidor). Não é um runner genérico de GGUF: qualquer
+outra arquitetura é recusada na carga (veja [Uso](#uso)).
+
 ## Quick start
 
 ### Com o instalador (o jeito fácil)
@@ -60,14 +64,17 @@ instalação: rodar de novo atualiza os binários e mantém a sua configuração
 | [Rust stable](https://rustup.rs) | pelo rustup |
 | Compilador C++ | Windows: [Build Tools do Visual Studio](https://visualstudio.microsoft.com/visual-cpp-build-tools/) (MSVC); Linux: `gcc` |
 | RAM | 32 GB (a tabela PLE do modelo, 10,7 GiB, fica no host) |
-| Disco | ~33 GB para os modelos |
+| Disco | ~33 GB para os modelos (+17,6 GB com o Muse Glimmer) |
 
 **Modelos** (Hugging Face):
 
 - [unsloth/Qwen4-35B-A3B-GGUF, pasta `UD-IQ4_XS`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-IQ4_XS):
-  os dois shards, 32 GB. É o único arquivo suportado (veja [Uso](#uso)).
+  os dois shards, 32 GB. É o único arquivo do Qwen4 suportado (veja [Uso](#uso)).
 - [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2): o drafter, 754 MB.
   Opcional, para a decodificação especulativa. Os pesos não declaram licença; o King não os redistribui.
+- [unsloth/Muse-Glimmer-1.5-30B-GGUF](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF): `Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf` (15,7 GB) e o drafter dele
+  `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` (1,9 GB). Só para o segundo modelo, o
+  [Muse Glimmer](#muse-glimmer-15-30b); o instalador não os baixa.
 
 **Passos**
 
@@ -251,25 +258,36 @@ cooperativo por SM do dispositivo, com no mínimo 65 SMs; numa placa com menos o
 |---|---|---|---|
 | `Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf` e `-00002-of-00002.gguf` | [unsloth/Qwen4-35B-A3B-GGUF, pasta `UD-IQ4_XS`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-IQ4_XS) | 32 GB | obrigatório |
 | `config.json` e `model.safetensors` do DFlash2 | [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) | 754 MB | opcional, para a decodificação especulativa |
+| `Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf` | [unsloth/Muse-Glimmer-1.5-30B-GGUF](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) | 15,7 GB | só para o Muse Glimmer |
+| `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` | [unsloth/Muse-Glimmer-1.5-30B-GGUF](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) | 1,9 GB | opcional, o drafter do Muse Glimmer |
 
 Com o [CLI do Hugging Face](https://huggingface.co/docs/huggingface_hub/guides/cli) (`pip install -U huggingface_hub`):
 
 ```sh
 hf download unsloth/Qwen4-35B-A3B-GGUF --include "UD-IQ4_XS/*" --local-dir E:/models
 hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir E:/models/Qwen4-35B-A3B-Dflash2
+# Muse Glimmer (opcional)
+hf download unsloth/Muse-Glimmer-1.5-30B-GGUF Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf --local-dir E:/models
 ```
 
 Depois aponte `KING_MODEL` para o primeiro shard e `KING_DFLASH2` para a pasta do DFlash2 (`.env`, veja
 [Servidor](#servidor)). Os pesos do DFlash2 não declaram licença: o King não os redistribui, cada um baixa do
 repositório original.
 
-**Modelo suportado: só o `Qwen4-35B-A3B-UD-IQ4_XS`** da Unsloth, os dois shards da pasta
+**Modelos suportados: exatamente dois**, escolhidos pelo `general.architecture` do GGUF; qualquer outro é recusado na carga.
+
+- **Qwen4-35B-A3B** (`qwen4exp`, o principal): `king`, `king-server` e `king-convert`. Detalhes abaixo.
+- **Muse Glimmer 1.5 30B** (`muse-glimmer`, denso): só o `king-server` (sem imagens), com o
+  `Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf` da Unsloth e o drafter `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf`. A carga aceita
+  os tipos que o GEMV dele conhece e confere formas e tipos de todos os tensores, mas só foi testada com esses dois
+  arquivos. Veja [Muse Glimmer 1.5 30B](#muse-glimmer-15-30b).
+
+**Qwen4: só o `Qwen4-35B-A3B-UD-IQ4_XS`** da Unsloth, os dois shards da pasta
 [`UD-IQ4_XS`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-IQ4_XS) de
 [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (32 GB no total:
 `-00001-of-00002.gguf`, 20,5 GB, com os pesos; `-00002-of-00002.gguf`, 11,5 GB, com a tabela PLE, que fica no host).
 O King não é um runner genérico de GGUF:
 
-- **Arquitetura:** só `qwen4exp` (o Qwen4-35B-A3B); outros modelos não carregam.
 - **King Engine (o padrão, os números acima):** é escrito para o layout de tipos deste arquivo, tensor por tensor
   (`output.weight` e `hc_up` em Q6_K, `attn_qkv_gate` em Q5_K, q/k/v e `ssm_beta_alpha` em Q8_0, experts gate/up em
   IQ4_XS e down em Q4_K...). Com qualquer outra quantização, inclusive outro "IQ4_XS" ou o `UD-Q4_K_XL`, que escolhem
@@ -507,7 +525,10 @@ target/release/king-server --model models/Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf \
     --draft models/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf --ctx 131072
 ```
 
-(ou `KING_MODEL` e `KING_DRAFT` no `.env`; `KING_SPEC_K` = rascunho máximo, 15 por padrão; sem imagens.)
+(ou `KING_MODEL` e `KING_DRAFT` no `.env`; `KING_SPEC_K` = rascunho máximo, 15 por padrão; sem imagens.) Só o
+`king-server` o roda: o CLI `king` (gerar, bench, `--ppl`), o `king-convert` e o `-Models` / `--models` do instalador são só do
+Qwen4. Os arquivos estão em [Download](#download).
+
 RTX 3090, batch 1, greedy, contra o llama.cpp na mesma placa (~14,3 GiB de pesos lidos por token):
 
 | | King | llama.cpp |

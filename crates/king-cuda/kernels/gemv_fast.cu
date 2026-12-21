@@ -355,6 +355,80 @@ GEMVSEG(q4_k, 12, true, 8) GEMVSEG(q5_k, 13, true, 8) GEMVSEG(q6_k, 14, true, 8)
     }
 GEMVXQ(q4_k, 12) GEMVXQ(q5_k, 13) GEMVXQ(q6_k, 14) GEMVXQ(iq4_xs, 23) GEMVXQ(iq3_s, 21)
 
+// L16 (`repack_l16`): as unidades em blocos de 16 linhas, iu-major, entao o tile s do bloco tem as unidades iu = 2s e 2s+1 de
+// 16 linhas e a lane l e a linha l % 16, iu 2s + l / 16: sem reducao segmentada, a lane soma a propria linha e so no fim do
+// bloco as lanes l e l + 16 se juntam. O warp cuida de J blocos de 16 linhas seguidos (um trecho contiguo da matriz); x (xq) como
+// no `_xq`. Matriz z = blockIdx.y em w + z * mat_bytes, saida y[z * rows + r]. U par.
+template <int TY>
+__device__ __forceinline__ void body16(const u8* __restrict__ w, const float* __restrict__ x, long long x_stride, float* __restrict__ y,
+                                       int rows, int U, int J, long long mat_bytes, int ydiv) {
+    typedef F<TY> Fm;
+    constexpr int W = C<TY>::W, P = C<TY>::P, TL = Fm::TL, NW = Fm::NCH * 4;
+    constexpr int TILE_BYTES = 32 * (Fm::NCH * 16 + TL), XPAD = 16, DS = 17;
+    extern __shared__ __align__(16) float xs0[];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int xwords = ((U * (256 + XPAD) + 3) / 4 + U * DS + 3) / 4 * 4;
+    u8* ring = (u8*)(xs0 + xwords) + (long long)warp * P * TILE_BYTES;
+    const u8* wm = w + (long long)blockIdx.y * mat_bytes;
+    const int tpr = U / 2, rb0 = (blockIdx.x * W + warp) * J, rb1 = min(rows / 16, rb0 + J);
+    const long long tile0 = (long long)rb0 * tpr;
+    const int S = rb0 < rb1 ? (rb1 - rb0) * tpr : 0;
+    auto issue = [&](int s) {
+        if (s < S) {
+            const u8* tb = wm + (tile0 + s) * TILE_BYTES;
+            u8* sl = ring + (s % P) * TILE_BYTES;
+#pragma unroll
+            for (int k = 0; k < Fm::NCH; k++) cp16(sl + k * 512 + lane * 16, tb + k * 512 + lane * 16);
+            if (TL == 2) { if (!(lane & 1)) cp4(sl + Fm::NCH * 512 + lane * 2, tb + Fm::NCH * 512 + lane * 2); }
+            if (TL == 4) cp4(sl + Fm::NCH * 512 + lane * 4, tb + Fm::NCH * 512 + lane * 4);
+            if (TL == 8) cp8(sl + Fm::NCH * 512 + lane * 8, tb + Fm::NCH * 512 + lane * 8);
+        }
+        cp_commit();
+    };
+    {
+        const u8* xg = (const u8*)(x + (long long)(blockIdx.y / ydiv) * x_stride);
+        for (int i = threadIdx.x; i < xwords / 4; i += W * 32) cp16((u8*)xs0 + i * 16, xg + i * 16);
+        cp_commit();
+    }
+#pragma unroll
+    for (int p = 0; p < P; p++) issue(p);
+    cp_wait<P>();
+    __syncthreads();
+    if (S <= 0) return;
+    const float* xsum = xs0 + (U * (256 + XPAD) + 3) / 4;
+    float acc = 0.f;
+    for (int s = 0; s < S; s++) {
+        cp_wait<P - 1>();
+        __syncwarp();
+        const u8* sl = ring + (s % P) * TILE_BYTES;
+        u32 c[NW], t0 = 0, t1 = 0;
+#pragma unroll
+        for (int k = 0; k < Fm::NCH; k++) {
+            uint4 v = *((const uint4*)sl + k * 32 + lane);
+            c[4 * k] = v.x; c[4 * k + 1] = v.y; c[4 * k + 2] = v.z; c[4 * k + 3] = v.w;
+        }
+        const u8* tp = sl + Fm::NCH * 512;
+        if (TL == 2) t0 = ((const unsigned short*)tp)[lane];
+        if (TL == 4) t0 = ((const u32*)tp)[lane];
+        if (TL == 8) { uint2 v = ((const uint2*)tp)[lane]; t0 = v.x; t1 = v.y; }
+        __syncwarp();
+        issue(s + P);
+        const int j = s % tpr, iu = 2 * j + (lane >> 4);
+        acc += unit_dot8<TY>(c, t0, t1, (const int*)((const char*)xs0 + iu * (256 + XPAD)), xsum + iu * DS);
+        if (j == tpr - 1) {
+            acc += __shfl_xor_sync(0xffffffffu, acc, 16);
+            if (lane < 16) y[(long long)blockIdx.y * rows + (long long)(rb0 + s / tpr) * 16 + lane] = acc;
+            acc = 0.f;
+        }
+    }
+}
+#define GEMVL16(NAME, TY)                                                                                                    \
+    extern "C" __global__ void __launch_bounds__(C<TY>::W * 32) gemv_fast8_##NAME##_l16(                                    \
+        const u8* w, const float* x, long long x_stride, float* y, int rows, int U, int J, long long mat_bytes, int ydiv) { \
+        body16<TY>(w, x, x_stride, y, rows, U, J, mat_bytes, ydiv);                                                         \
+    }
+GEMVL16(q4_k, 12) GEMVL16(q5_k, 13) GEMVL16(q6_k, 14) GEMVL16(iq4_xs, 23) GEMVL16(iq3_s, 21)
+
 // Imagem int8 de x (xq8.cuh) para os `_xq`: grid = (ceil(cols/32/8), nimg), 256 threads, um sub-bloco de 32 por warp.
 // Imagem i: x + i*x_stride (sw: linha [gate | up], monta silu(gate)*up como o prologo) -> out + i*out_stride.
 extern "C" __global__ void __launch_bounds__(256) gemv_fast_xq8(const float* __restrict__ x, long long x_stride, int cols, int sw,

@@ -92,7 +92,9 @@ pub fn use_few(ty: GgmlType, rows: usize, cols: usize, ncols: usize, nsm: usize)
     cols % 256 == 0 && cols >= 8 * 256 && (cols / 256) % few_nu(ty, ncg, nmt) == 0
 }
 
-pub struct Mmq { _m: Module, f: HashMap<String, Function>, few: HashMap<String, Function>, few_quant: [Function; 2], quant: [Function; 2], reduce: Function, group: Function, gather: Function, nsm: usize }
+pub struct Mmq { _m: Module, f: HashMap<String, Function>, few: HashMap<String, Function>, few_quant: [Function; 2], quant: [Function; 2], reduce: Function, group: Function, gather: Function, nsm: usize,
+    /// pesos em `repack_l16` (Muse e o drafter): os loaders do mmq e o `mm_few` leem as unidades nessa ordem
+    pub lay16: bool }
 
 impl Mmq {
     /// `nsm`: SMs do dispositivo (`Device::attr(ATTR_SM_COUNT)`), para o split-K.
@@ -122,7 +124,7 @@ impl Mmq {
             }
         }
         let few_quant = [m.function("few_quant_d4")?, m.function("few_quant_ds4")?];
-        Ok(Self { few, few_quant, quant: [m.function("mmq_quant_d4")?, m.function("mmq_quant_ds4")?], reduce: m.function("mmq_reduce")?, group: m.function("mmq_moe_group")?, gather: m.function("mmq_gather_y")?, f, _m: m, nsm })
+        Ok(Self { few, few_quant, quant: [m.function("mmq_quant_d4")?, m.function("mmq_quant_ds4")?], reduce: m.function("mmq_reduce")?, group: m.function("mmq_moe_group")?, gather: m.function("mmq_gather_y")?, f, _m: m, nsm, lay16: false })
     }
 
     /// Quantiza `ncols` colunas de `k` valores para `y` (layout do `ty` que vai consumir). Coluna c le `x + src*ldx`, com
@@ -171,9 +173,9 @@ impl Mmq {
         let name = format!("few_{}_c{ncg}t{nmt}", kname(ty).unwrap());
         let func = *self.few.get(&name).ok_or_else(|| bad(format!("mmq: sem {name}")))?;
         let cfg = Launch { grid: (rows.div_ceil(nmt * 16) as u32, 1, nmat as u32), block: (32, 4, 1), smem: few_smem(ty, ncg, nmt) as u32 };
-        let (mut w, mut mb, mut y, mut dst, mut nu, mut rr, mut nc, mut ldd) = (w, mat_bytes as i64, y, dst, nu as i32, rows as i32, ncols as i32, ldd as i32);
-        // SAFETY: few_<ty>_c<ncg>t<nmt>(const char* w, long long mat_bytes, const int4* y, float* dst, int nu, int rows, int ncols, int ldd).
-        unsafe { s.launch(func, cfg, &mut [arg!(w), arg!(mb), arg!(y), arg!(dst), arg!(nu), arg!(rr), arg!(nc), arg!(ldd)]) }
+        let (mut w, mut mb, mut y, mut dst, mut nu, mut rr, mut nc, mut ldd, mut lay) = (w, mat_bytes as i64, y, dst, nu as i32, rows as i32, ncols as i32, ldd as i32, self.lay16 as i32);
+        // SAFETY: few_<ty>_c<ncg>t<nmt>(const char* w, long long mat_bytes, const int4* y, float* dst, int nu, int rows, int ncols, int ldd, int lay).
+        unsafe { s.launch(func, cfg, &mut [arg!(w), arg!(mb), arg!(y), arg!(dst), arg!(nu), arg!(rr), arg!(nc), arg!(ldd), arg!(lay)]) }
     }
 
     /// `y` por coluna das colunas compactas dos pares a partir do `y` por token (`quant` de `t` colunas, `k` valores): a coluna
@@ -217,7 +219,7 @@ impl Mmq {
         let grid = match moe { Some((.., maxt)) => (ni, maxt as u32, split as u32), None => (ncols.div_ceil(j) as u32, ni, split as u32) };
         let cfg = Launch { grid, block: (32, 8, 1), smem: smem(ty, j) as u32 };
         let (mut w, mut mb, mut y, mut dst, mut ldd, mut rows_, mut ur, mut nkb, mut nc, mut yc) =
-            (w, mat_bytes as i64, y, dst, ldd as i32, rows as i32, (cols / uel) as i32, (cols / qkb) as i32, ncols as i32, ycols as i32);
+            (w, mat_bytes as i64, y, dst, ldd as i32, rows as i32, (cols / uel) as i32 * if self.lay16 { -1 } else { 1 }, (cols / qkb) as i32, ncols as i32, ycols as i32);
         let (mut gid, mut gcl, mut ngp, mut cmap, mut tmp, mut p4) = (gid, gcl, ngp, cmap, tmp, perm4 as i32);
         // SAFETY: mmq_<ty>_j<J>(w, mat_bytes, y, dst, ldd, rows, u_row, nkb, ncols, ycols, gid, gcl, ngp, cmap, tmp, perm4).
         unsafe { s.launch(func, cfg, &mut [arg!(w), arg!(mb), arg!(y), arg!(dst), arg!(ldd), arg!(rows_), arg!(ur), arg!(nkb), arg!(nc), arg!(yc),
@@ -300,7 +302,7 @@ impl Mmq {
 mod tests {
     use super::*;
     use crate::{download, upload};
-    use crate::gemv_fast::{packed_len, repack};
+    use crate::gemv_fast::{packed_len, repack, repack_l16};
     use king_cuda::{DevBuf, Device};
 
     struct Rng(u32);
@@ -468,6 +470,46 @@ mod tests {
                 let e = rel(&got[z * nc * rows..(z + 1) * nc * rows], &reference(ty, &srcs[z], rows, cols, &xs[z]));
                 eprintln!("{ty:?} few_batch matriz {z}: rel {e:.2e}");
                 assert!(e < 2e-2, "{ty:?} few_batch {z}: rel {e}");
+            }
+        }
+    }
+
+    /// Pesos em `repack_l16` (Muse): `mm_few` (1 e 2 tiles de linhas, lote de 2 matrizes) e `mm` do prefill contra a referencia.
+    #[test]
+    fn l16_few_and_mm_match_reference() {
+        let d = Device::new().unwrap();
+        let s = Stream::new().unwrap();
+        let mut mq = Mmq::new(d.attr(king_cuda::ATTR_SM_COUNT).unwrap() as usize).unwrap();
+        mq.lay16 = true;
+        let mut r = Rng(777);
+        for ty in [GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K, GgmlType::IQ3S, GgmlType::IQ4XS] {
+            for (rows, cols, nc) in [(48usize, 6656usize, 5usize), (160, 4096, 16), (32, 19968, 9)] {
+                let srcs: Vec<Vec<u8>> = (0..2).map(|_| rand_mat(ty, rows, cols, &mut r)).collect();
+                let w = upload(&s, &srcs.iter().flat_map(|m| repack_l16(ty, m, rows, cols).unwrap()).collect::<Vec<u8>>()).unwrap();
+                let x: Vec<Vec<f32>> = (0..nc).map(|_| (0..cols).map(|_| r.f()).collect()).collect();
+                let xb = upload(&s, &x.concat()).unwrap();
+                let ys = few_y_bytes(cols, nc);
+                let y = DevBuf::new(2 * ys).unwrap();
+                for z in 0..2 { mq.quant_few(&s, ty, xb.ptr, cols, cols, nc, y.ptr + (z * ys) as u64, 0).unwrap(); }
+                let dst = DevBuf::new(2 * nc * rows * 4).unwrap();
+                mq.mm_few_batch(&s, ty, w.ptr, packed_len(ty, rows, cols), 2, rows, cols, y.ptr, nc, dst.ptr, rows).unwrap();
+                let got = download(&s, &dst, 2 * nc * rows).unwrap();
+                for z in 0..2 {
+                    let e = rel(&got[z * nc * rows..(z + 1) * nc * rows], &reference(ty, &srcs[z], rows, cols, &x));
+                    eprintln!("{ty:?} L16 few {rows}x{cols} ncols {nc} z {z}: rel {e:.2e}");
+                    assert!(e < 2e-2, "{ty:?} L16 few {rows}x{cols}: rel {e}");
+                }
+                // prefill (mmq): 1 matriz, y por `quant`
+                let ncm = nc.max(8);
+                let xm: Vec<Vec<f32>> = (0..ncm).map(|_| (0..cols).map(|_| r.f()).collect()).collect();
+                let xmb = upload(&s, &xm.concat()).unwrap();
+                let ym = DevBuf::new(y_bytes(cols, ncm)).unwrap();
+                mq.quant(&s, ty, xmb.ptr, cols, cols, ncm, ncm, ym.ptr, None, 0).unwrap();
+                let dm = DevBuf::new(ncm * rows * 4).unwrap();
+                mq.mm(&s, ty, w.ptr, rows, cols, ym.ptr, ncm, dm.ptr, rows, 0, (0, 0)).unwrap();
+                let e = rel(&download(&s, &dm, ncm * rows).unwrap(), &reference(ty, &srcs[0], rows, cols, &xm));
+                eprintln!("{ty:?} L16 mm {rows}x{cols} ncols {ncm}: rel {e:.2e}");
+                assert!(e < 2e-2, "{ty:?} L16 mm {rows}x{cols}: rel {e}");
             }
         }
     }

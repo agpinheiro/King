@@ -193,7 +193,7 @@ impl Muse {
             }
             let total: usize = rows.iter().sum();
             let src: Vec<u8> = ts.iter().flat_map(|x| x.data.iter().copied()).collect();
-            let packed = ff::repack(ty, &src, total, cols).map_err(|m| format!("{}: {m}", names[0]))?;
+            let packed = ff::repack_l16(ty, &src, total, cols).map_err(|m| format!("{}: {m}", names[0]))?;
             Ok(Mat { buf: upload(&s, &packed).map_err(e)?, ty, rows: total })
         };
         // gate e up [NE -> nf], linhas reordenadas por fatia: [gate_j | up_j] para j em 0..KS
@@ -205,7 +205,7 @@ impl Muse {
             let rb = ty.row_bytes(NE);
             let mut src = Vec::with_capacity(2 * nf * rb);
             for j in 0..KS { for d in [gt.data, ut.data] { src.extend_from_slice(&d[j * fc * rb..(j + 1) * fc * rb]); } }
-            let packed = ff::repack(ty, &src, 2 * nf, NE).map_err(|m| format!("{gn}: {m}"))?;
+            let packed = ff::repack_l16(ty, &src, 2 * nf, NE).map_err(|m| format!("{gn}: {m}"))?;
             Ok(Mat { buf: upload(&s, &packed).map_err(e)?, ty, rows: 2 * nf })
         };
         // down [nf -> NE] em KS matrizes NE x fc (colunas [j*fc, (j+1)*fc) de cada linha), repacked e concatenadas
@@ -217,7 +217,7 @@ impl Muse {
             let mut packed = Vec::with_capacity(KS * ff::packed_len(ty, NE, fc));
             for j in 0..KS {
                 let src: Vec<u8> = (0..NE).flat_map(|r| x.data[r * rb + j * cb..r * rb + (j + 1) * cb].iter().copied()).collect();
-                packed.extend(ff::repack(ty, &src, NE, fc).map_err(|m| format!("{n}: {m}"))?);
+                packed.extend(ff::repack_l16(ty, &src, NE, fc).map_err(|m| format!("{n}: {m}"))?);
             }
             Ok(Mat { buf: upload(&s, &packed).map_err(e)?, ty, rows: NE })
         };
@@ -269,7 +269,8 @@ impl Muse {
         };
         s.sync().map_err(e)?;
         let nsm = dev.attr(king_cuda::ATTR_SM_COUNT).map_err(e)? as usize;
-        let mmq = Mmq::new(nsm).map_err(e)?;
+        let mut mmq = Mmq::new(nsm).map_err(e)?;
+        mmq.lay16 = true;
         let tab: Vec<u64> = layers.iter().flat_map(|l| [l.kc.ptr, l.vc.ptr, l.cells as u64]).collect();
         let kvtab = DevBuf::new(tab.len() * 8).map_err(e)?;
         s.copy_htod(&kvtab, &tab).map_err(e)?;
@@ -525,7 +526,7 @@ impl Muse {
 
     /// `y = w x` com x ja em imagem int8 (`xq`, de `quant`).
     fn gemv(&self, w: &Mat, xq: &DevBuf, y: &DevBuf, cols: usize) -> Res<()> {
-        self.fast.gemv_xq(&self.s, w.ty, w.buf.ptr, 1, xq.ptr, false, y.ptr, w.rows, cols).map_err(e)
+        self.fast.gemv16_xq(&self.s, w.ty, w.buf.ptr, 1, xq.ptr, false, y.ptr, w.rows, cols).map_err(e)
     }
 
 
@@ -561,7 +562,7 @@ impl Muse {
             self.gemv(&l.gu, &a.xa, &a.gu, NE)?;
             let fc = self.hp.n_ff as usize / KS;
             self.fast.quant_x(&self.s, a.gu.ptr, 2 * fc, true, fc, KS, a.xd.ptr).map_err(e)?;
-            self.fast.gemv_xq(&self.s, l.down.ty, l.down.buf.ptr, KS, a.xd.ptr, true, a.f.ptr, NE, fc).map_err(e)?;
+            self.fast.gemv16_xq(&self.s, l.down.ty, l.down.buf.ptr, KS, a.xd.ptr, true, a.f.ptr, NE, fc).map_err(e)?;
             let next = self.layers.get(il + 1).map_or(self.out_norm.ptr, |n| n.attn_norm.ptr);
             let (mut fv, mut ks, mut ast, mut wp, mut wn) = (a.f.ptr, KS as i32, NE as i32, l.post_ffw.ptr, next);
             self.go(self.k.post, (1, 1), 832, &mut [arg!(fv), arg!(ks), arg!(ast), arg!(wp), arg!(epp_), arg!(x), arg!(wn), arg!(eps_), arg!(xn), arg!(xa)])?;

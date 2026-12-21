@@ -123,9 +123,12 @@ static __device__ __forceinline__ int unpack_scales_q45_K(const int* scales, con
 
 // ------------------------------------------------------------------------------------------ loaders (mmq-load-tiles.cuh)
 // Linha `i` do tile (0..127, presa em i_max) = linha row0 + i da matriz; kb0 = primeiro bloco ggml da iteracao.
-#define ROWU(i) ((long long)(row0 + (i)) * u_row)
-// ST (estagiado): a unidade da linha i ja esta na smem (`w` = o estagio, ver `stage_fill`); senao e a unidade k da linha i na memoria
-#define RU(i) (ST ? (long long)(i) : ROWU(i) + kb0)
+// u_row < 0: matriz em L16 (`repack_l16`, nu = -u_row): blocos de 16 linhas com as unidades iu-major, a unidade (linha r, iu) em
+// (r / 16) * 16 * nu + iu * 16 + r % 16.
+#define UPOS(i, X) (u_row < 0 ? (long long)((row0 + (i)) >> 4) * 16 * (-u_row) + (long long)(X) * 16 + ((row0 + (i)) & 15) \
+                              : (long long)(row0 + (i)) * u_row + (X))
+// ST (estagiado): a unidade da linha i ja esta na smem (`w` = o estagio, ver `stage_fill`); senao e a unidade kb0 da linha i na memoria
+#define RU(i) (ST ? (long long)(i) : UPOS(i, kb0))
 
 static __device__ __forceinline__ void load_tiles_q8_0(const char* w, int* x_tile, int row0, int i_max, int u_row, int kb0) {
     int* x_qs = x_tile;
@@ -135,8 +138,8 @@ static __device__ __forceinline__ void load_tiles_q8_0(const char* w, int* x_til
     for (int i0 = 0; i0 < MMQ_I; i0 += NWARPS) {
         const int i = min(i0 + (int)threadIdx.y, i_max);
         const int b0 = kb0 + kbx, b1 = kb0 + kbx + MMQ_TILE_NE_K / QI8_0;
-        x_qs[i * SRAM_STRIDE + 0 + txi] = kint<8>(w, ROWU(i) + (b0 >> 1), 32 * (b0 & 1) + 4 * kqsx);
-        x_qs[i * SRAM_STRIDE + MMQ_TILE_NE_K + txi] = kint<8>(w, ROWU(i) + (b1 >> 1), 32 * (b1 & 1) + 4 * kqsx);
+        x_qs[i * SRAM_STRIDE + 0 + txi] = kint<8>(w, UPOS(i, (b0 >> 1)), 32 * (b0 & 1) + 4 * kqsx);
+        x_qs[i * SRAM_STRIDE + MMQ_TILE_NE_K + txi] = kint<8>(w, UPOS(i, (b1 >> 1)), 32 * (b1 & 1) + 4 * kqsx);
     }
     constexpr int blocks_per_tile_x_row = 2 * MMQ_TILE_NE_K / QI8_0;  // 8
     constexpr int rows_per_warp = WARP / blocks_per_tile_x_row;      // 4
@@ -145,7 +148,7 @@ static __device__ __forceinline__ void load_tiles_q8_0(const char* w, int* x_til
     for (int i0 = 0; i0 < MMQ_I; i0 += NWARPS * rows_per_warp) {
         const int i = min(i0 + (int)threadIdx.y * rows_per_warp + (int)threadIdx.x / blocks_per_tile_x_row, i_max);
         const int b = kb0 + kbxd;
-        x_df[i * SRAM_STRIDE + kbxd] = khalf<8>(w, ROWU(i) + (b >> 1), 64 + 2 * (b & 1));
+        x_df[i * SRAM_STRIDE + kbxd] = khalf<8>(w, UPOS(i, (b >> 1)), 64 + 2 * (b & 1));
     }
 }
 
@@ -212,7 +215,7 @@ static __device__ __forceinline__ void load_tiles_q6_K(const char* w, int* x_til
 #pragma unroll
     for (int i0 = 0; i0 < MMQ_I; i0 += NWARPS) {
         const int i = min(i0 + (int)threadIdx.y, i_max);
-        const long long u = ROWU(i) + kb0;
+        const long long u = UPOS(i, kb0);
         const int ql = kint<14>(w, u, 4 * txi);
         const int ql0 = (ql >> 0) & 0x0F0F0F0F;
         const int ql1 = (ql >> 4) & 0x0F0F0F0F;
@@ -227,13 +230,13 @@ static __device__ __forceinline__ void load_tiles_q6_K(const char* w, int* x_til
 #pragma unroll
     for (int i0 = 0; i0 < MMQ_I; i0 += NWARPS * WARP) {
         const int i = min((i0 + (int)threadIdx.y * WARP + (int)threadIdx.x) % MMQ_I, i_max);
-        x_df[i * SRAM_STRIDE] = khalf<14>(w, ROWU(i) + kb0, 208);
+        x_df[i * SRAM_STRIDE] = khalf<14>(w, UPOS(i, kb0), 208);
     }
     constexpr int rows_per_warp = WARP / 4;
 #pragma unroll
     for (int i0 = 0; i0 < MMQ_I; i0 += NWARPS * rows_per_warp) {
         const int i = min((i0 + (int)threadIdx.y * rows_per_warp + (int)threadIdx.x / (MMQ_TILE_NE_K / 8)) % MMQ_I, i_max);
-        x_sc[i * SRAM_STRIDE + threadIdx.x % 4] = kint<14>(w, ROWU(i) + kb0, 192 + 4 * (threadIdx.x % (MMQ_TILE_NE_K / 8)));
+        x_sc[i * SRAM_STRIDE + threadIdx.x % 4] = kint<14>(w, UPOS(i, kb0), 192 + 4 * (threadIdx.x % (MMQ_TILE_NE_K / 8)));
     }
 }
 
@@ -272,7 +275,7 @@ static __device__ __forceinline__ void load_tiles_iq4_xs(const char* w, int* x_t
 #pragma unroll
     for (int i0 = 0; i0 < MMQ_I; i0 += NWARPS) {
         const int i = min(i0 + (int)threadIdx.y, i_max);
-        const int aux_q4 = kint<23>(w, ROWU(i) + kb0, 4 * kqsx);
+        const int aux_q4 = kint<23>(w, UPOS(i, kb0), 4 * kqsx);
         const int2 v = get_int_from_table_16(aux_q4, kvalues_iq4nl);
         const int k0 = 8 * (kqsx / 4) + kqsx % 4;
         x_qs[i * SRAM_STRIDE + k0 + 0] = v.x;
@@ -282,7 +285,7 @@ static __device__ __forceinline__ void load_tiles_iq4_xs(const char* w, int* x_t
 #pragma unroll
     for (int i0 = 0; i0 < MMQ_I; i0 += NWARPS * rows_per_warp) {
         const int i = min(i0 + (int)threadIdx.y * rows_per_warp + (int)threadIdx.x / (MMQ_TILE_NE_K / 4), i_max);
-        const long long u = ROWU(i) + kb0;
+        const long long u = UPOS(i, kb0);
         const float d = khalf<23>(w, u, 128);
         const int sh = *(const unsigned short*)kaddr<23>(w, u, 130);
         const int sl = *(const unsigned char*)kaddr<23>(w, u, 132 + (threadIdx.x % 8) / 2);
@@ -601,7 +604,7 @@ template <int TY> static __device__ __forceinline__ void stage_fill(const char* 
 #pragma unroll
     for (int c0 = 0; c0 < N; c0 += NWARPS * WARP) {
         const int c = c0 + tid;
-        if (c < N) cp_async16(stg + c * 16, kaddr<TY>(w, ROWU(min(c / NCH, i_max)) + kb0, (c % NCH) * 16));
+        if (c < N) cp_async16(stg + c * 16, kaddr<TY>(w, UPOS(min(c / NCH, i_max), kb0), (c % NCH) * 16));
     }
 }
 
@@ -1127,7 +1130,7 @@ static __device__ __forceinline__ void few_dot(const char* const (&x)[2], const 
 // depois do da z-1, saida em dst + z*ncols*ldd. rows = linhas, nu = unidades de 256 por linha (u_row), multiplo das do estagio.
 template <int TY, int NCG, int NMT>
 static __device__ __forceinline__ void few_body(const char* __restrict__ w, long long mat_bytes, const int4* __restrict__ y, float* __restrict__ dst,
-                                                const int nu, const int rows, const int ncols, const int ldd) {
+                                                const int nu, const int rows, const int ncols, const int ldd, const int lay) {
     typedef FewC<TY, NCG, NMT> C;
     typedef FewL<TY> L;
     constexpr int NU = C::NU, NSTAGES = C::NSTAGES, NCHS = C::NCHS, STRIDE = C::STRIDE, STAGE = C::STAGE;
@@ -1147,7 +1150,8 @@ static __device__ __forceinline__ void few_body(const char* __restrict__ w, long
             const int c = c0 + threadIdx.x;
             if (NCOPIES % WARP == 0 || c < NCOPIES) {
                 const int i = c / NCHS, rem = c % NCHS, k = rem / L::NS, ic = rem % L::NS;
-                const long long u = (long long)min(row0 + i, rows - 1) * nu + iu0 + k;
+                const int r = min(row0 + i, rows - 1);
+                const long long u = lay ? (long long)(r >> 4) * 16 * nu + (long long)(iu0 + k) * 16 + (r & 15) : (long long)r * nu + iu0 + k;
                 const char* t = w + (u >> 5) * (32 * KL<TY>::UB);
                 const int lane = (int)(u & 31);
                 const unsigned d = dst_stage + i * STRIDE + k * 16 * L::NS + 16 * ic;
@@ -1192,7 +1196,10 @@ static __device__ __forceinline__ void few_body(const char* __restrict__ w, long
                 unsigned par = 0;
                 if constexpr (TY == 14) {  // paridade da lane da unidade (u & 1) das linhas g e g+8 (as lidas, presas na ultima linha)
 #pragma unroll
-                    for (int r = 0; r < 2; ++r) par |= (((unsigned)min(row0 + FEW_NROWS * m + (int)threadIdx.x / 4 + 8 * r, rows - 1) * (unsigned)nu + (unsigned)(iu0 + k)) & 1u) << r;
+                    for (int r = 0; r < 2; ++r) {
+                        const unsigned ro = (unsigned)min(row0 + FEW_NROWS * m + (int)threadIdx.x / 4 + 8 * r, rows - 1);
+                        par |= ((lay ? (unsigned)(ro & 15) : ro * (unsigned)nu + (unsigned)(iu0 + k)) & 1u) << r;  // L16: u = ... + iu * 16 + ro % 16
+                    }
                 }
                 few_dot<TY, NCG>(xr, par, yf[k], sum[m]);
             }
@@ -1231,8 +1238,8 @@ static __device__ __forceinline__ void few_body(const char* __restrict__ w, long
 
 #define FEW_K(NAME, TY, NCG, NMT) \
     extern "C" __global__ void __launch_bounds__(FEW_NWARPS * WARP, 1) few_##NAME##_c##NCG##t##NMT( \
-        const char* w, long long mat_bytes, const int4* y, float* dst, int nu, int rows, int ncols, int ldd) { \
-        few_body<TY, NCG, NMT>(w, mat_bytes, y, dst, nu, rows, ncols, ldd); }
+        const char* w, long long mat_bytes, const int4* y, float* dst, int nu, int rows, int ncols, int ldd, int lay) { \
+        few_body<TY, NCG, NMT>(w, mat_bytes, y, dst, nu, rows, ncols, ldd, lay); }
 #define FEW_KT(NAME, TY) FEW_K(NAME, TY, 1, 1) FEW_K(NAME, TY, 2, 1) FEW_K(NAME, TY, 3, 1) FEW_K(NAME, TY, 2, 2)
 FEW_KT(q4_k, 12) FEW_KT(q5_k, 13) FEW_KT(iq3_s, 21) FEW_KT(iq4_xs, 23)
 FEW_K(q6_k, 14, 1, 1) FEW_K(q6_k, 14, 2, 1) FEW_K(q6_k, 14, 3, 1)  // Q6_K: sem tall (duas pecas de 32 linhas nao cabem na SM)

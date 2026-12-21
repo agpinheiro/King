@@ -43,6 +43,9 @@ pub struct Eng {
     snap: Snap,
     think_budget: Option<usize>,
     cand: Vec<(u32, f32)>,
+    /// O corte dos rascunhos pela confianca (aprende a taxa de aceitacao do pedido) e o `conf` da ultima rodada.
+    cut: muse_spec::Cut,
+    conf: Vec<f32>,
 }
 
 /// Prefixo comum.
@@ -77,7 +80,8 @@ impl Eng {
         let close = tok.encode("<|eom|><|start|>assistant to=user<|message|>", true);
         let k = std::env::var("KING_SPEC_K").ok().and_then(|v| v.parse().ok()).unwrap_or(VMAX - 1).clamp(1, VMAX - 1);
         let mut e = Eng { m, d, tok, ctx, win: hp.sliding_window as usize, k, bos, stops: vec![eos, ids.eot], ids, close,
-                          live: vec![], snap: Snap { t: None, d: None, toks: vec![], ok: 0 }, think_budget, cand: vec![] };
+                          live: vec![], snap: Snap { t: None, d: None, toks: vec![], ok: 0 }, think_budget, cand: vec![],
+                          cut: muse_spec::Cut::new(), conf: vec![] };
         e.warm()?;
         eprintln!("muse: carga {:.1} s; ctx {ctx}; {}; VRAM livre {} MiB", t0.elapsed().as_secs_f64(),
                   if e.d.is_some() { format!("especulativo DFlash2, rascunho ate {k}") } else { "sem drafter (decode T = 1)".into() },
@@ -185,7 +189,13 @@ impl Eng {
             out.push(next);
             return Ok(out);
         };
-        let drafts = if !forced.is_empty() { forced.to_vec() } else if room > 0 { d.propose(&self.m, anchor, pos, self.k.min(room))? } else { vec![] };
+        let drafts = if !forced.is_empty() { forced.to_vec() } else if room > 0 {
+            // o corte pela confianca do drafter (`muse_spec::cut`): a cauda de conf baixa custa verify e quase nunca vinga
+            let mut x = d.propose(&self.m, anchor, pos, self.k.min(room))?;
+            self.conf = d.lattice().map_or(vec![], |l| l.conf.clone());
+            x.truncate(self.cut.k(&self.conf));
+            x
+        } else { vec![] };
         let mut block = Vec::with_capacity(drafts.len() + 1);
         block.push(anchor);
         block.extend_from_slice(&drafts);
@@ -201,6 +211,7 @@ impl Eng {
         }
         hist.truncate(hist.len() - out.len());
         let a = out.len() - 1;
+        if forced.is_empty() { self.cut.learn(&self.conf, drafts.len(), a); }
         self.m.commit(a + 1)?;
         let d = self.d.as_mut().unwrap();
         d.inject(&self.m, self.m.feats().ok_or("muse: alvo sem gancho")?, a + 1, pos)?;
@@ -251,6 +262,7 @@ impl Eng {
         let pp = &r.params;
         let mut rng = Rng::new(pp.seed.unwrap_or_else(|| SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64)));
         let mut hist = p.clone();
+        self.cut = muse_spec::Cut::new();
         let first = self.pick(first, self.m.act.logits.ptr, pp, &hist, &mut rng)?;
         let room = r.max_tokens.unwrap_or(usize::MAX).min(self.ctx.saturating_sub(p.len()));
         let budget = think_limit(r.think_budget, self.think_budget, room);

@@ -40,6 +40,16 @@ fn main() -> Result<(), String> {
             let (out, st) = muse_spec::generate(&mut m, &mut d, first, ids.len(), n, k, &stop)?;
             let tg = t.elapsed().as_secs_f64();
             if rep == 0 { continue; }   // a primeira passada aquece (alocacoes, cache do driver)
+            // MUSE_DUMP=dir: uma linha por rodada (aceitos, ms de propose / verify / commit, conf de cada rascunho)
+            if let Ok(dir) = std::env::var("MUSE_DUMP") {
+                let stem = std::path::Path::new(f).file_stem().unwrap().to_string_lossy().to_string();
+                let mut w = String::new();
+                for i in 0..st.rounds() {
+                    let c: Vec<String> = st.conf[i].iter().map(|x| format!("{x:.4}")).collect();
+                    w += &format!("{} {:.3} {:.3} {:.3} {}\n", st.accepted[i], st.ms[i][0], st.ms[i][1], st.ms[i][2], c.join(" "));
+                }
+                std::fs::write(format!("{dir}/{stem}.rounds"), w).map_err(|e| e.to_string())?;
+            }
             println!("{:10} pp {} tok {:7.1} t/s | tg {} tok {:6.1} t/s | draft {}/{} = {:.0}% | {:.2} por rodada",
                      std::path::Path::new(f).file_stem().unwrap().to_string_lossy(), ids.len(), ids.len() as f64 / tp,
                      out.len(), (out.len() - 1) as f64 / tg, st.n_accepted(), st.n_drafted(),

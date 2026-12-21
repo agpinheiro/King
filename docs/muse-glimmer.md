@@ -200,3 +200,20 @@ divergências do llama.cpp documentadas em `crates/king-tok/tests/muse.rs`.
     real: 31,3–31,5 ms contra 31,5–32,2, dentro do ruído do verify de 8, onde nem entra. Ficou o padrão. O few lê a ~700 GB/s
     com 1 coluna e com 16 (gate+up 699/702, cabeça 696/612–675, down 712/573–632): o limite não é a conta nem a forma do
     estágio, é o padrão de leitura; o mesmo ~725 GB/s efetivo do decode. O `mmq_few_bench` agora usa o L16 (`QR_L16=0`: linear).
+  - Rascunho adaptativo (2026-12-21, `muse_spec::Cut`; `QR_MUSE_KCUT=0` desliga, `QR_MUSE_KCOLS` = custo de uma rodada em
+    colunas, padrão 400): o V(T) é quase plano (`muse_bench QR_MUSE_VB`: V(1) 28,5–29,0, V(4) 28,9, V(8) 29,2, V(12) 30,8, V(16)
+    31,3 ms, ~0,2 ms por coluna; alternar T entre rodadas custa mais ~0,5–1 ms), então cortar a cauda rende pouco. O corte
+    escolhe k que maximiza (1 + E[aceitos]) / (cols + k), com E pelo produto de P(aceito | conf) por faixa de 0,1 do `conf`
+    do drafter, aprendido online por requisição (prior de 16 rodadas a partir da calibração offline: 0,07 em 0,1 … 0,95 em
+    0,9; varia por prompt, por isso uma tabela fixa perdia 4% no struct). A/B (2 rodadas alternadas, t/s; ms por rodada):
+    | prompt | sem corte | cols 400 | cols 170 |
+    |---|---|---|---|
+    | code | 124,8 (37,3) | 129,1 (36,3) | 122,2 |
+    | conv | 76,3 (37,3) | 78,9 (35,6) | 79,1 |
+    | prosa | 56,1 (37,8) | 62,6 (35,1) | 61,9 |
+    | struct | 178,6 (38,0) | 212,4 (37,1) | 210,4 |
+    Os tokens por rodada quase não mudam em code/conv/prosa (4,65/2,85/2,13 → 4,69/2,81/2,20); o ganho é a rodada mais barata.
+    No struct o texto diverge num quase empate (o verify de outro T muda o ruído) e o salto de 6,81 para 7,86 por rodada é desse
+    texto, não do corte. O cols 170 corta demais em code (4,41 por rodada). Descartados na simulação offline: dar um step em vez
+    de verificar quando E é baixo (+1%, e o grafo do step não grava as features do drafter) e pular o propose depois de a = 0.
+    A alavanca que sobra é o custo base do verify: V(1) 28,5 ms contra 21,2 do step do decode.

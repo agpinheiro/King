@@ -1,7 +1,7 @@
 //! Decode do Muse Glimmer pelo CUDA graph: `muse_bench <gguf> [tokens=128] [ctx=4096] [pp=0]`. Prompt fixo (BOS + alguns
 //! ids), depois greedy; imprime t/s do decode. Para o nsys: `--cuda-graph-trace=node`. `pp` > 0: antes, 3 prefills de pp
 //! tokens (o prompt repetido) na posicao 0, t/s de cada (chunk em QR_MUSE_CHUNK). `QR_MUSE_VB=1,2,4,8,16`: depois do
-//! decode, o tempo do `verify` de cada tamanho (media de 10, sem commit).
+//! decode, o tempo do `verify` de cada tamanho (media de 10, sem commit; QR_MUSE_VALT=1: tambem alternados).
 use king_cuda::Device;
 use king_gguf::Gguf;
 use king_model::muse::Muse;
@@ -43,6 +43,20 @@ fn main() -> Result<(), String> {
             let c = Instant::now();
             for _ in 0..10 { m.verify(&block, p0)?; m.commit(0)?; }
             println!("verify {t}: {:.2} ms", c.elapsed().as_secs_f64() * 1e2);
+        }
+        // QR_MUSE_VALT=1: os mesmos tamanhos alternados (um verify de cada por volta, 10 voltas): o custo de trocar de graph
+        if std::env::var("QR_MUSE_VALT").is_ok_and(|v| v == "1") {
+            let ts: Vec<usize> = vb.split(',').filter_map(|v| v.parse().ok()).collect();
+            let mut acc = vec![0f64; ts.len()];
+            for _ in 0..10 {
+                for (i, &t) in ts.iter().enumerate() {
+                    let block: Vec<u32> = prompt.iter().cycle().take(t).copied().collect();
+                    let c = Instant::now();
+                    m.verify(&block, p0)?; m.commit(0)?;
+                    acc[i] += c.elapsed().as_secs_f64() * 1e2;
+                }
+            }
+            for (t, a) in ts.iter().zip(acc) { println!("verify {t} alternado: {a:.2} ms"); }
         }
     }
     Ok(())

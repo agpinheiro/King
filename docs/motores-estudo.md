@@ -145,6 +145,9 @@ processa ~14 colunas que quase nunca são aceitas.**
 2. **Drafter melhor (proposta 4).** O DFlash2 do Anbeeld declara ganho de comprimento de aceitação de +25–38 % em código e +26 % em MT-Bench contra o drafter oficial
    (mesma arquitetura com seletor, bloco 16, 15 rascunhos). O King roda hoje `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf`. **Não sei se o fine-tune serve ao 1.5**
    (o alvo mudou de pesos; o drafter lê features das camadas 2, 14, 26, 38, 50) nem qual é a licença. Se servir, é o ganho mais barato de todos.
+   **Testado (2026-12-21): descartado.** Licença Apache-2.0, mesmo formato (o Q4_K_M quantiza conv/seletor, que o loader quer em BF16; o bf16
+   carrega), mas foi treinado contra o Muse-Glimmer-30B **1.0**: aceitou 0 de 7560 rascunhos em code/conv/prose no 1.5 (pesos do seletor e das
+   projeções de conv com cosseno ~0 contra o drafter oficial do 1.5). Só serviria retreinado contra o 1.5.
 3. **Árvore (proposta 8).** DDTree (arXiv 2604.12989) escolhe uma árvore pelo produto das probabilidades por posição de **uma só passada do drafter** e a verifica com atenção em
    árvore; reporta DFlash de ~5× para >7× em H100 com orçamentos de 256–512 nós. TreeFlash +4–9 % sobre o DDTree com orçamento 16–64; D3Tree poda; MFD
    (2611.13017) mostra que o produto cria "quimeras" (27–33 % de uma árvore de 64 nós) e propõe K futuros coerentes. O Muse Spark Open verifica 16 tokens em **árvore** e

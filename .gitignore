@@ -12,3 +12,6 @@ __pycache__/
 .env
 king.bat
 /dist
+/docs/seppia-estudo.md
+/reports/
+/research_notes/

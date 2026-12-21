@@ -874,6 +874,10 @@ template <int TY, int NCG, int NMT> struct FewC {
 static __device__ __forceinline__ void cp_async16(unsigned dst, const void* src) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(dst), "l"(src));
 }
+// pesos do few: L2::256B pede ao L2 setores de 256 B (verify de 16: -1 ms de 32; 128B e 64B rendem igual; no GEMV do decode, nada)
+static __device__ __forceinline__ void cp_async16w(unsigned dst, const void* src) {
+    asm volatile("cp.async.cg.shared.global.L2::256B [%0], [%1], 16;" :: "r"(dst), "l"(src));
+}
 template <int N> static __device__ __forceinline__ void cp_async_ca(unsigned dst, const void* src) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], %2;" :: "r"(dst), "l"(src), "n"(N));
 }
@@ -1155,7 +1159,7 @@ static __device__ __forceinline__ void few_body(const char* __restrict__ w, long
                 const char* t = w + (u >> 5) * (32 * KL<TY>::UB);
                 const int lane = (int)(u & 31);
                 const unsigned d = dst_stage + i * STRIDE + k * 16 * L::NS + 16 * ic;
-                if (ic < L::NCH) cp_async16(d, t + ic * 512 + lane * 16);
+                if (ic < L::NCH) cp_async16w(d, t + ic * 512 + lane * 16);
                 else if constexpr (L::TL == 2) cp_async_ca<4>(d, t + L::NCH * 512 + (lane >> 1) * 4);  // Q6_K: a palavra com o d
                 else if constexpr (L::TL == 8) cp_async_ca<8>(d, t + L::NCH * 512 + lane * 8);
             }

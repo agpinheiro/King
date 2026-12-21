@@ -217,3 +217,21 @@ divergências do llama.cpp documentadas em `crates/king-tok/tests/muse.rs`.
     texto, não do corte. O cols 170 corta demais em code (4,41 por rodada). Descartados na simulação offline: dar um step em vez
     de verificar quando E é baixo (+1%, e o grafo do step não grava as features do drafter) e pular o propose depois de a = 0.
     A alavanca que sobra é o custo base do verify: V(1) 28,5 ms contra 21,2 do step do decode.
+  - Banda do few e do GEMV (2026-12-21, worktree de pesquisa; `docs/motores-estudo.md`, propostas 2 e 3):
+    - `ncu` indisponivel: `ERR_NVGPUCTRPERM` (contadores de GPU exigem administrador na maquina). Sem dram throughput, setores por
+      pedido nem stalls; o que segue e medido por tempo (microbench e verify), A/B alternado.
+    - **Ganhou**: `cp.async.cg.shared.global.L2::256B` nos pesos do few (`cp_async16w` em `mmq.cu`). Microbench 16 colunas: gate+up
+      ~710 -> ~735 GB/s, cabeca ~745 -> ~760, down ~680 -> ~690 (L2::128B e L2::64B iguais). Verify (`QR_MUSE_VB`, duas rodadas
+      alternadas): T=16 32,25/32,16 -> 31,28/31,10 ms (-1,0), T=1 28,9 -> 28,1. Decode igual (o few so roda no verify). Spec
+      (code/conv/prose/struct): 127,4/77,9/57,5/184,9 t/s contra 126/77/57/182 de referencia.
+    - Nao ganhou: a mesma dica nos `cp16` de peso do GEMV do decode (`gemv_fast.cu`): 46,1 e 47,1 t/s contra 47,4 (sem dica).
+      `evict_first` (`createpolicy` + `L2::cache_hint`, sozinho ou com 256B): dentro do ruido, e 256B+evict_first piorou o `o` (330).
+      Reordenar o `load_stage` com as threads consecutivas lendo 16 B seguidos do mesmo plano (uma instrucao do warp = 512 B
+      contiguos): sem diferenca (gate+up 723 -> 723; o ruido de +-3 % domina). `prefetch.global.L2` dos grupos de 32 unidades
+      1/2/4 estagios a frente do anel: pior (gate+up 540-690 contra 715-735).
+    - Split-K no few (fatias do K em blocos z, parciais somadas no consumidor; o consumidor ja aceita `np` parciais): 2, 3 e 4
+      fatias nao passam o split 1 em nenhuma matriz pequena (o 6656x4096 479/452/461 contra 471; gate 4096x6656 495/466/466 contra
+      520; IQ3_S gate 301/300/319 contra 314). Com 4 fatias, piora as grandes. Portanto a quantizacao de ondas nao e o que
+      limita os few pequenos: sao ~8-10 us de rampa/cauda por launch (30 us de kernel a ~470 GB/s). Descartado (patch em
+      `logs/ksplit_hint.patch` na worktree, nao commitado). Nao testado: lancamento unico q/k/v+gate (tipos diferentes
+      exigiriam um kernel de dois ramos) nem dois launches em streams paralelos no graph.

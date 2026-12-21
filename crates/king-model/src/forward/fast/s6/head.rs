@@ -232,7 +232,8 @@ mod tests {
     /// coluna, o mesmo id que o passo T = 1 amostrado (`decode_sample`) com o mesmo uniforme e a mesma penalidade, em blocos
     /// de 2 a 8 colunas com os proprios tokens do T = 1 como rascunho. T 1,5 sem top-p / min-p espalha a massa pelos 40 do
     /// top-k: com a triagem greedy nas colunas (QR_VSAMP_K1=1, o comportamento antigo) o sorteio diverge ja nos primeiros.
-    /// Com penalidade, a cabeca cheia em cada coluna (k' = 0).
+    /// Com penalidade, a cabeca cheia em cada coluna (k' = 0). Bit a bit so nas larguras que ficam no S6; as que o QR_VPATH
+    /// (padrao 1) manda para o caminho novo, com uma taxa de divergencia (QR_VPATH=0: todas no S6, todas bit a bit).
     #[test]
     fn verify_sampled_matches_t1() {
         let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
@@ -264,27 +265,45 @@ mod tests {
                 hist.push(base[i]);
                 base.push(m.decode_sample(base[i], &mk_(&gs(&pids(&hist, pen), us[i + 1]), pp)).unwrap().unwrap());
             }
-            // verificacao: o bloco base[i .. i + n], coluna j com o uniforme us[i + j + 1] e a penalidade sobre w + base[..= i + j]
-            m.reset().unwrap();
-            m.prefill(&w, None, &mut |_, _| Ok(())).unwrap();
-            let mut hist = w.to_vec();
-            assert_eq!(m.sample_logits(&mk_(&gs(&pids(&hist, pen), us[0]), pp)).unwrap(), Some(base[0]));
-            let (mut i, mut k, mut cols) = (0usize, 0usize, 0usize);
-            while i < N {
-                let n = [4usize, 2, 8, 3, 6][k % 5].min(N - i);
-                k += 1;
-                if n < 2 { break; }
-                let g: Vec<(Vec<u32>, f64)> = (0..n).map(|j| { hist.push(base[i + j]); gs(&pids(&hist, pen), us[i + j + 1]) }).collect();
-                let g: Vec<GpuSample> = g.iter().map(|x| mk_(x, pp)).collect();
-                let (ids, a) = m.verify(&base[i..i + n], Some(&g)).unwrap();
-                for j in 0..n {
-                    assert_eq!(ids[j], base[i + j + 1] as i32, "T {t} top_k {tk} pen {pen}: coluna {j} do bloco em {i} (token {})", i + j + 1);
+            // verificacao: o bloco base[i .. i + n], coluna j com o uniforme us[i + j + 1] e a penalidade sobre w + base[..= i + j].
+            // Duas passadas: as larguras que ficam no S6, coluna a coluna; as que o QR_VPATH manda para o caminho novo (verify.rs,
+            // nao bit a bit: no top-20 os logits ficam a ~0,7 dos do T = 1 na mediana, ate ~5, e o estado que ele grava ja nao e
+            // o do T = 1) so com uma taxa de divergencia, retomando o bloco depois da primeira divergente. Medido: 2-3 % das
+            // colunas em T 0,8, ~7 % em T 1,5 e 21-26 % em T 1,5 com penalidade 1,3 (a distribuicao achatada; o S6 da 63/63 nela).
+            let ws: Vec<usize> = [4usize, 2, 8, 3, 6].into_iter().filter(|&n| !m.vpath(m.verify_exact(), n)).collect();
+            let wv: Vec<usize> = [4usize, 2, 8, 3, 6].into_iter().filter(|&n| m.vpath(m.verify_exact(), n)).collect();
+            for (vp, ws) in [(false, ws), (true, wv)] {
+                if ws.is_empty() { continue; }
+                m.reset().unwrap();
+                m.prefill(&w, None, &mut |_, _| Ok(())).unwrap();
+                let mut hist = w.to_vec();
+                assert_eq!(m.sample_logits(&mk_(&gs(&pids(&hist, pen), us[0]), pp)).unwrap(), Some(base[0]));
+                let (mut i, mut k, mut cols, mut miss) = (0usize, 0usize, 0usize, 0usize);
+                while i < N {
+                    let n = ws[k % ws.len()].min(N - i);
+                    k += 1;
+                    if n < 2 { break; }
+                    if !vp { assert!(!m.vpath(m.verify_exact(), n), "{n} colunas: a politica do QR_VPATH mudou com o contexto"); }
+                    hist.truncate(w.len() + i);
+                    let g: Vec<(Vec<u32>, f64)> = (0..n).map(|j| { hist.push(base[i + j]); gs(&pids(&hist, pen), us[i + j + 1]) }).collect();
+                    let g: Vec<GpuSample> = g.iter().map(|x| mk_(x, pp)).collect();
+                    let (ids, a) = m.verify(&base[i..i + n], Some(&g)).unwrap();
+                    let mut first = None;
+                    for j in 0..n {
+                        if vp { if ids[j] != base[i + j + 1] as i32 { miss += 1; first = first.or(Some(j)); } continue; }
+                        assert_eq!(ids[j], base[i + j + 1] as i32, "T {t} top_k {tk} pen {pen}: coluna {j} do bloco em {i} (token {})", i + j + 1);
+                    }
+                    assert_eq!(a, first.unwrap_or(n - 1), "T {t}: aceitacao");
+                    m.spec_commit(a).unwrap();
+                    cols += n; i += a + 1;
                 }
-                assert_eq!(a, n - 1, "T {t}: aceitacao");
-                m.spec_commit(a).unwrap();
-                i += n; cols += n;
+                if vp {
+                    eprintln!("T {t} top_k {tk} top_p {tp} min_p {mp} penalidade {pen}: caminho novo ({ws:?} colunas) {miss} de {cols} diferentes do T = 1");
+                    assert!(miss * 5 <= cols * if pen != 1.0 { 2 } else { 1 }, "T {t} top_k {tk} pen {pen}: caminho novo com {miss} de {cols} colunas diferentes do T = 1");
+                } else {
+                    eprintln!("T {t} top_k {tk} top_p {tp} min_p {mp} penalidade {pen}: S6 ({ws:?} colunas) {cols} colunas iguais ao T = 1");
+                }
             }
-            eprintln!("T {t} top_k {tk} top_p {tp} min_p {mp} penalidade {pen}: {cols} colunas iguais ao T = 1");
         }
     }
 }

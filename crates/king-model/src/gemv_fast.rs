@@ -42,8 +42,9 @@ pub fn repack(ty: GgmlType, src: &[u8], rows: usize, cols: usize) -> Result<Vec<
 /// `repack` com as unidades na ordem "L16": blocos de 16 linhas e, dentro deles, iu-major ([iu][linha]); um tile de 32
 /// unidades fica sendo 2 iu das mesmas 16 linhas, e o few (mma de 16 linhas) le o estagio inteiro de um trecho contiguo
 /// (gate+up de 590 para 712 GB/s). Pede `rows` multiplo de 16 e um numero par de unidades por linha.
-/// Layout L16 nas matrizes do Muse e do drafter (`QR_L16=0` volta ao layout antigo, so para comparar).
-pub fn l16_on() -> bool { std::env::var("QR_L16").map_or(true, |v| v != "0") }
+/// Layout L16 nas matrizes do Muse e do drafter, so com `QR_L16=1`: muda a ordem da soma do GEMV do decode e o
+/// `greedy_matches_golden` (no limite do ruido) deixa de passar por 0,007 de margem, entao nao e o padrao.
+pub fn l16_on() -> bool { std::env::var("QR_L16").is_ok_and(|v| v == "1") }
 /// `repack_l16` ou `repack` conforme `l16_on`.
 pub fn repack_muse(ty: GgmlType, src: &[u8], rows: usize, cols: usize) -> Result<Vec<u8>, String> { repack_in(ty, src, rows, cols, l16_on()) }
 pub fn repack_l16(ty: GgmlType, src: &[u8], rows: usize, cols: usize) -> Result<Vec<u8>, String> { repack_in(ty, src, rows, cols, true) }

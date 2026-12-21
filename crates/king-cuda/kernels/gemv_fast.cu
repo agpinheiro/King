@@ -396,7 +396,7 @@ __device__ __forceinline__ void body16(const u8* __restrict__ w, const float* __
     __syncthreads();
     if (S <= 0) return;
     const float* xsum = xs0 + (U * (256 + XPAD) + 3) / 4;
-    float acc = 0.f;
+    double acc = 0.0;  // double: o erro da soma por unidades (26-130) fica abaixo do arredondamento final, a ordem pouco importa
     for (int s = 0; s < S; s++) {
         cp_wait<P - 1>();
         __syncwarp();
@@ -417,8 +417,8 @@ __device__ __forceinline__ void body16(const u8* __restrict__ w, const float* __
         acc += unit_dot8<TY>(c, t0, t1, (const int*)((const char*)xs0 + iu * (256 + XPAD)), xsum + iu * DS);
         if (j == tpr - 1) {
             acc += __shfl_xor_sync(0xffffffffu, acc, 16);
-            if (lane < 16) y[(long long)blockIdx.y * rows + (long long)(rb0 + s / tpr) * 16 + lane] = acc;
-            acc = 0.f;
+            if (lane < 16) y[(long long)blockIdx.y * rows + (long long)(rb0 + s / tpr) * 16 + lane] = (float)acc;
+            acc = 0.0;
         }
     }
 }

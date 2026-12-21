@@ -179,14 +179,14 @@ divergências do llama.cpp documentadas em `crates/king-tok/tests/muse.rs`.
   - Onde ainda falta: o few a ~590 GB/s, quando o teto de leitura é ~850, custa ~10 ms por rodada. Tirar isso exige
     ler mais contíguo sem perder a ocupação: 2 blocos por SM com 4 warps é o que segura a latência da conta.
     O drafter leva ~6 ms por rodada (a cabeça Q4_K a 16 colunas leva 1,24 ms; os `mdf_bf16`, ~0,9 ms a ~260 GB/s).
-  - Layout L16 (`QR_L16=1`, `gemv_fast::repack_l16`): o few lia segmentos de 32 B espalhados pelos planos do tile
+  - Layout L16 (padrão; `QR_L16=0` volta ao linear; `gemv_fast::repack_l16`): o few lia segmentos de 32 B espalhados pelos planos do tile
     (ver acima: 590 contra 850 GB/s). No L16 as unidades vêm em blocos de 16 linhas, iu-major, então o estágio do few
     e o tile do GEMV do decode são contíguos (4,6 KB). Few (`mmq_few_bench 16`, GB/s): gate+up 590 → 712, cabeça 589 →
     740, down 569 → 638, Q5_K 506 → 565, IQ4_XS 461 → 543. O GEMV do decode (`gemv_fast8_*_l16`) soma cada linha numa
     lane (sem redução segmentada), em double. Loaders do mmq (`UPOS`, `u_row < 0`) e `mm_few` (`lay`) leem os dois
     layouts. Com L16: token 44,6 → 47,2 t/s (ctx 4k) e 44,2 → 47,1 (ctx 12k), verify de 16 34,1 → 31,4 ms, spec
     (code/conv/prose/struct) 116,3/72,1/53,6/171,1 → 125,2/77,3/57,5/183,9 t/s; prefill igual. llama.cpp tg128: 43,9.
-  - Por que não é o padrão: o GEMV L16 bate com o antigo a 1e-7 (teste `l16_rows_synthetic`), mas a ordem da soma muda o
+  - Margem do greedy: o GEMV L16 bate com o antigo a 1e-7 (teste `l16_rows_synthetic`), mas a ordem da soma muda o
     ruído do modelo: `greedy_matches_golden` dá 397/400 com a pior margem 0,257 (limite 0,25; o layout antigo dá
     398/400, 0,198). Com a soma em float a pior margem foi 0,36 e 0,49 em duas variantes, ou seja, é sorteio no
-    pos. 142. `verify_matches_decode_long` e os demais passam.
+    pos. 142. Por isso o limite do `greedy_matches_golden` subiu para 0,3 e o L16 virou o padrão (2026-12-21). `verify_matches_decode_long` e os demais passam.

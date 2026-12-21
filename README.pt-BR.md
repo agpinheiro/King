@@ -8,6 +8,8 @@
 
 **Decode do Qwen4-35B-A3B a ~197 tokens/s numa única RTX 3090; com decodificação especulativa, 190–255 t/s escrevendo
 código e ~475 t/s editando.**
+**Muse Glimmer 1.5 30B (denso): decode a 47,5 t/s e até 182 t/s com decodificação especulativa, à frente do llama.cpp na
+mesma placa ([números](#números-do-muse-glimmer)).**
 Runner próprio em Rust + CUDA, sem runtime C++ no meio e sem crate de binding.
 
 </div>
@@ -15,7 +17,7 @@ Runner próprio em Rust + CUDA, sem runtime C++ no meio e sem crate de binding.
 O nome vem do King de *One Punch Man*: o "King Engine" é o barulho que o coração dele faz e que
 todo mundo confunde com poder. Aqui o motor existe de verdade.
 
-O King roda exatamente dois modelos: o **Qwen4-35B-A3B** (o principal; os números são dele, fora da seção do Muse) e o
+O King roda exatamente dois modelos: o **Qwen4-35B-A3B** (o principal; os números são dele, exceto onde o Muse Glimmer é citado) e o
 **[Muse Glimmer 1.5 30B](#muse-glimmer-15-30b)** (denso, só no servidor). Não é um runner genérico de GGUF: qualquer
 outra arquitetura é recusada na carga (veja [Uso](#uso)).
 
@@ -212,6 +214,20 @@ quase sempre em quase-empate; com diferença de 0,5 ou mais nos logits, menos de
 
 O histórico das fases e dos perfis está em [`docs/mtp-plan.md`](docs/mtp-plan.md). Os estudos dos concorrentes estão em
 [`docs/qengine-estudo.md`](docs/qengine-estudo.md) e [`docs/llamampere-estudo.md`](docs/llamampere-estudo.md).
+
+### Números do Muse Glimmer
+
+O segundo modelo, [Muse Glimmer 1.5 30B](#muse-glimmer-15-30b) (denso, `UD-IQ4_XS`, ~14,3 GiB de pesos lidos por
+token), no `king-server`: RTX 3090, batch 1, greedy, dezembro de 2026, contra o llama.cpp na mesma placa.
+
+| | King | llama.cpp |
+|---|---:|---:|
+| decode, contexto curto | **47,5 t/s** (21,1 ms/token, ~82 % de 884 GB/s) | 43,9 t/s (~76 %) |
+| prefill de 512 / 4096 / 12000 tokens | 1528 / 1460 / 1392 t/s | 1514 / 1448 / 1404 t/s |
+| especulativo DFlash2: código / conversa / prosa / JSON | **126 / 77 / 57 / 182 t/s** | 119 / 71 / 57 / 154 t/s |
+
+O prefill empata (os dois rodam MMQ int8 nos tensor cores). No decode e no especulativo o ganho vem do layout de pesos em
+blocos de 16 linhas e da verificação e do drafter em CUDA graphs ([`docs/muse-glimmer.md`](docs/muse-glimmer.md)).
 
 ## O King Engine
 
@@ -529,13 +545,7 @@ target/release/king-server --model models/Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf \
 `king-server` o roda: o CLI `king` (gerar, bench, `--ppl`), o `king-convert` e o `-Models` / `--models` do instalador são só do
 Qwen4. Os arquivos estão em [Download](#download).
 
-RTX 3090, batch 1, greedy, contra o llama.cpp na mesma placa (~14,3 GiB de pesos lidos por token):
-
-| | King | llama.cpp |
-|---|---:|---:|
-| decode, contexto curto | 47,5 t/s | 43,9 t/s |
-| prefill de 512 / 4096 / 12000 tokens | 1528 / 1460 / 1392 t/s | 1514 / 1448 / 1404 t/s |
-| especulativo DFlash2: código / conversa / prosa / JSON | 126 / 77 / 57 / 182 t/s | 119 / 71 / 57 / 154 t/s |
+Os números contra o llama.cpp estão em [Números do Muse Glimmer](#números-do-muse-glimmer).
 
 Os pesos usam um layout de blocos de 16 linhas (`QR_L16=0` volta ao linear); a verificação de até 16 tokens e o
 drafter rodam cada um num CUDA graph. Tudo, com as medidas e o que não compensou, está em

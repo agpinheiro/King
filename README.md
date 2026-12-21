@@ -8,6 +8,8 @@
 
 **Qwen4-35B-A3B decode at ~197 tokens/s on a single RTX 3090; with speculative decoding, 190–255 t/s writing
 code and ~475 t/s editing.**
+**Muse Glimmer 1.5 30B (dense): 47.5 t/s decode and up to 182 t/s with speculative decoding, ahead of llama.cpp on the
+same card ([numbers](#muse-glimmer-numbers)).**
 A runner of its own in Rust + CUDA, with no C++ runtime in the middle and no binding crate.
 
 </div>
@@ -15,7 +17,7 @@ A runner of its own in Rust + CUDA, with no C++ runtime in the middle and no bin
 The name comes from King in *One Punch Man*: the "King Engine" is the sound his heart makes, which
 everyone mistakes for power. Here the engine is real.
 
-King runs exactly two models: **Qwen4-35B-A3B** (the main one; the numbers are for it, except in the Muse section) and
+King runs exactly two models: **Qwen4-35B-A3B** (the main one; the numbers are for it, except where the Muse Glimmer is named) and
 **[Muse Glimmer 1.5 30B](#muse-glimmer-15-30b)** (dense, server only). It is not a generic GGUF runner: any other
 architecture is refused at load (see [Usage](#usage)).
 
@@ -212,6 +214,20 @@ Outside the King Engine, the argmax swaps on 2–3 % of the positions against th
 
 The history of the phases and profiles is in [`docs/mtp-plan.md`](docs/mtp-plan.md). The studies of the competitors are in
 [`docs/qengine-estudo.md`](docs/qengine-estudo.md) and [`docs/llamampere-estudo.md`](docs/llamampere-estudo.md).
+
+### Muse Glimmer numbers
+
+The second model, [Muse Glimmer 1.5 30B](#muse-glimmer-15-30b) (dense, `UD-IQ4_XS`, ~14.3 GiB of weights read per
+token), on `king-server`: RTX 3090, batch 1, greedy, December 2026, against llama.cpp on the same card.
+
+| | King | llama.cpp |
+|---|---:|---:|
+| decode, short context | **47.5 t/s** (21.1 ms/token, ~82 % of 884 GB/s) | 43.9 t/s (~76 %) |
+| prefill 512 / 4096 / 12000 tokens | 1528 / 1460 / 1392 t/s | 1514 / 1448 / 1404 t/s |
+| DFlash2 speculative: code / chat / prose / JSON | **126 / 77 / 57 / 182 t/s** | 119 / 71 / 57 / 154 t/s |
+
+Prefill is a tie (both run int8 MMQ on the tensor cores). In decode and speculative decoding the gain comes from the
+16-row weight layout and from running the verification and the drafter in CUDA graphs ([`docs/muse-glimmer.md`](docs/muse-glimmer.md)).
 
 ## The King Engine
 
@@ -559,13 +575,7 @@ target/release/king-server --model models/Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf \
 `king-server` runs it: the `king` CLI (generate, bench, `--ppl`), `king-convert` and the installer's `-Models` / `--models` are for
 Qwen4 only. The files are in [Download](#download).
 
-RTX 3090, batch 1, greedy, against llama.cpp on the same card (~14.3 GiB of weights read per token):
-
-| | King | llama.cpp |
-|---|---:|---:|
-| decode, short context | 47.5 t/s | 43.9 t/s |
-| prefill 512 / 4096 / 12000 tokens | 1528 / 1460 / 1392 t/s | 1514 / 1448 / 1404 t/s |
-| DFlash2 speculative: code / chat / prose / JSON | 126 / 77 / 57 / 182 t/s | 119 / 71 / 57 / 154 t/s |
+Numbers against llama.cpp in [Muse Glimmer numbers](#muse-glimmer-numbers).
 
 The weights use a 16-row layout (`QR_L16=0` goes back to the linear one), the verification of up to 16 tokens and the
 drafter each run in a CUDA graph. Everything, with the measurements and what did not pay off, is in

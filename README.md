@@ -526,6 +526,30 @@ What freed the space (against the previous version, which stopped at ~216k): the
 with `QR_MK=0`, or with `QR_TBL=1`); and the slow head's HC, which the King Engine does not use, is dropped after loading.
 `QR_VRAM=1` prints at load how much each part requested and used.
 
+## Muse Glimmer 1.5 30B
+
+The second model, next to Qwen4 (which stays the default and is unchanged): the dense
+[Muse Glimmer 1.5 30B](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) (`UD-IQ4_XS`, 52 layers, sliding window
+of 2048 in 3 of every 4 layers) and its DFlash2 drafter. The server picks the path from `general.architecture`:
+
+```sh
+target/release/king-server --model models/Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf \
+    --draft models/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf --ctx 131072
+```
+
+(or `KING_MODEL` and `KING_DRAFT` in the `.env`; `KING_SPEC_K` = longest draft, 15 by default; no images.)
+RTX 3090, batch 1, greedy, against llama.cpp on the same card (~14.3 GiB of weights read per token):
+
+| | King | llama.cpp |
+|---|---:|---:|
+| decode, short context | 47.5 t/s | 43.9 t/s |
+| prefill 512 / 4096 / 12000 tokens | 1528 / 1460 / 1392 t/s | 1514 / 1448 / 1404 t/s |
+| DFlash2 speculative: code / chat / prose / JSON | 126 / 77 / 57 / 182 t/s | 119 / 71 / 57 / 154 t/s |
+
+The weights use a 16-row layout (`QR_L16=0` goes back to the linear one), the verification of up to 16 tokens and the
+drafter each run in a CUDA graph. Everything, with the measurements and what did not pay off, is in
+[`docs/muse-glimmer.md`](docs/muse-glimmer.md).
+
 ## Structure
 
 | path | what it is |
@@ -534,7 +558,7 @@ with `QR_MK=0`, or with `QR_TBL=1`); and the slow head's HC, which the King Engi
 | `crates/king-quant` | reference dequant on the CPU (IQ4_XS, IQ4_NL, Q4_K, Q5_K, Q6_K, Q8_0, BF16, F16, F32) |
 | `crates/king-tok` | BPE tokenizer from the GGUF and chat format |
 | `crates/king-cuda` | own FFI for the driver API (`nvcuda.dll` / `libcuda.so`) and `build.rs` that compiles `kernels/*.cu` |
-| `crates/king-model` | forward: CUDA graph (`forward/fast.rs`) and King Engine (`forward/fast/s6.rs`); DFlash2 drafter (`dflash/`, [docs](docs/dflash2-aceitacao.md#11-implementacao-no-king)) |
+| `crates/king-model` | forward: CUDA graph (`forward/fast.rs`) and King Engine (`forward/fast/s6.rs`); DFlash2 drafter (`dflash/`, [docs](docs/dflash2-aceitacao.md#11-implementacao-no-king)); Muse Glimmer (`muse*.rs`) |
 | `crates/king-server` | HTTP server (OpenAI and Anthropic) |
 | `tools/bwtest` | measures bandwidth (884 GB/s) and synchronization cost |
 | `tools/golden` | dump of llama.cpp's intermediate tensors, used as reference |
@@ -594,6 +618,7 @@ t/s. Only steps 1 and 2 give the real number.
 - [x] Prefill with block 4096 and faster indexer, attention and experts: 5.2–5.5k t/s at 4k–32k (+17 to +23 %)
 - [x] Verification of 3 to 8 columns outside the King Engine (multi-column kernels, one CUDA graph per width): V(8) from
   19.3 to 13.3 ms at 29k; editing +35 %, new code +13 % ([`docs/fase-v/`](docs/fase-v/))
+- [x] Muse Glimmer 1.5 30B (dense) with its DFlash2 drafter: ahead of llama.cpp in decode (+8 %) and speculative, tied in prefill ([above](#muse-glimmer-15-30b))
 - [ ] Faster prefill: QEngine reaches ~10k t/s (experts, dense q8_0/q5_K and attention are the rest;
   [`docs/prefill-chunks.md`](docs/prefill-chunks.md))
 - [ ] Cheaper verification: V(8) at 13.3 ms; the fused MoE (4.5 ms) and ~1 ms of kernel transitions are the rest

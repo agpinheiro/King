@@ -31,9 +31,16 @@ pub fn widths(ty: GgmlType) -> &'static [usize] {
 }
 /// (elementos por bloco ggml, elementos por unidade do repack)
 fn qk(ty: GgmlType) -> (usize, usize) { if ty == GgmlType::Q8_0 { (32, 64) } else { (256, 256) } }
-fn smem(j: usize) -> usize { (j + (j * 36).div_ceil(256) * 256 + MMQ_I * 76) * 4 }
+/// Q4_K, Q5_K e IQ3_S (`STG` do mmq.cu): mais a segunda metade do y e o estagio da unidade seguinte do peso (bytes da unidade).
+fn staged(ty: GgmlType) -> Option<usize> {
+    match ty { GgmlType::Q4K => Some(144), GgmlType::Q5K => Some(176), GgmlType::IQ3S => Some(112), _ => None }
+}
+fn smem(ty: GgmlType, j: usize) -> usize {
+    let y = (j * 36).div_ceil(256) * 256;
+    (j + y + MMQ_I * 76) * 4 + staged(ty).map_or(0, |u| y * 4 + MMQ_I * u)
+}
 /// `_h` (hc_up fundido): o gate do tile passa pela memoria compartilhada, `HC_CS` (140) floats por coluna.
-fn smem_h(j: usize) -> usize { smem(j).max(j * 140 * 4) }
+fn smem_h(ty: GgmlType, j: usize) -> usize { smem(ty, j).max(j * 140 * 4) }
 
 /// Bytes do y quantizado de `ycols` colunas de `k` valores, com a folga lida pelo ultimo tile de colunas.
 pub fn y_bytes(k: usize, ycols: usize) -> usize { (k / 128 * ycols + 128) * YB }
@@ -99,7 +106,7 @@ impl Mmq {
                 for v in vs {
                     let n = format!("mmq_{}_{v}{j}", kname(ty).unwrap());
                     let func = m.function(&n)?;
-                    func.set_max_dynamic_smem(if *v == "h" { smem_h(j) } else { smem(j) } as u32)?;
+                    func.set_max_dynamic_smem(if *v == "h" { smem_h(ty, j) } else { smem(ty, j) } as u32)?;
                     f.insert(n, func);
                 }
             }
@@ -208,7 +215,7 @@ impl Mmq {
         let (gid, gcl, ngp, _) = moe.unwrap_or((0, 0, 0, 0));
         // MoE: tiles de linha mais internos (blocos vizinhos dividem o y do tile de colunas na L2)
         let grid = match moe { Some((.., maxt)) => (ni, maxt as u32, split as u32), None => (ncols.div_ceil(j) as u32, ni, split as u32) };
-        let cfg = Launch { grid, block: (32, 8, 1), smem: smem(j) as u32 };
+        let cfg = Launch { grid, block: (32, 8, 1), smem: smem(ty, j) as u32 };
         let (mut w, mut mb, mut y, mut dst, mut ldd, mut rows_, mut ur, mut nkb, mut nc, mut yc) =
             (w, mat_bytes as i64, y, dst, ldd as i32, rows as i32, (cols / uel) as i32, (cols / qkb) as i32, ncols as i32, ycols as i32);
         let (mut gid, mut gcl, mut ngp, mut cmap, mut tmp, mut p4) = (gid, gcl, ngp, cmap, tmp, perm4 as i32);
@@ -269,7 +276,7 @@ impl Mmq {
         let name = format!("mmq_{}_h{j}", kname(ty).unwrap());
         let func = *self.f.get(&name).ok_or_else(|| king_cuda::Error { code: -1, msg: format!("mmq: sem {name}") })?;
         let (qkb, uel) = qk(ty);
-        let cfg = Launch { grid: (ncols.div_ceil(j) as u32, (rows / MMQ_I) as u32, 1), block: (32, 8, 1), smem: smem_h(j) as u32 };
+        let cfg = Launch { grid: (ncols.div_ceil(j) as u32, (rows / MMQ_I) as u32, 1), block: (32, 8, 1), smem: smem_h(ty, j) as u32 };
         let (mut w, mut mb, mut y, mut dst, mut ldd, mut rows_, mut ur, mut nkb, mut nc, mut yc) =
             (w, 0i64, y, 0u64, 0i32, rows as i32, (cols / uel) as i32, (cols / qkb) as i32, ncols as i32, ncols as i32);
         let (mut gid, mut gcl, mut ngp, mut cmap, mut tmp, mut p4) = (0u64, 0u64, 0u64, 0u64, 0u64, (rows / 4) as i32);

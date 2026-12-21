@@ -45,17 +45,19 @@ template <> struct KL<21> { enum { QK = 256, BPU = 1, UB = 112, NCH = 7,  TL = 0
 template <> struct KL<23> { enum { QK = 256, BPU = 1, UB = 136, NCH = 8,  TL = 8 }; };  // [qs | d sh sl]
 
 // Byte `o` da unidade `u` (contada desde `w`) no layout do King. `o` nunca cruza um pedaco de 16 B nas leituras abaixo.
-template <int TY> static __device__ __forceinline__ const char* kaddr(const char* w, long long u, int o) {
+// ST: `w` e o estagio da smem (uma linha de NCH*16 B por linha do tile, `u` = a linha do tile), so os tipos sem cauda.
+template <int TY, bool ST = false> static __device__ __forceinline__ const char* kaddr(const char* w, long long u, int o) {
+    if (ST) return w + u * (KL<TY>::NCH * 16) + o;
     const char* t = w + (u >> 5) * (32 * KL<TY>::UB);
     const int lane = (int)(u & 31);
     return o < KL<TY>::NCH * 16 ? t + (o >> 4) * 512 + lane * 16 + (o & 15)
                                 : t + KL<TY>::NCH * 512 + lane * KL<TY>::TL + (o - KL<TY>::NCH * 16);
 }
-template <int TY> static __device__ __forceinline__ int kint(const char* w, long long u, int o) {
-    return *(const int*)kaddr<TY>(w, u, o);
+template <int TY, bool ST = false> static __device__ __forceinline__ int kint(const char* w, long long u, int o) {
+    return *(const int*)kaddr<TY, ST>(w, u, o);
 }
-template <int TY> static __device__ __forceinline__ float khalf(const char* w, long long u, int o) {
-    return __half2float(*(const half*)kaddr<TY>(w, u, o));
+template <int TY, bool ST = false> static __device__ __forceinline__ float khalf(const char* w, long long u, int o) {
+    return __half2float(*(const half*)kaddr<TY, ST>(w, u, o));
 }
 
 // ------------------------------------------------------------------------------------------ mma.cuh (Turing/Ampere)
@@ -122,6 +124,8 @@ static __device__ __forceinline__ int unpack_scales_q45_K(const int* scales, con
 // ------------------------------------------------------------------------------------------ loaders (mmq-load-tiles.cuh)
 // Linha `i` do tile (0..127, presa em i_max) = linha row0 + i da matriz; kb0 = primeiro bloco ggml da iteracao.
 #define ROWU(i) ((long long)(row0 + (i)) * u_row)
+// ST (estagiado): a unidade da linha i ja esta na smem (`w` = o estagio, ver `stage_fill`); senao e a unidade k da linha i na memoria
+#define RU(i) (ST ? (long long)(i) : ROWU(i) + kb0)
 
 static __device__ __forceinline__ void load_tiles_q8_0(const char* w, int* x_tile, int row0, int i_max, int u_row, int kb0) {
     int* x_qs = x_tile;
@@ -146,50 +150,50 @@ static __device__ __forceinline__ void load_tiles_q8_0(const char* w, int* x_til
 }
 
 // Q4_K/Q5_K: escalas d*sc e -dmin*m por sub-bloco de 32 como half2 (layout Q8_1 do llama.cpp).
-template <int TY> static __device__ __forceinline__ void load_dm_q45_K(const char* w, int* x_tile, int row0, int i_max, int u_row, int kb0) {
+template <int TY, bool ST> static __device__ __forceinline__ void load_dm_q45_K(const char* w, int* x_tile, int row0, int i_max, int u_row, int kb0) {
     half2* x_dm = (half2*)(x_tile + 2 * MMQ_TILE_NE_K);
     constexpr int rows_per_warp = WARP / 2;
 #pragma unroll
     for (int i0 = 0; i0 < MMQ_I; i0 += NWARPS * rows_per_warp) {
         const int i = min((i0 + (int)threadIdx.y * rows_per_warp + (int)threadIdx.x / 2) % MMQ_I, i_max);
-        const long long u = ROWU(i) + kb0;
-        const int scales[3] = {kint<TY>(w, u, 4), kint<TY>(w, u, 8), kint<TY>(w, u, 12)};
+        const long long u = RU(i);
+        const int scales[3] = {kint<TY, ST>(w, u, 4), kint<TY, ST>(w, u, 8), kint<TY, ST>(w, u, 12)};
         const int ksc = threadIdx.x % 2;
         const int sc32 = unpack_scales_q45_K(scales, ksc + 0);
         const int m32 = unpack_scales_q45_K(scales, ksc + 2);
         const uint8_t* sc8 = (const uint8_t*)&sc32;
         const uint8_t* m8 = (const uint8_t*)&m32;
-        const half2 dm = *(const half2*)kaddr<TY>(w, u, 0) * make_half2(1.0f, -1.0f);
+        const half2 dm = *(const half2*)kaddr<TY, ST>(w, u, 0) * make_half2(1.0f, -1.0f);
 #pragma unroll
         for (int l = 0; l < (int)sizeof(int); ++l) x_dm[i * SRAM_STRIDE + sizeof(int) * ksc + l] = dm * make_half2(sc8[l], m8[l]);
     }
 }
 
-static __device__ __forceinline__ void load_tiles_q4_K(const char* w, int* x_tile, int row0, int i_max, int u_row, int kb0) {
+template <bool ST> static __device__ __forceinline__ void load_tiles_q4_K(const char* w, int* x_tile, int row0, int i_max, int u_row, int kb0) {
     int* x_qs = x_tile;
     const int txi = threadIdx.x;
 #pragma unroll
     for (int i0 = 0; i0 < MMQ_I; i0 += NWARPS) {
         const int i = min(i0 + (int)threadIdx.y, i_max);
-        const int qs0 = kint<12>(w, ROWU(i) + kb0, 16 + 4 * txi);
+        const int qs0 = kint<12, ST>(w, RU(i), 16 + 4 * txi);
         x_qs[i * SRAM_STRIDE + 16 * (txi / 8) + txi % 8 + 0] = (qs0 >> 0) & 0x0F0F0F0F;
         x_qs[i * SRAM_STRIDE + 16 * (txi / 8) + txi % 8 + 8] = (qs0 >> 4) & 0x0F0F0F0F;
     }
-    load_dm_q45_K<12>(w, x_tile, row0, i_max, u_row, kb0);
+    load_dm_q45_K<12, ST>(w, x_tile, row0, i_max, u_row, kb0);
 }
 
-static __device__ __forceinline__ void load_tiles_q5_K(const char* w, int* x_tile, int row0, int i_max, int u_row, int kb0) {
+template <bool ST> static __device__ __forceinline__ void load_tiles_q5_K(const char* w, int* x_tile, int row0, int i_max, int u_row, int kb0) {
     int* x_qs = x_tile;
     const int txi = threadIdx.x;
 #pragma unroll
     for (int i0 = 0; i0 < MMQ_I; i0 += NWARPS) {
         const int i = min(i0 + (int)threadIdx.y, i_max);
-        const long long u = ROWU(i) + kb0;
+        const long long u = RU(i);
         const int ky = 2 * txi;
-        const int ql = kint<13>(w, u, 48 + 4 * txi);
+        const int ql = kint<13, ST>(w, u, 48 + 4 * txi);
         const int ql0 = (ql >> 0) & 0x0F0F0F0F;
         const int ql1 = (ql >> 4) & 0x0F0F0F0F;
-        const int qh = kint<13>(w, u, 16 + 4 * (txi % 8));
+        const int qh = kint<13, ST>(w, u, 16 + 4 * (txi % 8));
         const int qh0 = ((qh >> (2 * (txi / 8) + 0)) << 4) & 0x10101010;
         const int qh1 = ((qh >> (2 * (txi / 8) + 1)) << 4) & 0x10101010;
         const int kq0 = ky - ky % 16 + txi % 8 + 0;
@@ -197,7 +201,7 @@ static __device__ __forceinline__ void load_tiles_q5_K(const char* w, int* x_til
         x_qs[i * SRAM_STRIDE + kq0] = ql0 | qh0;
         x_qs[i * SRAM_STRIDE + kq1] = ql1 | qh1;
     }
-    load_dm_q45_K<13>(w, x_tile, row0, i_max, u_row, kb0);
+    load_dm_q45_K<13, ST>(w, x_tile, row0, i_max, u_row, kb0);
 }
 
 static __device__ __forceinline__ void load_tiles_q6_K(const char* w, int* x_tile, int row0, int i_max, int u_row, int kb0) {
@@ -233,7 +237,7 @@ static __device__ __forceinline__ void load_tiles_q6_K(const char* w, int* x_til
     }
 }
 
-static __device__ __forceinline__ void load_tiles_iq3_s(const char* w, int* x_tile, int row0, int i_max, int u_row, int kb0) {
+template <bool ST> static __device__ __forceinline__ void load_tiles_iq3_s(const char* w, int* x_tile, int row0, int i_max, int u_row, int kb0) {
     int* x_qs = x_tile;
     float* x_df = (float*)(x_qs + MMQ_TILE_NE_K * 2);
     constexpr int threads_per_row = 8, nrows = WARP / threads_per_row;  // (MMQ_ITER_K / (4 * QR3_S)) / 2
@@ -241,11 +245,11 @@ static __device__ __forceinline__ void load_tiles_iq3_s(const char* w, int* x_ti
 #pragma unroll
     for (int i0 = 0; i0 < MMQ_I; i0 += NWARPS * nrows) {
         const int i = min(i0 + (int)threadIdx.y * nrows + (int)threadIdx.x / threads_per_row, i_max);
-        const long long u = ROWU(i) + kb0;
-        const int2 qs_packed = make_int2(kint<21>(w, u, 8 * kqsx), kint<21>(w, u, 8 * kqsx + 4));
+        const long long u = RU(i);
+        const int2 qs_packed = make_int2(kint<21, ST>(w, u, 8 * kqsx), kint<21, ST>(w, u, 8 * kqsx + 4));
         const uint8_t* qs = (const uint8_t*)&qs_packed;
-        const int qh = *(const uint8_t*)kaddr<21>(w, u, 64 + kqsx);
-        const int signs_packed_32 = kint<21>(w, u, 72 + 4 * kqsx);
+        const int qh = *(const uint8_t*)kaddr<21, ST>(w, u, 64 + kqsx);
+        const int signs_packed_32 = kint<21, ST>(w, u, 72 + 4 * kqsx);
         const uint8_t* signs_packed_8 = (const uint8_t*)&signs_packed_32;
 #pragma unroll
         for (int l = 0; l < 4; ++l) {
@@ -256,8 +260,8 @@ static __device__ __forceinline__ void load_tiles_iq3_s(const char* w, int* x_ti
             x_qs[i * SRAM_STRIDE + 8 * kqsx + (2 * l + 0)] = __vsub4(grid_pos.x ^ signs0, signs0);
             x_qs[i * SRAM_STRIDE + 8 * kqsx + (2 * l + 1)] = __vsub4(grid_pos.y ^ signs1, signs1);
         }
-        const int ls = 1 + 2 * ((*(const uint8_t*)kaddr<21>(w, u, 104 + kqsx / 2) >> (((2 * kqsx) << 1) & 0x04)) & 0x0F);
-        x_df[i * SRAM_STRIDE + kqsx] = ls * khalf<21>(w, u, 108);
+        const int ls = 1 + 2 * ((*(const uint8_t*)kaddr<21, ST>(w, u, 104 + kqsx / 2) >> (((2 * kqsx) << 1) & 0x04)) & 0x0F);
+        x_df[i * SRAM_STRIDE + kqsx] = ls * khalf<21, ST>(w, u, 108);
     }
 }
 
@@ -481,17 +485,26 @@ static __device__ __forceinline__ void vec_dot_q6_K_q8_1_mma(const int* __restri
 
 // ------------------------------------------------------------------------------------------ kernel (mmq.cuh)
 template <int TY> struct T_;
-template <> struct T_<8>  { template <int J> static __device__ __forceinline__ void load(const char* w, int* t, int r, int im, int ur, int kb) { load_tiles_q8_0(w, t, r, im, ur, kb); }
+template <> struct T_<8>  { static constexpr bool STG = false;
+                            template <int J> static __device__ __forceinline__ void load(const char* w, int* t, int r, int im, int ur, int kb) { load_tiles_q8_0(w, t, r, im, ur, kb); }
                             template <int J> static __device__ __forceinline__ void dot(const int* x, const int* y, float* s, int k, int jm) { vec_dot_q8_0_q8_1_mma<J, false>(x, y, s, k, jm); } };
-template <> struct T_<23> { template <int J> static __device__ __forceinline__ void load(const char* w, int* t, int r, int im, int ur, int kb) { load_tiles_iq4_xs(w, t, r, im, ur, kb); }
+template <> struct T_<23> { static constexpr bool STG = false;
+                            template <int J> static __device__ __forceinline__ void load(const char* w, int* t, int r, int im, int ur, int kb) { load_tiles_iq4_xs(w, t, r, im, ur, kb); }
                             template <int J> static __device__ __forceinline__ void dot(const int* x, const int* y, float* s, int k, int jm) { vec_dot_q8_0_q8_1_mma<J, false>(x, y, s, k, jm); } };
-template <> struct T_<21> { template <int J> static __device__ __forceinline__ void load(const char* w, int* t, int r, int im, int ur, int kb) { load_tiles_iq3_s(w, t, r, im, ur, kb); }
+template <> struct T_<21> { static constexpr bool STG = true;
+                            template <int J> static __device__ __forceinline__ void load(const char* w, int* t, int r, int im, int ur, int kb) { load_tiles_iq3_s<false>(w, t, r, im, ur, kb); }
+                            static __device__ __forceinline__ void loadS(const char* g, int* t, int im) { load_tiles_iq3_s<true>(g, t, 0, im, 0, 0); }
                             template <int J> static __device__ __forceinline__ void dot(const int* x, const int* y, float* s, int k, int jm) { vec_dot_q8_0_q8_1_mma<J, false>(x, y, s, k, jm); } };
-template <> struct T_<12> { template <int J> static __device__ __forceinline__ void load(const char* w, int* t, int r, int im, int ur, int kb) { load_tiles_q4_K(w, t, r, im, ur, kb); }
+template <> struct T_<12> { static constexpr bool STG = true;
+                            template <int J> static __device__ __forceinline__ void load(const char* w, int* t, int r, int im, int ur, int kb) { load_tiles_q4_K<false>(w, t, r, im, ur, kb); }
+                            static __device__ __forceinline__ void loadS(const char* g, int* t, int im) { load_tiles_q4_K<true>(g, t, 0, im, 0, 0); }
                             template <int J> static __device__ __forceinline__ void dot(const int* x, const int* y, float* s, int k, int jm) { vec_dot_q8_1_q8_1_mma<J>(x, y, s, k, jm); } };
-template <> struct T_<13> { template <int J> static __device__ __forceinline__ void load(const char* w, int* t, int r, int im, int ur, int kb) { load_tiles_q5_K(w, t, r, im, ur, kb); }
+template <> struct T_<13> { static constexpr bool STG = true;
+                            template <int J> static __device__ __forceinline__ void load(const char* w, int* t, int r, int im, int ur, int kb) { load_tiles_q5_K<false>(w, t, r, im, ur, kb); }
+                            static __device__ __forceinline__ void loadS(const char* g, int* t, int im) { load_tiles_q5_K<true>(g, t, 0, im, 0, 0); }
                             template <int J> static __device__ __forceinline__ void dot(const int* x, const int* y, float* s, int k, int jm) { vec_dot_q8_1_q8_1_mma<J>(x, y, s, k, jm); } };
-template <> struct T_<14> { template <int J> static __device__ __forceinline__ void load(const char* w, int* t, int r, int im, int ur, int kb) { load_tiles_q6_K(w, t, r, im, ur, kb); }
+template <> struct T_<14> { static constexpr bool STG = false;
+                            template <int J> static __device__ __forceinline__ void load(const char* w, int* t, int r, int im, int ur, int kb) { load_tiles_q6_K(w, t, r, im, ur, kb); }
                             template <int J> static __device__ __forceinline__ void dot(const int* x, const int* y, float* s, int k, int jm) { vec_dot_q6_K_q8_1_mma<J>(x, y, s, k, jm); } };
 
 // write_back_mma: a coluna j vai para dst[ids[j]*ldd + linha] (ids[j] < 0: pula); perm4 != 0 desfaz a permutacao do
@@ -576,6 +589,56 @@ static __device__ __forceinline__ void write_back_hc(const float* __restrict__ s
     }
 }
 
+static __device__ __forceinline__ void cp_async16(void* dst, const void* src) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"((unsigned)__cvta_generic_to_shared(dst)), "l"(src) : "memory");
+}
+static __device__ __forceinline__ void cp_async_wait_all() { asm volatile("cp.async.wait_all;" ::: "memory"); }
+
+// A unidade kb0 das 128 linhas do tile (clampadas em i_max) para o estagio: linha i em stg + i * NCH * 16, os pedacos de 16 B do layout.
+template <int TY> static __device__ __forceinline__ void stage_fill(const char* w, char* stg, int row0, int i_max, int u_row, int kb0) {
+    constexpr int NCH = KL<TY>::NCH, N = MMQ_I * NCH;
+    const int tid = threadIdx.y * WARP + threadIdx.x;
+#pragma unroll
+    for (int c0 = 0; c0 < N; c0 += NWARPS * WARP) {
+        const int c = c0 + tid;
+        if (c < N) cp_async16(stg + c * 16, kaddr<TY>(w, ROWU(min(c / NCH, i_max)) + kb0, (c % NCH) * 16));
+    }
+}
+
+// O laco de K de um tile estagiado: iteracoes [k0, k1) de 256 valores, sum += w[linhas row0..] * y. Cada iteracao: a unidade do peso
+// (cp.async para `stg`) e as duas metades do y (tile_y, tile_y2) chegam enquanto os mma da anterior rodam; so a conversao do
+// estagio para o tile_x fica exposta. `yb` = y na primeira coluna do tile.
+template <int TY, int J, bool MOE>
+static __device__ __forceinline__ void stg_loop(const char* __restrict__ w, const int* __restrict__ yb, int ycols, int* tile_y, int* tile_y2, int* tile_x,
+        char* stg, float* sum, int row0, int i_max, int u_row, int k0, int k1, int j_sup, int yl) {
+    constexpr int QK = KL<TY>::QK, blocks_per_iter = MMQ_ITER_K / QK, sz = sizeof(block_q8_1_mmq) / sizeof(int);
+    const int tid = threadIdx.y * WARP + threadIdx.x;
+    // metade h (0/1) do y da iteracao kb0 -> buf (16 B por cp.async)
+    auto ycp = [&](int* buf, int h, int kb0) {
+        const int* by0 = yb + (long long)ycols * ((kb0 * QK / QK8_1_MMQ) * sz + h * sz);
+#pragma unroll
+        for (int l0 = 0; l0 < J * MMQ_TILE_Y_K / 4; l0 += NWARPS * WARP) {
+            const int l = l0 + tid;
+            if (l < J * MMQ_TILE_Y_K / 4 && (!MOE || 4 * l < yl)) cp_async16(buf + 4 * l, by0 + 4 * l);
+        }
+    };
+    if (k0 < k1) { stage_fill<TY>(w, stg, row0, i_max, u_row, k0 * blocks_per_iter); ycp(tile_y, 0, k0 * blocks_per_iter); }
+    for (int kit = k0; kit < k1; ++kit) {
+        const int kb0 = kit * blocks_per_iter, kbn = kb0 + blocks_per_iter;
+        cp_async_wait_all();
+        __syncthreads();  // unidade kit e y da metade 0 no smem; os mma da iteracao anterior acabaram
+        ycp(tile_y2, 1, kb0);
+        T_<TY>::loadS(stg, tile_x, i_max);
+        __syncthreads();  // tile_x pronto, estagio livre
+        if (kit + 1 < k1) stage_fill<TY>(w, stg, row0, i_max, u_row, kbn);
+        T_<TY>::template dot<J>(tile_x, tile_y, sum, 0, MOE ? j_sup : J);
+        cp_async_wait_all();
+        __syncthreads();  // tile_y livre; y da metade 1 e a unidade seguinte chegaram
+        if (kit + 1 < k1) ycp(tile_y, 0, kbn);
+        T_<TY>::template dot<J>(tile_x, tile_y2, sum, MMQ_TILE_NE_K, MOE ? j_sup : J);
+    }
+}
+
 // grid (tiles de coluna, tiles de 128 linhas, split K); com gid, (tiles de linha, tiles de coluna, split K). y = [K/128][ycols][block_q8_1_mmq].
 // gid != 0 (MoE): o tile de coluna jt usa a matriz gid[jt] (w + gid*mat_bytes) e as colunas compactas
 // gcl[jt] >> 8 .. + (gcl[jt] & 255) do y (as do expert; o resto do tile le colunas vizinhas e nao e escrito);
@@ -593,7 +656,12 @@ static __device__ __forceinline__ void mmq_body(const char* __restrict__ w, long
     int* ids = data_mul_mat_q;
     int* tile_y = data_mul_mat_q + J;
     constexpr int YPAD = (J * MMQ_TILE_Y_K + NWARPS * WARP - 1) / (NWARPS * WARP) * (NWARPS * WARP);
-    int* tile_x = tile_y + YPAD;
+    // STG (Q4_K, Q5_K, IQ3_S): a unidade seguinte do peso (cp.async para o estagio `stg`) e as duas metades do y (tile_y, tile_y2)
+    // chegam enquanto os mma da atual rodam; so a conversao do estagio para o tile_x fica exposta.
+    constexpr bool STG = T_<TY>::STG;
+    int* tile_y2 = tile_y + YPAD;
+    int* tile_x = STG ? tile_y2 + YPAD : tile_y + YPAD;
+    char* stg = (char*)(tile_x + MMQ_I * SRAM_STRIDE);
     // MoE: tiles de linha mais internos (blocos vizinhos dividem o y do grupo na L2)
     // denso com mat_bytes != 0: lote de gridDim.z matrizes (a z em w + z*mat_bytes, o y dela logo depois do y da z-1, saida em
     // dst + z*ncols*ldd), K inteiro em cada; senao gridDim.z = fatias de K (split-K, parciais em tmp)
@@ -622,6 +690,9 @@ static __device__ __forceinline__ void mmq_body(const char* __restrict__ w, long
     constexpr int sz = sizeof(block_q8_1_mmq) / sizeof(int);
     const int* yb = y + col_low * sz;
     const int yl = min(J, (j_sup + 15) & ~15) * MMQ_TILE_Y_K;  // ints do y lidos: colunas do tile, de 16 em 16
+    if constexpr (STG) {
+        stg_loop<TY, J, MOE>(w, yb, ycols, tile_y, tile_y2, tile_x, stg, sum, row0, i_max, u_row, k0, k1, j_sup, yl);
+    } else {
     for (int kit = k0; kit < k1; ++kit) {
         const int kb0 = kit * blocks_per_iter;
         T_<TY>::template load<J>(w, tile_x, row0, i_max, u_row, kb0);
@@ -647,6 +718,7 @@ static __device__ __forceinline__ void mmq_body(const char* __restrict__ w, long
         __syncthreads();
         T_<TY>::template dot<J>(tile_x, tile_y, sum, MMQ_TILE_NE_K, MOE ? j_sup : J);
         __syncthreads();
+    }
     }
     if constexpr (HCE) write_back_hc<J>(sum, (float*)data_mul_mat_q, xn, ldx, ha, lda, row0, col_low, j_sup, hk, hg);
     else if (S > 1) write_back<J>(sum, ids, tmp + (long long)z * ncols * rows, rows, row0, i_max, j_sup, 0);

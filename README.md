@@ -8,7 +8,7 @@
 
 **Qwen4-35B-A3B decode at ~197 tokens/s on a single RTX 3090; with speculative decoding, 190–255 t/s writing
 code and ~475 t/s editing.**
-**Muse Glimmer 1.5 30B (dense): 47.5 t/s decode and up to 182 t/s with speculative decoding, ahead of llama.cpp on the
+**Muse Glimmer 1.5 30B (dense): 47.5 t/s decode and up to 218 t/s with speculative decoding, ahead of llama.cpp on the
 same card ([numbers](#muse-glimmer-numbers)).**
 A runner of its own in Rust + CUDA, with no C++ runtime in the middle and no binding crate.
 
@@ -224,10 +224,11 @@ token), on `king-server`: RTX 3090, batch 1, greedy, December 2026, against llam
 |---|---:|---:|
 | decode, short context | **47.5 t/s** (21.1 ms/token, ~82 % of 884 GB/s) | 43.9 t/s (~76 %) |
 | prefill 512 / 4096 / 12000 tokens | 1528 / 1460 / 1392 t/s | 1514 / 1448 / 1404 t/s |
-| DFlash2 speculative: code / chat / prose / JSON | **126 / 77 / 57 / 182 t/s** | 119 / 71 / 57 / 154 t/s |
+| DFlash2 speculative: code / chat / prose / JSON | **131 / 80 / 63 / 218 t/s** | 119 / 71 / 57 / 154 t/s |
 
 Prefill is a tie (both run int8 MMQ on the tensor cores). In decode and speculative decoding the gain comes from the
-16-row weight layout and from running the verification and the drafter in CUDA graphs ([`docs/muse-glimmer.md`](docs/muse-glimmer.md)).
+16-row weight layout, from running the verification and the drafter in CUDA graphs and, in speculative decoding, from the
+adaptive draft (verify only as many drafts as the drafter's confidence pays for) ([`docs/muse-glimmer.md`](docs/muse-glimmer.md)).
 
 ## The King Engine
 
@@ -571,7 +572,7 @@ target/release/king-server --model models/Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf \
     --draft models/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf --ctx 131072
 ```
 
-(or `KING_MODEL` and `KING_DRAFT` in the `.env`; `KING_SPEC_K` = longest draft, 15 by default; no images.) Only
+(or `KING_MODEL` and `KING_DRAFT` in the `.env`; `KING_SPEC_K` = longest draft, 15 by default, cut per round by the drafter's confidence, `QR_MUSE_KCUT=0` turns the cut off; no images.) Only
 `king-server` runs it: the `king` CLI (generate, bench, `--ppl`), `king-convert` and the installer's `-Models` / `--models` are for
 Qwen4 only. The files are in [Download](#download).
 

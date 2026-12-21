@@ -15,7 +15,7 @@ use crate::gemv_fast as ff;
 use crate::mmq::{self, Mmq};
 use crate::muse::{Mat, Muse, Ring};
 use crate::{min_free, upload};
-use king_cuda::{arg, cubin, DevBuf, Device, Function, Launch, Module, Stream};
+use king_cuda::{arg, cubin, DevBuf, Device, Function, Graph, Launch, Module, Stream};
 use king_gguf::{DflashHparams, Gguf};
 use king_quant::GgmlType;
 use std::ffi::c_void;
@@ -109,6 +109,8 @@ pub struct Acts {
     pub x: DevBuf, pub xn: DevBuf, pub dyn_a: DevBuf, pub xc: DevBuf, pub qkv: DevBuf, pub q: DevBuf, pub att: DevBuf, pub ao: DevBuf,
     pub x2: DevBuf, pub xn2: DevBuf, pub dyn_f: DevBuf, pub xc2: DevBuf, pub gu: DevBuf, pub f: DevBuf, pub hn: DevBuf,
     pub logits: DevBuf, gate: DevBuf, tok: DevBuf,
+    /// posicao do bloco (1 int) que o CUDA graph do propose le
+    p0: DevBuf,
     /// imagem Q8 do x do mmq (a maior: a injecao de CH colunas de 33280) e as parciais do split-K
     y: DevBuf, tmp: DevBuf,
     pv: DevBuf, pi: DevBuf, cand: DevBuf, val: DevBuf, scores: DevBuf, ids: DevBuf, conf: DevBuf,
@@ -139,6 +141,8 @@ pub struct MuseDraft {
     /// posicoes injetadas: 0..n_pos
     n_pos: usize,
     last: Option<Lattice>,
+    /// CUDA graphs do propose, um por k (`QR_MUSE_DGRAPH=0` desliga)
+    graphs: Vec<(usize, Graph)>,
 }
 
 impl MuseDraft {
@@ -228,7 +232,7 @@ impl MuseDraft {
         let act = Acts {
             x: b(MAXT * NE)?, xn: b(MAXT * NE)?, dyn_a: b(MAXT * PROJ)?, xc: b(MAXT * NE)?, qkv: b(MAXT * QKV)?, q: b(MAXT * NH * HD)?,
             att: b(MAXT * NH * HD)?, ao: b(MAXT * NE)?, x2: b(MAXT * NE)?, xn2: b(MAXT * NE)?, dyn_f: b(MAXT * PROJ)?, xc2: b(MAXT * NE)?,
-            gu: b(MAXT * 2 * NF)?, f: b(MAXT * NE)?, hn: b(MAXT * NE)?, logits: b((MAXT - 1) * vocab)?, gate: b(MAXT * SELR)?, tok: b(MAXT)?,
+            gu: b(MAXT * 2 * NF)?, f: b(MAXT * NE)?, hn: b(MAXT * NE)?, logits: b((MAXT - 1) * vocab)?, gate: b(MAXT * SELR)?, tok: b(MAXT)?, p0: b(1)?,
             y: DevBuf::new(mmq::y_bytes(NL * NE, CH)).map_err(e)?, tmp: b(4 * CH * NE)?,
             pv: b((MAXT - 1) * NCH * TK)?, pi: b((MAXT - 1) * NCH * TK)?, cand: b(MAXT * TK)?, val: b(MAXT * TK)?, scores: b(MAXT * TK * TK)?,
             ids: b(MAXT)?, conf: b(MAXT)?, outb: b(OUT_WORDS)?,
@@ -238,7 +242,7 @@ impl MuseDraft {
         let mut mmq = Mmq::new(dev.attr(king_cuda::ATTR_SM_COUNT).map_err(e)? as usize).map_err(e)?;
         mmq.lay16 = ff::l16_on();
         Ok(Self { eps: hp.rms_eps, theta: hp.rope_freq_base, hp, mask, vocab, _m: m, k, mmq, layers, fc, enc_norm, out_norm, kv_all,
-                  sel_hidden, sel_pred, sel_succ, act, n_pos: 0, last: None })
+                  sel_hidden, sel_pred, sel_succ, act, n_pos: 0, last: None, graphs: vec![] })
     }
 
     /// Posicoes injetadas (o contexto do proximo bloco e 0..n_pos).
@@ -313,11 +317,44 @@ impl MuseDraft {
         if k == 0 || k >= MAXT { return Err(format!("muse_df: k = {k} fora de 1..={}", MAXT - 1)); }
         if pos != self.n_pos { return Err(format!("muse_df: bloco na posicao {pos} com {} injetadas", self.n_pos)); }
         if anchor as usize >= self.vocab { return Err(format!("muse_df: ancora {anchor} fora do vocabulario {}", self.vocab)); }
-        let (s, a) = (&target.s, &self.act);
         let t = k + 1;
         let mut ids = vec![self.mask as i32; t];
         ids[0] = anchor as i32;
-        s.copy_htod(&a.tok, &ids).map_err(e)?;
+        let s = &target.s;
+        s.copy_htod(&self.act.tok, &ids).map_err(e)?;
+        // ~130 launches: num CUDA graph por k, com a posicao lida de act.p0
+        if tap.is_none() && std::env::var("QR_MUSE_DGRAPH").map_or(true, |v| v != "0") {
+            s.copy_htod(&self.act.p0, &[pos as i32]).map_err(e)?;
+            if !self.graphs.iter().any(|g| g.0 == k) {
+                s.sync().map_err(e)?;
+                s.begin_capture().map_err(e)?;
+                let r = self.enqueue(target, k, pos, self.act.p0.ptr, &mut None);
+                let g = s.end_capture().map_err(e)?;
+                r?;
+                self.graphs.push((k, g));
+            }
+            self.graphs.iter().find(|g| g.0 == k).unwrap().1.launch(s).map_err(e)?;
+        } else {
+            self.enqueue(target, k, pos, 0, &mut tap)?;
+        }
+        let (a, r) = (&self.act, k);
+        let mut w = vec![0u32; OUT_WORDS];
+        s.copy_dtoh(&mut w, &a.outb).map_err(e)?;
+        s.sync().map_err(e)?;
+        self.last = Some(Lattice {
+            ids: w[OUT_IDS..OUT_IDS + r].to_vec(),
+            conf: w[OUT_CONF..OUT_CONF + r].iter().map(|&b| f32::from_bits(b)).collect(),
+            cand: w[OUT_CAND..OUT_CAND + r * TK].to_vec(),
+            scores: w[OUT_SCORES..OUT_SCORES + r * TK * TK].iter().map(|&b| f32::from_bits(b)).collect(),
+        });
+        Ok(self.last.as_ref().unwrap().ids.clone())
+    }
+
+    /// Enfileira o bloco do `propose` (embed .. saida em `act.outb`) para k rascunhos na posicao `pos`; `p0p` != 0: os
+    /// kernels leem a posicao de la (o CUDA graph). Os tokens ja estao em `act.tok`.
+    fn enqueue(&self, target: &Muse, k: usize, pos: usize, p0p: u64, tap: &mut Option<&mut dyn FnMut(usize, &MuseDraft) -> Res<()>>) -> Res<()> {
+        let (s, a) = (&target.s, &self.act);
+        let t = k + 1;
         let (mut tbl, mut tok, mut x) = (target.embd.ptr, a.tok.ptr, a.x.ptr);
         go(s, self.k.embed, (t as u32, 1), 256, 0, &mut [arg!(tbl), arg!(tok), arg!(x)])?;
         let (eps, th, p0, scale) = (self.eps, self.theta, pos as i32, 1.0 / (HD as f32).sqrt());
@@ -334,11 +371,11 @@ impl MuseDraft {
             conv(a.xn.ptr, a.dyn_a.ptr, l.attn_base.ptr, 0, a.xc.ptr, 0)?;
             self.qmm(s, &l.qkv, a.xc.ptr, NE, NE, t, 0, a.qkv.ptr)?;
             let (mut qkv, mut qn, mut kn, mut q, mut kc, mut vc) = (a.qkv.ptr, l.qn.ptr, l.kn.ptr, a.q.ptr, l.kc.ptr, l.vc.ptr);
-            let (mut p0_, mut th_) = (p0, th);
+            let (mut p0_, mut pp, mut th_) = (p0, p0p, th);
             go(s, self.k.qk, ((NH + 2 * NKV) as u32, t as u32), HD as u32, 0,
-               &mut [arg!(qkv), arg!(qn), arg!(kn), arg!(eps_), arg!(p0_), arg!(th_), arg!(q), arg!(kc), arg!(vc)])?;
+               &mut [arg!(qkv), arg!(qn), arg!(kn), arg!(eps_), arg!(p0_), arg!(pp), arg!(th_), arg!(q), arg!(kc), arg!(vc)])?;
             let (mut att, mut t_, mut sc) = (a.att.ptr, t as i32, scale);
-            go(s, self.k.attn, (NKV as u32, t as u32), 256, 0, &mut [arg!(q), arg!(kc), arg!(vc), arg!(p0_), arg!(t_), arg!(sc), arg!(att)])?;
+            go(s, self.k.attn, (NKV as u32, t as u32), 256, 0, &mut [arg!(q), arg!(kc), arg!(vc), arg!(p0_), arg!(pp), arg!(t_), arg!(sc), arg!(att)])?;
             self.qmm(s, &l.o, a.att.ptr, NH * HD, NH * HD, t, 0, a.ao.ptr)?;
             conv(a.ao.ptr, a.dyn_a.ptr, l.attn_base.ptr, a.x.ptr, a.x2.ptr, 1)?;
             let (mut x2, mut xn2, mut wf) = (a.x2.ptr, a.xn2.ptr, l.ffn_norm.ptr);
@@ -372,16 +409,7 @@ impl MuseDraft {
         s.copy_dtod_raw(base + (OUT_CONF * 4) as u64, a.conf.ptr, r * 4).map_err(e)?;
         s.copy_dtod_raw(base + (OUT_CAND * 4) as u64, a.cand.ptr, r * TK * 4).map_err(e)?;
         s.copy_dtod_raw(base + (OUT_SCORES * 4) as u64, a.scores.ptr, r * TK * TK * 4).map_err(e)?;
-        let mut w = vec![0u32; OUT_WORDS];
-        s.copy_dtoh(&mut w, &a.outb).map_err(e)?;
-        s.sync().map_err(e)?;
-        self.last = Some(Lattice {
-            ids: w[OUT_IDS..OUT_IDS + r].to_vec(),
-            conf: w[OUT_CONF..OUT_CONF + r].iter().map(|&b| f32::from_bits(b)).collect(),
-            cand: w[OUT_CAND..OUT_CAND + r * TK].to_vec(),
-            scores: w[OUT_SCORES..OUT_SCORES + r * TK * TK].iter().map(|&b| f32::from_bits(b)).collect(),
-        });
-        Ok(self.last.as_ref().unwrap().ids.clone())
+        Ok(())
     }
 
     /// `propose_tap` sem tap.
@@ -507,11 +535,24 @@ mod tests {
         // diferente so em empate: p do escolhido pelo llama.cpp < 0,6 (dois candidatos quase iguais na linha)
         let p: Vec<f32> = num_list(&meta, r0, "p");
         let tie_only = ids.iter().zip(&draft).zip(&p).all(|((a, b), &p)| a == b || p < 0.6);
+        // o CUDA graph (propose sem tap) da o mesmo lattice do caminho direto
+        let (e_ids, e_cand, e_scores) = (lat.ids.clone(), lat.cand.clone(), lat.scores.clone());
+        let g_ids = d.propose(&target, id_last, n, draft.len()).unwrap();
+        let g = d.lattice().unwrap();
+        let dmax = g.scores.iter().zip(&e_scores).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        eprintln!("graph contra direto: ids iguais {}, cand iguais {}, scores max-abs {dmax:.3e}", g_ids == e_ids, g.cand == e_cand);
+        assert!(g_ids == e_ids && g.cand == e_cand && dmax < 1e-3, "graph do propose diferente do caminho direto");
         // custo
-        let t0 = std::time::Instant::now();
-        let reps = 20;
-        for _ in 0..reps { d.propose(&target, id_last, n, draft.len()).unwrap(); }
-        eprintln!("propose(15): {:.3} ms", t0.elapsed().as_secs_f64() * 1e3 / reps as f64);
+        let reps = 50;
+        let mut nop = |_: usize, _: &MuseDraft| -> Res<()> { Ok(()) };
+        for _ in 0..3 {
+            let t0 = std::time::Instant::now();
+            for _ in 0..reps { d.propose(&target, id_last, n, draft.len()).unwrap(); }
+            let tg = t0.elapsed().as_secs_f64() * 1e3 / reps as f64;
+            let t0 = std::time::Instant::now();
+            for _ in 0..reps { d.propose_tap(&target, id_last, n, draft.len(), Some(&mut nop)).unwrap(); }
+            eprintln!("propose(15): {tg:.3} ms no graph, {:.3} ms direto", t0.elapsed().as_secs_f64() * 1e3 / reps as f64);
+        }
         assert!(worst > 0.99 && worst_s > 0.99 && tie_only, "pior camada {worst}, scores {worst_s}, ids {same}/{}", draft.len());
     }
 

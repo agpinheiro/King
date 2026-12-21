@@ -190,3 +190,7 @@ divergências do llama.cpp documentadas em `crates/king-tok/tests/muse.rs`.
     ruído do modelo: `greedy_matches_golden` dá 397/400 com a pior margem 0,257 (limite 0,25; o layout antigo dá
     398/400, 0,198). Com a soma em float a pior margem foi 0,36 e 0,49 em duas variantes, ou seja, é sorteio no
     pos. 142. Por isso o limite do `greedy_matches_golden` subiu para 0,3 e o L16 virou o padrão (2026-12-21). `verify_matches_decode_long` e os demais passam.
+  - Propose do drafter num CUDA graph, um por k (`QR_MUSE_DGRAPH=0` desliga): `mdf_qk` e `mdf_attn` leem a posição de
+    `act.p0`. O lattice sai bit a bit igual ao do caminho direto (`matches_golden_round0` confere). `propose(15)` isolado:
+    5,0–5,3 → 4,85–4,92 ms (o ~1 ms estimado não existia: no laço do spec os launches já se sobrepunham à GPU). Spec
+    (code/conv/prose/struct, duas rodadas alternadas): 124,7/76,6/56,6/180,2 → 126,2/77,1/57,1/182,4 t/s, ~+1%.

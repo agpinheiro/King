@@ -159,10 +159,12 @@ __device__ __forceinline__ float rope_neox(const float* s, int d, float pos, flo
 }
 
 // qkv [T][6144] = [q 32 x 128 | k 8 x 128 | v 8 x 128] por token. q e k: norma por cabeca (peso qn / kn) e RoPE na posicao
-// pos0 + t; q vai para qout [T][32][128], k e v (f16) para a celula WIN + t do bloco. Grade (48, T), bloco de 128.
-extern "C" __global__ void __launch_bounds__(128) mdf_qk(const float* qkv, const float* qn, const float* kn, float eps, int pos0, float theta,
-                                                         float* qout, __half* kc, __half* vc) {
+// pos0 + t; q vai para qout [T][32][128], k e v (f16) para a celula WIN + t do bloco. Grade (48, T), bloco de 128. pp != 0: pos0 = *pp
+// (o CUDA graph do propose).
+extern "C" __global__ void __launch_bounds__(128) mdf_qk(const float* qkv, const float* qn, const float* kn, float eps, int pos0, const int* pp,
+                                                         float theta, float* qout, __half* kc, __half* vc) {
     __shared__ float sm[4], s[HD];
+    if (pp) pos0 = *pp;
     const int h = blockIdx.x, t = blockIdx.y, d = threadIdx.x;
     float v = qkv[(size_t)t * QKVN + h * HD + d];
     if (h >= NH + NKV) { vc[((size_t)(h - NH - NKV) * CELLS + WIN + t) * HD + d] = __float2half(v); return; }
@@ -195,8 +197,11 @@ extern "C" __global__ void __launch_bounds__(128) mdf_inject(const float* kvo, c
 // Atencao nao causal do bloco. A consulta i (posicao pos0 + i) ve as chaves do contexto p em [max(0, pos0 + i - 2047), pos0)
 // (celula p % WIN) e as T do bloco (celulas WIN + j). Cada bloco: um kv head e uma consulta, as 4 cabecas q do grupo; um
 // warp por chave (lane = 4 dimensoes), softmax online por warp e fusao dos 8 no fim. q [T][32][128] f32; out [T][32 * 128].
-extern "C" __global__ void __launch_bounds__(256) mdf_attn(const float* q, const __half* kc, const __half* vc, int pos0, int T, float scale, float* out) {
+// pp != 0: pos0 = *pp.
+extern "C" __global__ void __launch_bounds__(256) mdf_attn(const float* q, const __half* kc, const __half* vc, int pos0, const int* pp, int T, float scale,
+                                                           float* out) {
     __shared__ float sm_m[8][4], sm_l[8][4], sacc[8][4][HD];
+    if (pp) pos0 = *pp;
     const int kvh = blockIdx.x, i = blockIdx.y, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const float sc = scale * 1.4426950408889634f;
     float qv[4][4];
